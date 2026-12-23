@@ -1,0 +1,330 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.state.crate.needs use
+    settle_round-keep-init-goal, settle_round-keep-preserved-goal, settle_round-returns-clause-appends-goal,
+    settle_round-returns-clause-continues-goal, settle_round-returns-clause-lossless-goal
+from Rattle.state.specs use
+    agreed, bonus, commit_spec, feed, greedy, greedy_after, kv_slot_spec, prefill_chunk_spec, round, rows,
+    rows_after, snoc, speculate, valid_kv_len
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.Nat use mul-le-mul_right
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---------------------------------------------------------------------------
+-- Lemmas
+-- ---------------------------------------------------------------------------
+
+-- A table of rows. These three are the facts of the crate that are not
+-- linear: a product of two variables is one unknown to a linear tactic, so
+-- each is proved here once, from the library's lemma that a product grows
+-- with its left factor, and given to the default tactic as a rule.
+
+-- A row of the table starts inside it.
+pub row-start : (row rows width : ℕ) → row < rows → row * width ≤ rows * width
+row-start row rows width inside =
+    let next : row ≤ rows = omega in
+    mul-le-mul_right width next
+
+-- A whole row of the table is inside it.
+pub slot-bound : (row rows width : ℕ) → row < rows → row * width + width ≤ rows * width
+slot-bound row rows width inside =
+    let next : row + 1 ≤ rows = omega in
+    let step : (row + 1) * width ≤ rows * width = mul-le-mul_right width next in
+    grind (step)
+
+-- A position of a layer is a row of the table.
+pub row-bound : (layer position n_layers max_ctx : ℕ) →
+    layer < n_layers → position < max_ctx → layer * max_ctx + position < n_layers * max_ctx
+row-bound layer position n_layers max_ctx in_layers in_ctx =
+    let whole : layer * max_ctx + max_ctx ≤ n_layers * max_ctx = slot-bound layer n_layers max_ctx in_layers in
+    omega
+
+-- What the clause `pointwise` of verify_draft_prefix says of the two lists:
+-- where the first n tokens agree one by one, the two prefixes of n tokens
+-- are the same list. So the accepted tokens are exactly the target's.
+pub prefix-agrees : {A : Type 0} (a b : List A) (n : ℕ) → n ≤ length a → n ≤ length b →
+    ((j : ℕ) → j < n → get_elem? a j ≡ get_elem? b j) → take n a ≡ take n b
+prefix-agrees [] [] zero _ _ _ = refl
+prefix-agrees [] (_ ∷ _) zero _ _ _ = refl
+prefix-agrees (_ ∷ _) [] zero _ _ _ = refl
+prefix-agrees (_ ∷ _) (_ ∷ _) zero _ _ _ = refl
+prefix-agrees [] _ (suc n) in_a _ _ = absurd (omega only in_a)
+prefix-agrees (_ ∷ _) [] (suc n) _ in_b _ = absurd (omega only in_b)
+prefix-agrees (x ∷ xs) (y ∷ ys) (suc n) in_a in_b same =
+    let first : Some x ≡ Some y = same 0 omega in
+    let rest : take n xs ≡ take n ys =
+      prefix-agrees xs ys n (omega only in_a) (omega only in_b) (λ j below. same (suc j) (omega only below)) in
+    grind (first, rest)
+
+-- ---------------------------------------------------------------------------
+-- Lossless speculative decoding
+-- ---------------------------------------------------------------------------
+
+-- A list with a head and a tail in common.
+both : {x y : ℕ} {xs ys : List ℕ} → x ≡ y → xs ≡ ys → x ∷ xs ≡ y ∷ ys
+both p q = grind (p, q)
+
+take-none : (xs : List ℕ) → take 0 xs ≡ []
+take-none [] = refl
+take-none (_ ∷ _) = refl
+
+joined-length : (xs ys : List ℕ) → length (xs ++ ys) ≡ length xs + length ys
+joined-length [] ys = omega
+joined-length (_ ∷ xs) ys = omega (joined-length xs ys)
+
+-- The heart of it. If the first a tokens of a draft are the picks of the
+-- rows before them, then the first a + 1 picks are what greedy decoding
+-- gives. Row j + 1 was computed after draft token j, which the premise says
+-- is the pick of row j, so the row saw what greedy decoding would have seen.
+pub accepted-lossless : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (a : ℕ) (s : S) (ds : List ℕ) →
+    a ≤ length ds → take a ds ≡ take a (rows step pick s ds) →
+    take (suc a) (rows step pick s ds) ≡ greedy step pick s (suc a)
+accepted-lossless step pick zero s [] _ _ = refl
+accepted-lossless step pick zero s (d ∷ ds) _ _ = both refl (take-none (rows step pick (step s d) ds))
+accepted-lossless step pick (suc a) s [] inside _ = absurd (omega only inside)
+accepted-lossless step pick (suc a) s (d ∷ ds) inside same =
+    let first : d ≡ pick s = grind (same) in
+    let rest : take a ds ≡ take a (rows step pick (step s d) ds) = grind (same) in
+    let later : take (suc a) (rows step pick (step s d) ds) ≡ greedy step pick (step s d) (suc a) =
+      accepted-lossless step pick a (step s d) ds (omega only inside) rest in
+    both refl (later ∙ ap (λ t. greedy step pick (step s t) (suc a)) first)
+
+-- What `agreed` counts is an agreeing prefix, and it is inside the draft.
+agreed-within : (ds ys : List ℕ) → agreed ds ys ≤ length ds
+agreed-within [] _ = omega
+agreed-within (_ ∷ _) [] = omega
+agreed-within (d ∷ ds) (y ∷ ys) = grind (agreed-within ds ys)
+
+agreed-same : (ds ys : List ℕ) → take (agreed ds ys) ds ≡ take (agreed ds ys) ys
+agreed-same [] [] = refl
+agreed-same [] (_ ∷ _) = refl
+agreed-same (_ ∷ _) [] = refl
+agreed-same (d ∷ ds) (y ∷ ys) = grind (agreed-same ds ys)
+
+-- One round gives the next tokens of greedy decoding, whatever the draft.
+pub round-lossless : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (s : S) (ds : List ℕ) →
+    round ds (rows step pick s ds) ≡ greedy step pick s (suc (agreed ds (rows step pick s ds)))
+round-lossless step pick s ds =
+    let ys = rows step pick s ds in
+    accepted-lossless step pick (agreed ds ys) s ds (agreed-within ds ys) (agreed-same ds ys)
+
+pub greedy-length : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (n : ℕ) (s : S) →
+    length (greedy step pick s n) ≡ n
+greedy-length step pick zero s = refl
+greedy-length step pick (suc n) s = omega (greedy-length step pick n (step s (pick s)))
+
+-- Greedy decoding can be stopped and taken up again.
+pub greedy-append : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (m n : ℕ) (s : S) →
+    greedy step pick s m ++ greedy step pick (feed step s (greedy step pick s m)) n ≡ greedy step pick s (m + n)
+greedy-append step pick zero n s =
+    let all : n ≡ 0 + n = omega in
+    ap (greedy step pick s) all
+greedy-append step pick (suc m) n s =
+    let all : suc (m + n) ≡ suc m + n = omega in
+    both refl (greedy-append step pick m n (step s (pick s))) ∙ ap (greedy step pick s) all
+
+-- Greedy decoding cut short is greedy decoding of fewer tokens: a stop
+-- token or a limit inside a round loses nothing and adds nothing.
+pub greedy-take : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (m n : ℕ) (s : S) → m ≤ n →
+    take m (greedy step pick s n) ≡ greedy step pick s m
+greedy-take step pick zero n s _ = take-none (greedy step pick s n)
+greedy-take step pick (suc m) zero s below = absurd (omega only below)
+greedy-take step pick (suc m) (suc n) s below =
+    both refl (greedy-take step pick m n (step s (pick s)) (omega only below))
+
+-- r rounds give exactly the tokens of greedy decoding, for every model,
+-- every drafter and every number of rounds. The one premise, `rows_exact`,
+-- is that each row of the batched pass picks what the model picks when it
+-- is fed the same tokens one by one.
+pub spec-lossless : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (verify : S → List ℕ → List ℕ)
+    (rows_exact : (s : S) (ds : List ℕ) → verify s ds ≡ rows step pick s ds)
+    (drafter : ℕ → S → List ℕ) (r : ℕ) (s : S) →
+    speculate step verify drafter r s ≡ greedy step pick s (length (speculate step verify drafter r s))
+spec-lossless step pick verify rows_exact drafter zero s = refl
+spec-lossless step pick verify rows_exact drafter (suc r) s =
+    let ds = drafter r s in
+    let out = round ds (verify s ds) in
+    let m = suc (agreed ds (rows step pick s ds)) in
+    let rest = speculate step verify drafter r (feed step s out) in
+    let here : out ≡ greedy step pick s m = ap (round ds) (rows_exact s ds) ∙ round-lossless step pick s ds in
+    let size : length out ≡ m = ap length here ∙ greedy-length step pick m s in
+    let later : rest ≡ greedy step pick (feed step s out) (length rest) =
+      spec-lossless step pick verify rows_exact drafter r (feed step s out) in
+    let joined : out ++ rest ≡ greedy step pick s (m + length rest) =
+      ap (λ l. out ++ l) later
+        ∙ ap (λ o. o ++ greedy step pick (feed step s o) (length rest)) here
+        ∙ greedy-append step pick m (length rest) s in
+    let count : m + length rest ≡ length (out ++ rest) = omega (size, joined-length out rest) in
+    joined ∙ ap (greedy step pick s) count
+
+-- Each round adds at least one token, so speculation never stalls.
+pub spec-progress : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (verify : S → List ℕ → List ℕ)
+    (rows_exact : (s : S) (ds : List ℕ) → verify s ds ≡ rows step pick s ds)
+    (drafter : ℕ → S → List ℕ) (r : ℕ) (s : S) → r ≤ length (speculate step verify drafter r s)
+spec-progress step pick verify rows_exact drafter zero s = omega
+spec-progress step pick verify rows_exact drafter (suc r) s =
+    let ds = drafter r s in
+    let out = round ds (verify s ds) in
+    let m = agreed ds (rows step pick s ds) in
+    let here : out ≡ greedy step pick s (suc m) = ap (round ds) (rows_exact s ds) ∙ round-lossless step pick s ds in
+    let size : length out ≡ suc m = ap length here ∙ greedy-length step pick (suc m) s in
+    let rest = speculate step verify drafter r (feed step s out) in
+    let later : r ≤ length rest = spec-progress step pick verify rows_exact drafter r (feed step s out) in
+    let both_parts : length (out ++ rest) ≡ length out + length rest = joined-length out rest in
+    omega (size, later, both_parts)
+
+-- So after n rounds, the first n tokens are those of n steps of ordinary
+-- greedy decoding.
+pub spec-lossless-cut : {S : Type 0} (step : S → ℕ → S) (pick : S → ℕ) (verify : S → List ℕ → List ℕ)
+    (rows_exact : (s : S) (ds : List ℕ) → verify s ds ≡ rows step pick s ds)
+    (drafter : ℕ → S → List ℕ) (r n : ℕ) (s : S) → n ≤ length (speculate step verify drafter r s) →
+    take n (speculate step verify drafter r s) ≡ greedy step pick s n
+spec-lossless-cut step pick verify rows_exact drafter r n s below =
+    ap (take n) (spec-lossless step pick verify rows_exact drafter r s)
+      ∙ greedy-take step pick n (length (speculate step verify drafter r s)) s below
+
+-- The rollback of the key-value cache. A pass wrote the pending token t and
+-- the whole draft after the c tokens on file. Keeping c + a + 1 of them
+-- leaves t and the accepted tokens, and nothing of the rejected ones.
+pub kv-rollback : (c : List ℕ) (t : ℕ) (ds : List ℕ) (a : ℕ) →
+    take (length c + suc a) (c ++ (t ∷ ds)) ≡ c ++ (t ∷ take a ds)
+kv-rollback [] t ds a =
+    let kept : 0 + suc a ≡ suc a = omega in
+    ap (λ n. take n (t ∷ ds)) kept
+kv-rollback (x ∷ c) t ds a =
+    let kept : length (x ∷ c) + suc a ≡ suc (length c + suc a) = omega in
+    ap (λ n. take n (x ∷ (c ++ (t ∷ ds)))) kept ∙ both refl (kv-rollback c t ds a)
+
+-- ---------------------------------------------------------------------------
+-- The shipped round, settle_round
+-- ---------------------------------------------------------------------------
+
+-- For a model whose state is the list of tokens, feeding is appending.
+feed-snoc : (ts h : List ℕ) → feed snoc h ts ≡ h ++ ts
+feed-snoc [] h = sym (append-nil h)
+feed-snoc (t ∷ ts) h = feed-snoc ts (h ++ [ t ]) ∙ append_assoc h [ t ] ts
+
+-- One more pick kept is one more element of the prefix.
+take-next : (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ Some x → take (k + 1) xs ≡ take k xs ++ [ x ]
+take-next [] k x at = absurd (grind (at))
+take-next (y ∷ ys) zero x at = grind (at, take-none ys)
+take-next (y ∷ ys) (suc k) x at =
+    let there : get_elem? ys k ≡ Some x = grind (at) in
+    grind (take-next ys k x there)
+
+take-all : (xs : List ℕ) (m n : ℕ) → length xs ≤ m → length xs ≤ n → take m xs ≡ take n xs
+take-all [] zero zero _ _ = refl
+take-all [] zero (suc n) _ _ = refl
+take-all [] (suc m) zero _ _ = refl
+take-all [] (suc m) (suc n) _ _ = refl
+take-all (x ∷ xs) zero _ in_m _ = absurd (omega only in_m)
+take-all (x ∷ xs) (suc m) zero _ in_n = absurd (omega only in_n)
+take-all (x ∷ xs) (suc m) (suc n) in_m in_n =
+    both refl (take-all xs m n (omega only in_m) (omega only in_n))
+
+-- The clause `lossless`, from what verify_draft_prefix promises.
+settle-lossless : (next : List ℕ → ℕ) (h ds ys : List ℕ) (a : ℕ) → a ≤ length ds → a ≤ length ys →
+    ((j : ℕ) → j < a → get_elem? ds j ≡ get_elem? ys j) → ys ≡ rows_after next h ds →
+    take (a + 1) ys ≡ greedy_after next h (a + 1)
+settle-lossless next h ds ys a in_ds in_ys same exact =
+    let agree : take a ds ≡ take a ys = prefix-agrees ds ys a in_ds in_ys same in
+    let agree_rows : take a ds ≡ take a (rows snoc next h ds) = agree ∙ ap (take a) exact in
+    let one : a + 1 ≡ suc a = omega in
+    ap (take (a + 1)) exact
+      ∙ ap (λ n. take n (rows snoc next h ds)) one
+      ∙ accepted-lossless snoc next a h ds in_ds agree_rows
+      ∙ ap (greedy snoc next h) (sym one)
+
+-- The clause `continues`: a run that was greedy so far still is.
+settle-continues : (next : List ℕ → ℕ) (start h : List ℕ) (n a : ℕ) → h ≡ start ++ greedy_after next start n →
+    h ++ greedy_after next h (a + 1) ≡ start ++ greedy_after next start (n + a + 1)
+settle-continues next start h n a so_far =
+    let out = greedy snoc next start n in
+    let state : h ≡ feed snoc start out = so_far ∙ sym (feed-snoc out start) in
+    let count : n + (a + 1) ≡ n + a + 1 = omega in
+    ap (λ g. g ++ greedy snoc next h (a + 1)) so_far
+      ∙ append_assoc start out (greedy snoc next h (a + 1))
+      ∙ ap (λ g. start ++ (out ++ greedy snoc next g (a + 1))) state
+      ∙ ap (λ g. start ++ g) (greedy-append snoc next n (a + 1) start)
+      ∙ ap (λ k. start ++ greedy snoc next start k) count
+
+-- The loop of settle_round stops when it has kept one more than the accepted
+-- picks, or every pick there is. Either way it has kept `take (a + 1)`.
+kept-enough : (h now xs : List ℕ) (k a : ℕ) → now ≡ h ++ take k xs → k ≤ a + 1 →
+    (a < k) ⊎ (length xs ≤ k) → now ≡ h ++ take (a + 1) xs
+kept-enough h now xs k a is within (inl past) =
+    let whole : k ≡ a + 1 = omega in
+    is ∙ ap (λ n. h ++ take n xs) whole
+kept-enough h now xs k a is within (inr all) =
+    is ∙ ap (λ t. h ++ t) (take-all xs k (a + 1) all (omega only (within, all)))
+
+kept-next : (h now new xs : List ℕ) (k x : ℕ) → now ≡ h ++ take k xs → get_elem? xs k ≡ Some x →
+    new ≡ now ++ [ x ] → new ≡ h ++ take (k + 1) xs
+kept-next h now new xs k x is at pushed =
+    pushed ∙ ap (λ t. t ++ [ x ]) is ∙ append_assoc h (take k xs) [ x ]
+      ∙ ap (λ t. h ++ t) (sym (take-next xs k x at))
+
+pub settle_round-keep-init {𝓁} : settle_round-keep-init-goal {𝓁}
+settle_round-keep-init known =
+    let h = known.args.history.old in
+    (omega, omega, sym (append-nil h) ∙ ap (λ t. h ++ t) (sym (take-none known.args.picks.now)))
+
+pub settle_round-keep-preserved {𝓁} : settle_round-keep-preserved-goal {𝓁}
+settle_round-keep-preserved known =
+    let xs = known.args.picks.now in
+    let one : known.kept.result ≡ known.keep.kept + 1 = known.kept.is in
+    let whole : known.borrow-push.new ≡ known.args.history.old ++ take (known.keep.kept + 1) xs =
+      kept-next known.args.history.old known.keep.history known.borrow-push.new xs known.keep.kept
+        known.element-picks.value known.keep.invariant.2 known.element-picks.is known.push.ensures.value in
+    ( omega (one, known.if-kept-accepted.is)
+    , omega (one, known.if-kept-len.is, known.len.ensures.value)
+    , whole ∙ ap (λ n. known.args.history.old ++ take n xs) (sym one)
+    )
+
+pub settle_round-returns-clause-appends {𝓁} : settle_round-returns-clause-appends-goal {𝓁}
+settle_round-returns-clause-appends known =
+    kept-enough known.args.history.old known.args.history.new known.args.picks.now known.keep.kept
+        known.verify_draft_prefix-accepted.result
+        (known.end-history ∙ known.keep.invariant.2) known.keep.invariant.0
+        (elim known.not-then-kept-accepted.branch [
+          | inl way ↦ inl way.if-kept-accepted.is
+          | inr way ↦ inr (omega (way.len.ensures.value, way.if-kept-len.is))
+        ])
+
+pub settle_round-returns-clause-lossless {𝓁} : settle_round-returns-clause-lossless-goal {𝓁}
+settle_round-returns-clause-lossless known next exact =
+    let found = known.verify_draft_prefix-accepted in
+    let added : known.args.history.new ≡ known.args.history.old ++ take (found.result + 1) known.args.picks.now =
+      kept-enough known.args.history.old known.args.history.new known.args.picks.now known.keep.kept
+          known.verify_draft_prefix-accepted.result
+          (known.end-history ∙ known.keep.invariant.2) known.keep.invariant.0
+          (elim known.not-then-kept-accepted.branch [
+            | inl way ↦ inl way.if-kept-accepted.is
+            | inr way ↦ inr (omega (way.len.ensures.value, way.if-kept-len.is))
+          ]) in
+    added
+      ∙ ap (λ t. known.args.history.old ++ t)
+          (settle-lossless next known.args.history.old known.args.draft.now known.args.picks.now found.result
+            found.ensures.within_draft found.ensures.within_target found.ensures.pointwise exact)
+
+pub settle_round-returns-clause-continues {𝓁} : settle_round-returns-clause-continues-goal {𝓁}
+settle_round-returns-clause-continues known next start n so_far exact =
+    settle_round-returns-clause-lossless known next exact
+      ∙ settle-continues next start known.args.history.old n known.verify_draft_prefix-accepted.result so_far
+
+-- ---------------------------------------------------------------------------
+-- The default tactic
+-- ---------------------------------------------------------------------------
+
+-- `auto` for lengths and integers, and the three facts about products.
+pub ruleset default_tactic = (auto, row-start, slot-bound, row-bound)

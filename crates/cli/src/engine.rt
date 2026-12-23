@@ -1,0 +1,173 @@
+//! What a backend provides.
+
+use std::time::Instant;
+
+use crate::lanes::Lanes;
+use crate::sampler::{Chooser, Constraint, Sampling};
+
+/// When a generation's steps ran. Rates are derived from these and are never stored on their own.
+#[derive(Clone, Copy, Default)]
+pub struct Timing {
+    pub prompt_tokens: usize,
+    pub generated: usize,
+    /// From the start of the prompt to the first generated token.
+    pub prefill_ns: u64,
+    /// From the first generated token to the last.
+    pub decode_ns: u64,
+    /// Tokens that a draft proposed, and how many of those the target kept. Both are 0 without a draft.
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+impl Timing {
+    pub fn prefill_rate(&self) -> f64 {
+        rate(self.prompt_tokens, self.prefill_ns)
+    }
+
+    /// The first token belongs to the prefill, so `decode_ns` covers one step fewer than there are tokens.
+    pub fn decode_rate(&self) -> f64 {
+        rate(self.generated.saturating_sub(1), self.decode_ns)
+    }
+}
+
+/// A rate per second, or 0 if no time was measured.
+pub fn rate(count: usize, nanos: u64) -> f64 {
+    if nanos == 0 { 0.0 } else { count as f64 * 1e9 / nanos as f64 }
+}
+
+pub trait Engine {
+    /// Such as `cpu` or `cuda-dense`.
+    fn backend(&self) -> &str;
+
+    fn max_context(&self) -> usize;
+
+    /// Whether a draft model proposes tokens.
+    fn is_speculative(&self) -> bool;
+
+    /// Generates up to `limit` tokens greedily, from an empty context.
+    ///
+    /// Each token goes to `on_token` as soon as it is known. If that returns false, the generation ends there.
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String>;
+
+    /// Whether `generate_sampled` can do more than take the likeliest token.
+    fn can_sample(&self) -> bool {
+        false
+    }
+
+    /// The same as `generate`, but chooses tokens as `sampling` says.
+    fn generate_sampled(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        if sampling.is_greedy() {
+            return self.generate(prompt, limit, on_token);
+        }
+        Err(format!("the `{}` engine only takes the likeliest token, so set the temperature to 0", self.backend()))
+    }
+
+    /// Whether `generate_constrained` can keep a text to a grammar.
+    fn can_constrain(&self) -> bool {
+        false
+    }
+
+    /// The same as `generate_sampled`, but the text also has to fit a grammar. It ends early where nothing fits.
+    fn generate_constrained(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        constraint: Option<Constraint<'_>>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        if constraint.is_none() {
+            return self.generate_sampled(prompt, limit, sampling, on_token);
+        }
+        Err(format!("the `{}` engine has no logits for a grammar to choose from", self.backend()))
+    }
+
+    /// Whether `with_lanes` works, so that the engine can go on with several texts in turn.
+    fn can_interleave(&self) -> bool {
+        false
+    }
+
+    /// Gives `body` this many contexts that share the model's weights.
+    fn with_lanes(&mut self, _count: usize, _body: &mut dyn FnMut(&mut dyn Lanes)) -> Result<(), String> {
+        Err(format!("the `{}` engine holds one context", self.backend()))
+    }
+}
+
+/// What generating needs of a model. Its context starts with the prompt.
+pub trait Steps {
+    /// Runs the prompt, and gives the likeliest token after it.
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize, String>;
+
+    /// Runs one more token at a position, and gives the likeliest one after it. `logits` only has to work afterwards if
+    /// `wants_logits`.
+    fn next(&mut self, token: usize, position: usize, wants_logits: bool) -> Result<usize, String>;
+
+    fn logits(&self) -> &[f32];
+}
+
+/// Checks what a generation asks of a model with so many tokens and so much context.
+pub fn check(prompt: &[u32], limit: usize, sampling: &Sampling, vocab: usize, context: usize) -> Result<(), String> {
+    sampling.check()?;
+    let room = context.checked_sub(prompt.len());
+    if prompt.is_empty() || limit == 0 || room.is_none_or(|it| it < limit) {
+        return Err(format!("{} and {limit} tokens don't fit in the context", prompt.len()));
+    }
+    match prompt.iter().find(|&&it| it as usize >= vocab) {
+        Some(id) => Err(format!("the model has no token {id}")),
+        None => Ok(()),
+    }
+}
+
+/// Generates up to `limit` tokens. The engine already knows the likeliest token, so without a chooser nobody looks at the
+/// logits.
+pub fn generate(
+    steps: &mut dyn Steps,
+    prompt: &[u32],
+    limit: usize,
+    mut chooser: Option<Chooser<'_>>,
+    on_token: &mut dyn FnMut(u32) -> bool,
+) -> Result<Timing, String> {
+    let start = Instant::now();
+    let mut next = steps.prompt(prompt)?;
+    let mut is_stuck = false;
+    if let Some(it) = &mut chooser {
+        match it.choose(steps.logits()) {
+            Some(token) => next = token,
+            None => is_stuck = true,
+        }
+    }
+    let first = start.elapsed();
+
+    let (mut last, mut generated) = (first, !is_stuck as usize);
+    while !is_stuck && on_token(next as u32) && generated < limit {
+        next = steps.next(next, prompt.len() + generated - 1, chooser.is_some())?;
+        if let Some(it) = &mut chooser {
+            // Nothing fits the grammar after what there is.
+            let Some(token) = it.choose(steps.logits()) else {
+                break;
+            };
+            next = token;
+        }
+        generated += 1;
+        last = start.elapsed();
+    }
+    Ok(Timing {
+        prompt_tokens: prompt.len(),
+        generated,
+        prefill_ns: first.as_nanos() as u64,
+        decode_ns: (last - first).as_nanos() as u64,
+        drafted: 0,
+        accepted: 0,
+    })
+}

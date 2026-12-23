@@ -1,0 +1,207 @@
+//! Greedy generation with independent recurrent state and KV per live slot.
+use crate::{MoeCliConfig,Model,Result,run};
+use moe_gpu::scheduler::Scheduler;
+use std::time::Instant;
+
+struct Request {
+    prompt: Vec<usize>,
+    output: Vec<usize>,
+    peaks: Vec<f32>,
+}
+
+fn quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0'..='\u{1f}' => out.push_str(&format!("\\u{:04x}",c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn peak_kib() -> Result<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|_| "cannot read process RSS")?;
+    let value = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|s| s.split_whitespace().next()).ok_or("missing VmHWM")?;
+    value.parse::<usize>().map_err(|_| "invalid VmHWM".into())
+}
+
+fn rate(tokens: usize, ns: u64) -> f64 {
+    if ns == 0 { 0.0 } else { tokens as f64 * 1e9 / ns as f64 }
+}
+
+pub(crate) fn generate(cfg: MoeCliConfig<'_>, prompts: &[&str], index_only: bool, host_limit: Option<usize>, warmup: bool) -> Result<()> {
+    let np = cfg.np;
+    if !(1..=8).contains(&np) || !(1..=256).contains(&cfg.n) || cfg.cache_mib > 65536 {
+        return Err("expected 1..8 slots, 1..256 tokens and a cache limit in MiB".into());
+    }
+    let cached_before = crate::mem_kib("Cached:");
+    let m = Model::open(cfg.model,None,false)?;
+    if !m.mx() || m.partial { return Err("generation requires a complete MXFP4 checkpoint".into()); }
+    let vocab = m.vocabulary()?;
+    let mut requests = Vec::new();
+    let mut capacity = 0;
+    // One prompt replicates for throughput measurement. Repeated -p options
+    // form a queue: recycle a finished slot before the next forward pass.
+    let count = if prompts.len() > 1 { prompts.len() } else { np };
+    for j in 0..count {
+        let prompt = match (cfg.prompt,cfg.tokens) {
+            (Some(text),None) => vocab.encode(prompts.get(j).copied().unwrap_or(text))?,
+            (None,Some(ids)) => {
+                let mut row = Vec::new();
+                for item in ids.split(',') {
+                    let id = item.trim().parse::<usize>().map_err(|_| "invalid --tokens list")?;
+                    if id >= 262144 || row.len() >= 256 { return Err("token or context out of range".into()); }
+                    row.push(id);
+                }
+                row
+            }
+            _ => return Err("give one of -p TEXT or --tokens ID,ID,...".into()),
+        };
+        if prompt.is_empty() || prompt.len()+cfg.n-1 > 256 {
+            return Err("need 1..256 forward positions including the prompt".into());
+        }
+        capacity = capacity.max(prompt.len()+cfg.n-1);
+        if index_only { println!("prompt_ids={prompt:?} prompt={}",quote(&vocab.decode(&prompt)?)); }
+        requests.push(Request { prompt,output:Vec::new(),peaks:Vec::new() });
+    }
+    if index_only { return Ok(()); }
+    let (graph,mut pipe,vram,cache) = run::prepare(m,np,capacity,true,cfg.cache_mib,host_limit)?;
+    let mut first = String::from("null");
+    let mut expected = Vec::new();
+    if warmup {
+        let initial = pass(&graph,&mut pipe,&mut requests,np,capacity,cfg.n,vocab.eos)?;
+        pipe.driver_mut().probe = true;
+        first = format!("{{{}}}",initial.json());
+        eprintln!("first_pass={first}");
+        for req in &mut requests {
+            expected.push(req.output.clone());
+            req.output.clear();
+            req.peaks.clear();
+        }
+    }
+    let stats = pass(&graph,&mut pipe,&mut requests,np,capacity,cfg.n,vocab.eos)?;
+    if warmup && requests.iter().zip(&expected).any(|(r,ids)| &r.output != ids) {
+        return Err("warm generation changed token IDs".into());
+    }
+    let mut rows = Vec::new();
+    for r in &requests {
+        if r.output.is_empty() { return Err("incomplete generation".into()); }
+        let text = vocab.decode(&r.output)?;
+        println!("{text}");
+        rows.push(format!(
+            "{{\"prompt\":{},\"prompt_ids\":{:?},\"output\":{},\"output_ids\":{:?},\"top1_logits\":{:?}}}",
+            quote(&vocab.decode(&r.prompt)?),r.prompt,quote(&text),r.output,r.peaks));
+    }
+    let d = pipe.driver();
+    let host_cache_bytes = d.host_bytes();
+    let rss = peak_kib()?;
+    if rss > 2560*1024 + host_cache_bytes/1024 { return Err("peak RSS exceeded host budget".into()); }
+    let vram_mib = vram as f64 / 1048576.0;
+    let rss_mib = rss as f64 / 1024.0;
+    eprintln!("{} peak_rss_mib={rss_mib} vram_delta_mib={vram_mib}",stats.json());
+    if let Some(path) = cfg.receipt {
+        let name = std::path::Path::new(cfg.model).file_name().and_then(|n| n.to_str()).ok_or("model name")?;
+        let mut json = format!("{{\n  \"model\":{}, \"moe\":{{\"live\":true}}, \"np\":{np}, \"sampling\":\"greedy\",\n",quote(name));
+        let before = cached_before.ok_or("missing Cached before run")?;
+        let after = crate::mem_kib("Cached:").ok_or("missing Cached after run")?;
+        let delta = after as i64 - before as i64;
+        json.push_str(&format!("  \"warmup_pass\":{first},\n  {},\n",stats.json()));
+        json.push_str(&format!("  \"cache_bytes\":{cache}, \"host_cache_bytes\":{host_cache_bytes},\n"));
+        json.push_str(&format!("  \"cached_before_kib\":{before}, \"cached_after_kib\":{after}, \"cached_delta_kib\":{delta},\n"));
+        json.push_str(&format!("  \"peak_rss_mib\":{rss_mib}, \"vram_delta_mib\":{vram_mib}, \"pin_bytes\":{},\n",d.staging.len()*d.model.width()));
+        json.push_str(&format!("  \"sequences\":[{}]\n}}\n",rows.join(",\n    ")));
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+            .map_err(|e| format!("create receipt: {e}"))?;
+        file.write_all(json.as_bytes()).map_err(|e| format!("write receipt: {e}"))?;
+    }
+    Ok(())
+}
+
+struct Stats {
+    prefill: usize, prefill_ns: u64,
+    decode: usize, decode_ns: u64,
+    mixed: usize, mixed_ns: u64, padded: usize,
+    route_reads: usize, groups: usize, misses: usize, reads: usize, demotions: usize,
+}
+
+impl Stats {
+    fn json(&self) -> String {
+        let hits = self.groups-self.misses;
+        let host = self.misses-self.reads;
+        let share = |count: usize| count as f64 / self.groups.max(1) as f64;
+        let mut s = format!("\"prefill_tokens\":{}, \"prefill_ns\":{}, \"prefill_tokens_per_second\":{},\n",self.prefill,self.prefill_ns,rate(self.prefill,self.prefill_ns));
+        s.push_str(&format!("  \"decode_tokens\":{}, \"decode_ns\":{}, \"decode_tokens_per_second\":{},\n",self.decode,self.decode_ns,rate(self.decode,self.decode_ns)));
+        s.push_str(&format!("  \"mixed_rows\":{}, \"mixed_ns\":{}, \"padded_rows\":{},\n",self.mixed,self.mixed_ns,self.padded));
+        s.push_str(&format!("  \"route_reads\":{},\n",self.route_reads));
+        s.push_str(&format!("  \"cache_hits\":{hits}, \"cache_misses\":{}, \"cache_hit_rate\":{},\n",self.misses,share(hits)));
+        s.push_str(&format!("  \"host_cache_hits\":{host}, \"demotions\":{}, \"disk_reads\":{},\n",self.demotions,self.reads));
+        s.push_str(&format!("  \"tier1_hit_rate\":{}, \"tier2_hit_rate\":{}, \"tier3_miss_rate\":{}",share(hits),share(host),share(self.reads)));
+        s
+    }
+}
+
+fn pass(graph: &run::Graph,pipe: &mut moe_gpu::dma::Pipeline<crate::Backend>,
+        requests: &mut [Request],np: usize,capacity: usize,limit: usize,eos: usize) -> Result<Stats> {
+    let d = pipe.driver();
+    let reads_before = d.route_reads;
+    let start_counts = (d.groups,d.misses,d.reads,d.demotions);
+    let mut scheduler = Scheduler::new(np,capacity).ok_or("invalid batch")?;
+    let mut occupant = vec![0usize;np];
+    let mut next = 0;
+    let (mut prefill,mut decode,mut mixed) = (0usize,0usize,0usize);
+    let (mut prefill_ns,mut decode_ns,mut mixed_ns) = (0u64,0u64,0u64);
+    let mut padded = 0;
+    loop {
+        while next < requests.len() {
+            let Some(ticket) = scheduler.admit(0) else { break; };
+            occupant[ticket.slot] = next;
+            next += 1;
+        }
+        let batch = scheduler.batch();
+        if batch.is_empty() { break; }
+        let start = Instant::now();
+        let mut ids = vec![0usize;np];
+        let mut pos = vec![0u16;np];
+        let mut pp = 0;
+        for step in &batch {
+            let j = step.ticket.slot;
+            let req = &requests[occupant[j]];
+            pos[j] = step.position as u16;
+            ids[j] = if step.position < req.prompt.len() {
+                pp += 1;
+                req.prompt[step.position]
+            } else { *req.output.last().ok_or("no previous prediction")? };
+        }
+        // Idle lanes are reset at position zero and excluded from throughput.
+        padded += np-batch.len();
+        let (winners,peaks) = graph.forward(pipe,&ids,&pos)?;
+        let ns = start.elapsed().as_nanos() as u64;
+        if pp == batch.len() { prefill += pp; prefill_ns += ns; }
+        else if pp == 0 { decode += batch.len(); decode_ns += ns; }
+        else { mixed += batch.len(); mixed_ns += ns; }
+        for step in batch {
+            if !scheduler.commit(step) { return Err("stale step".into()); }
+            let j = step.ticket.slot;
+            let req = &mut requests[occupant[j]];
+            if step.position+1 >= req.prompt.len() {
+                let id = winners[j];
+                req.output.push(id);
+                req.peaks.push(peaks[j]);
+                if (id == eos || req.output.len() == limit) && !scheduler.release(step.ticket) {
+                    return Err("stale ticket".into());
+                }
+            }
+        }
+    }
+    pipe.finish().map_err(|e| format!("finish: {e:?}"))?;
+    let d = pipe.driver();
+    Ok(Stats { prefill,prefill_ns,decode,decode_ns,mixed,mixed_ns,padded,
+        route_reads:d.route_reads-reads_before, groups:d.groups-start_counts.0, misses:d.misses-start_counts.1,
+        reads:d.reads-start_counts.2, demotions:d.demotions-start_counts.3 })
+}

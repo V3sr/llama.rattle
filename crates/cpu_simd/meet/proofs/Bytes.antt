@@ -1,0 +1,136 @@
+-- What the byte products of small numbers give, lane by lane.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use Size, bits, bytes, joined, lane, size16, size32, size8
+use RattleAssembly.Vector as V
+from native.Nat use mod-eq_of_lt, mul-le-mul, mul_comm
+from std.Bool use true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub product : (a b : ℕ) → a ≤ 15 → b < 256 → a * b ≤ 3825
+product a b small is_byte = mul-le-mul {n₂ = 15} {m₂ = 255} small omega
+
+pub scaled : (a b : ℕ) → a ≤ 30600 → b < 256 → a * b ≤ 7803000
+scaled a b small is_byte = mul-le-mul {n₂ = 30600} {m₂ = 255} small omega
+
+abbrev pub on_lanes : V.OnIntegers → Size → (count a b : ℕ) → ℕ
+on_lanes o size count a b =
+    joined size count λ k. V.on_integers o size (lane size k a) (lane size k b)
+
+abbrev pub spread : ℕ → ℕ
+spread n = joined size32 8 λ _. lane size32 0 n
+
+pub spread-byte : (g : ℕ → ℕ) (j : ℕ)
+    → ((k : ℕ) → k < 4 → g k < 256)
+    → j < 32
+    → lane size8 j (spread (joined size8 4 g)) ≡ g (j % 4)
+spread-byte g j small is_in =
+    let n = joined size8 4 g in
+    let within_dword : j % 4 < 4 = omega in
+    let first : 4 * 0 + j % 4 ≡ j % 4 = omega in
+    let split : 4 * (j / 4) + j % 4 ≡ j = omega in
+    ap (λ j. lane size8 j (spread n)) (sym split)
+    ∙ sym (lane-lane size8 size32 4 (j % 4) (j / 4) (spread n) refl within_dword)
+    ∙ ap (lane size8 (j % 4))
+        (lane-joined size32 (j / 4) 8 (λ _. lane size32 0 n) omega ∙ mod-eq_of_lt (lane-lt size32 0 n))
+    ∙ lane-lane size8 size32 4 (j % 4) 0 n refl within_dword
+    ∙ ap (λ j. lane size8 j n) first
+    ∙ lane-joined size8 (j % 4) 4 g within_dword
+    ∙ mod-eq_of_lt (small (j % 4) within_dword)
+
+not_negative : (n : ℕ) → n ≤ 127 → sign_extended size8 size32 n ≡ n
+not_negative n small = grind
+
+clamped : (n : ℕ) → n ≤ 32767 → V.nearest true size16 (n % 2 ^ 32) % 2 ^ 16 ≡ n
+clamped n small = let same : n % 2 ^ 32 ≡ n = omega in rw same grind
+
+pub products-lane : (a b m : ℕ)
+    → m < 16
+    → ((j : ℕ) → j < 32 → lane size8 j b ≤ 15)
+    → lane size16 m (on_lanes V.byte_products size16 16 a b)
+      ≡ lane size8 (2 * m) b * lane size8 (2 * m) a
+        + lane size8 (2 * m + 1) b * lane size8 (2 * m + 1) a
+products-lane a b m is_in small =
+    let even : 2 * m + 0 ≡ 2 * m = omega in
+    let p = lane size8 (2 * m) a in
+    let q = lane size8 (2 * m) b in
+    let p' = lane size8 (2 * m + 1) a in
+    let q' = lane size8 (2 * m + 1) b in
+    let is_byte : p < 256 = lane-lt size8 (2 * m) a in
+    let is_byte' : p' < 256 = lane-lt size8 (2 * m + 1) a in
+    let is_small : q ≤ 15 = small (2 * m) omega in
+    let is_small' : q' ≤ 15 = small (2 * m + 1) omega in
+    let one : q * p ≤ 3825 = product q p is_small is_byte in
+    let two : q' * p' ≤ 3825 = product q' p' is_small' is_byte' in
+    lane-joined size16 m 16 _ is_in
+    ∙ rw (lane-lane size8 size16 2 0 m a refl omega, lane-lane size8 size16 2 1 m a refl omega,
+        lane-lane size8 size16 2 0 m b refl omega, lane-lane size8 size16 2 1 m b refl omega, even,
+        not_negative q omega, not_negative q' omega, mul_comm p q, mul_comm p' q')
+        (clamped (0 + q * p + q' * p') omega ∙ omega)
+
+pub sum-lane : (size : Size) (count k a b : ℕ)
+    → k < count
+    → lane size k (on_lanes V.sum size count a b) ≡ (lane size k a + lane size k b) % 2 ^ bits size
+sum-lane size count k a b is_in = lane-joined size k count _ is_in
+
+not_negative16 : (n : ℕ) → n ≤ 32767 → sign_extended size16 size32 n ≡ n
+not_negative16 n small = grind
+
+-- Two sums of products, by a factor each.
+pub dword-lane : (h f r : ℕ)
+    → r < 8
+    → ((m : ℕ) → m < 16 → lane size16 m h ≤ 30600)
+    → ((m : ℕ) → m < 16 → lane size16 m f < 256)
+    → (lane size32 r (on_lanes V.signed_products size32 8 h f)
+        ≡ lane size16 (2 * r) h * lane size16 (2 * r) f
+          + lane size16 (2 * r + 1) h * lane size16 (2 * r + 1) f)
+      × lane size32 r (on_lanes V.signed_products size32 8 h f) ≤ 15606000
+dword-lane h f r is_in small is_byte =
+    let even : 2 * r + 0 ≡ 2 * r = omega in
+    let p = lane size16 (2 * r) h in
+    let q = lane size16 (2 * r) f in
+    let p' = lane size16 (2 * r + 1) h in
+    let q' = lane size16 (2 * r + 1) f in
+    let a : p ≤ 30600 = small (2 * r) omega in
+    let b : q < 256 = is_byte (2 * r) omega in
+    let a' : p' ≤ 30600 = small (2 * r + 1) omega in
+    let b' : q' < 256 = is_byte (2 * r + 1) omega in
+    let one : p * q ≤ 7803000 = scaled p q a b in
+    let two : p' * q' ≤ 7803000 = scaled p' q' a' b' in
+    let same : lane size32 r (on_lanes V.signed_products size32 8 h f) ≡ p * q + p' * q' =
+      lane-joined size32 r 8 _ is_in
+      ∙ rw (lane-lane size16 size32 2 0 r h refl omega, lane-lane size16 size32 2 1 r h refl omega,
+          lane-lane size16 size32 2 0 r f refl omega, lane-lane size16 size32 2 1 r f refl omega,
+          even, not_negative16 p omega, not_negative16 q omega, not_negative16 p' omega,
+          not_negative16 q' omega)
+          omega in
+    (same, rw same omega)
+
+abbrev pub plus : ℕ → ℕ → ℕ
+plus = on_lanes V.sum size16 16
+
+pub sum-four : (a b c d m : ℕ)
+    → m < 16
+    → lane size16 m a ≤ 7650
+    → lane size16 m b ≤ 7650
+    → lane size16 m c ≤ 7650
+    → lane size16 m d ≤ 7650
+    → lane size16 m (plus (plus (plus a b) c) d)
+      ≡ lane size16 m a + lane size16 m b + lane size16 m c + lane size16 m d
+sum-four a b c d m is_in a_small b_small c_small d_small =
+    let one = sum-lane size16 16 m a b is_in in
+    let two = sum-lane size16 16 m (plus a b) c is_in in
+    let three = sum-lane size16 16 m (plus (plus a b) c) d is_in in
+    let first : lane size16 m (plus a b) ≡ lane size16 m a + lane size16 m b = omega in
+    let second : lane size16 m (plus (plus a b) c)
+        ≡ lane size16 m a + lane size16 m b + lane size16 m c = omega in
+    omega
+
+pub widened-lane : (g : ℕ → ℕ) (m : ℕ)
+    → m < 16
+    → g m < 256
+    → lane size16 m (joined size16 16 λ k. lane size8 k (joined size8 16 g)) ≡ g m
+widened-lane g m is_in small =
+    lane-joined size16 m 16 _ is_in ∙ rw (lane-joined size8 m 16 g is_in) omega

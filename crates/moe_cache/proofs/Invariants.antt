@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.moe_cache.crate.given use
+    cache-find-given, cache-oldest-given, router-best_unused-given, router-route_topk-given
+from Rattle.moe_cache.specs use all_distinct, picked
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, length, min, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+
+abbrev pub cache-find {𝓁} : cache-find-given {𝓁, _}
+cache-find = record {
+    loop-i = λ now. (now.i ≤ length now.resident.now)
+        × ((j : ℕ) → j < now.i → get_elem? now.resident.now j ≢ Some now.page);
+    loop-i-measure = λ now. length now.resident - now.i;
+}
+
+-- The victim is the oldest of the slots before i.
+abbrev pub cache-oldest {𝓁} : cache-oldest-given {𝓁, _}
+cache-oldest = record {
+    loop-i = λ now. (now.victim < length now.stamps.now) × (now.i ≤ length now.stamps.now) × (now.victim < now.i)
+        × ((j s v : ℕ) → j < now.i → get_elem? now.stamps.now j ≡ Some s →
+            get_elem? now.stamps.now now.victim ≡ Some v → v ≤ s);
+    loop-i-measure = λ now. length now.stamps - now.i;
+}
+
+abbrev pub router-best_unused {𝓁} : router-best_unused-given {𝓁, _}
+router-best_unused = record {
+    loop-e = λ now. (now.best ≤ length now.logits.now)
+        × (now.best < length now.logits.now → get_elem? now.used.now now.best ≡ Some false);
+}
+
+abbrev pub router-route_topk {𝓁} : router-route_topk-given {𝓁, _}
+router-route_topk = record {
+    pick = λ now. (now.count ≤ now.cap) × (now.cap ≤ 8) × (now.cap ≤ now.top_k)
+        × (now.cap ≤ length now.logits.now) × (length now.logits.now ≤ 256)
+        × (length now.used ≡ 256) × (length now.experts ≡ 8) × (length now.chosen ≡ 8)
+        × picked (length now.logits.now) now.count now.experts now.used
+        × all_distinct now.count now.experts;
+    pick-measure = λ now. now.cap - now.count;
+}

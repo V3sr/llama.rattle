@@ -1,0 +1,75 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The roots of //:llama_rattle_cpu and //:llama_rattle_gpu.
+exports_files([
+    "src/bin_cpu.rt",
+    "src/bin_gpu.rt",
+])
+
+_MAINS = glob([
+    "src/bin_*.rt",
+    "src/cpu_*.rt",
+    "src/main_*.rt",
+])
+
+# GGUF metadata, the tokenizer, receipts, the terminal chat and the HTTP server.
+rattle_library(
+    name = "cli_core",
+    const_eval = True,
+    srcs = glob(
+        ["src/*.rt"],
+        exclude = _MAINS,
+    ),
+    root = "src/lib.rt",
+    deps = [
+        "//crates/format",
+        "//crates/grammar",
+        "//crates/hf_fetch",
+        "//crates/model_registry",
+        "//crates/repl_server",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_library(
+    name = "cli_cpu",
+    srcs = ["src/main_cpu.rt"] + glob(["src/cpu_*.rt"]),
+    root = "src/main_cpu.rt",
+    specs = [],
+    deps = [
+        ":cli_core",
+        "//crates/cpu_kernels",
+        "//crates/cpu_simd",
+        "//crates/format",
+        "//crates/ggml_quants",
+        "//crates/model_registry",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_library(
+    name = "cli_gpu",
+    srcs = ["src/main_gpu.rt"],
+    root = "src/main_gpu.rt",
+    specs = [],
+    deps = [
+        ":cli_core",
+        "//crates/cuda_ptx",
+        "//crates/format",
+        "//crates/gguf_repack",
+        "//crates/moe_gpu:moe_gpu_cuda",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "cli_core_test",
+    size = "small",
+    crate = ":cli_core",
+)
+
+rattle_test(
+    name = "cli_cpu_test",
+    size = "small",
+    crate = ":cli_cpu",
+)

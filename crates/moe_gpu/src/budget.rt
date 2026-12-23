@@ -1,0 +1,47 @@
+#![dialect(Rattle)]
+
+/// Reserve the non-expert allocations first. Exhaustion leaves no cache.
+#[total]
+pub fn moe_cache_fit_slots(free_vram: usize, reserve: usize, kv_bytes: usize, dense_bytes: usize,
+                           expert_bytes: usize, total_experts: usize) -> usize
+    ensures capacity { result ≤ total_experts }
+    ensures fits { result * expert_bytes ≤ specs.available free_vram reserve kv_bytes dense_bytes }
+{
+    if expert_bytes == 0 {
+        return 0;
+    }
+    let available = free_vram.saturating_sub(reserve).saturating_sub(kv_bytes).saturating_sub(dense_bytes);
+    let quotient = available / expert_bytes;
+    let count = if quotient < total_experts { quotient } else { total_experts };
+    let Some(bytes) = count.checked_mul(expert_bytes) else {
+        return 0
+    };
+    if bytes <= available { count } else { 0 }
+}
+
+/// A returned offset covers a complete nonempty page in a representable allocation.
+#[total]
+pub fn slot_page_offset(slot: usize, vram_slots: usize, expert_bytes: usize) -> Option<usize>
+    ensures inside {
+        (start : ℕ) → result ≡ Some start →
+        (slot < vram_slots) × (0 < expert_bytes) × (start ≡ slot * expert_bytes)
+        × (start + expert_bytes ≤ vram_slots * expert_bytes) × (vram_slots * expert_bytes < 2 ^ usize_bits)
+    }
+{
+    if slot >= vram_slots || expert_bytes == 0 {
+        return None;
+    }
+    let Some(_size) = vram_slots.checked_mul(expert_bytes) else {
+        return None
+    };
+    prove! { slot * expert_bytes + expert_bytes ≤ vram_slots * expert_bytes };
+    Some(slot * expert_bytes)
+}
+
+#[total]
+pub fn batch_slot_valid(slot_id: usize, np_max: usize, seq_pos: usize, max_ctx: usize) -> bool
+    ensures valid { result ≡ true → (0 < np_max) × (np_max ≤ 32) × (slot_id < np_max) × (seq_pos < max_ctx) }
+    ensures complete { 0 < np_max → np_max ≤ 32 → slot_id < np_max → seq_pos < max_ctx → result ≡ true }
+{
+    np_max > 0 && np_max <= 32 && slot_id < np_max && seq_pos < max_ctx
+}

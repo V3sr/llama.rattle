@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ggml_quants",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "ggml_quants_test",
+    size = "small",
+    crate = ":ggml_quants",
+)

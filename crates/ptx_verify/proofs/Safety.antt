@@ -1,0 +1,404 @@
+-- Machine-checked AnTT proofs of the Two-Thread Barrier-Interval Safety
+-- Meta-Theorem for PTX 9.0 GPU kernels. Zero axioms.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, inl, inr, leb, length, ltb, max, min, not,
+    refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+from native.Nat use div-add-mod', mod-lt, mul-le-mul_right, mul-mod_left
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.ptx_verify.types use BufCap
+from Rattle.ptx_verify.specs use
+    access_aligned, access_bounds, affine_1d, affine_2d, affine_3d, barrier_uniform,
+    caps_may_conflict, cp_async_double_buf_ok, cp_stage_off, global_access_safe,
+    global_access_safe_b, intervals_disjoint, intervals_disjoint_b, launch_non_aliasing,
+    linear_1d_grid_ok, linear_tid, mixed_radix_2d_ok, mixed_radix_3d_ok, mode_permits,
+    mode_ro, mode_rw, quotient_uniform_ok, shared_access_safe, shared_access_safe_b,
+    taint_join, taint_uniform
+
+-- ---------------------------------------------------------------------------
+-- Constructive order trichotomy on ℕ (zero classical axioms!)
+-- ---------------------------------------------------------------------------
+
+pub nat-trichotomy : (a b : ℕ) → (a < b) ⊎ ((a ≡ b) ⊎ (b < a))
+nat-trichotomy zero zero = inr (inl refl)
+nat-trichotomy zero (suc b) = inl omega
+nat-trichotomy (suc a) zero = inr (inr omega)
+nat-trichotomy (suc a) (suc b) =
+    elim (nat-trichotomy a b) [
+        inl lt ↦ inl (omega only lt)
+      | inr rest ↦ elim rest [
+            inl eq ↦ inr (inl (ap suc eq))
+          | inr gt ↦ inr (inr (omega only gt))
+        ]
+    ]
+
+pub nat-ne-order : (a b : ℕ) → a ≢ b → (a < b) ⊎ (b < a)
+nat-ne-order a b neq =
+    elim (nat-trichotomy a b) [
+        inl lt ↦ inl lt
+      | inr rest ↦ elim rest [
+            inl eq ↦ absurd (neq eq)
+          | inr gt ↦ inr gt
+        ]
+    ]
+
+-- ---------------------------------------------------------------------------
+-- 1. Alignment & Bounds Preservation Theorems
+-- ---------------------------------------------------------------------------
+
+-- Adding an aligned offset to an aligned base preserves w-byte alignment.
+pub aligned-sum : (base off w : ℕ) → 0 < w → base % w ≡ 0 → off % w ≡ 0 → (base + off) % w ≡ 0
+aligned-sum base off w pos_w h_base h_off =
+    let sb : base / w * w + base % w ≡ base = div-add-mod' base w in
+    let so : off / w * w + off % w ≡ off = div-add-mod' off w in
+    let whole : base + off ≡ (base / w + off / w) * w = grind (sb, so, h_base, h_off) in
+    rw whole (mul-mod_left (base / w + off / w) w)
+
+-- Scaling any index by a w-aligned stride preserves w-byte alignment.
+pub aligned-mul : (i stride w : ℕ) → 0 < w → stride % w ≡ 0 → (i * stride) % w ≡ 0
+aligned-mul i stride w pos_w h_s =
+    let ss : stride / w * w + stride % w ≡ stride = div-add-mod' stride w in
+    let whole : i * stride ≡ (i * (stride / w)) * w = grind (ss, h_s) in
+    rw whole (mul-mod_left (i * (stride / w)) w)
+
+-- A safe global access yields a physically aligned address inside [base, base + len).
+pub global-access-physical : (base off w len : ℕ) (is_write : Bool) (mode : ℕ) →
+    global_access_safe base off w len is_write mode →
+    ((base + off) % w ≡ 0) × (base + off + w ≤ base + len) × (base + off + w ≤ 2 ^ 64)
+global-access-physical base off w len is_write mode safe =
+    let (pos_w, h_base, h_off, h_in, h_nowrap, _) = safe in
+    (aligned-sum base off w pos_w h_base h_off, omega (h_in), omega (h_in, h_nowrap))
+
+-- ---------------------------------------------------------------------------
+-- 2. Mixed-Radix Injectivity & Disjointness Theorems (1D, 2D, 3D)
+-- ---------------------------------------------------------------------------
+
+-- Helper: a < b implies a * s + s <= b * s.
+pub step-mul : (a b s : ℕ) → a < b → a * s + s ≤ b * s
+step-mul a b s lt =
+    let next : a + 1 ≤ b = omega only lt in
+    let prod : (a + 1) * s ≤ b * s = mul-le-mul_right s next in
+    grind (prod)
+
+-- 1D Strided Disjointness: distinct indices with stride >= w access disjoint byte intervals.
+pub stride-disjoint-1d : (base i1 i2 stride w : ℕ) →
+    0 < w → w ≤ stride → i1 ≢ i2 →
+    intervals_disjoint (affine_1d base i1 stride) w (affine_1d base i2 stride) w
+stride-disjoint-1d base i1 i2 stride w pos_w wide neq =
+    elim (nat-ne-order i1 i2 neq) [
+        inl lt ↦
+          let gap : i1 * stride + stride ≤ i2 * stride = step-mul i1 i2 stride lt in
+          inl (omega (gap, wide))
+      | inr gt ↦
+          let gap : i2 * stride + stride ≤ i1 * stride = step-mul i2 i1 stride gt in
+          inr (omega (gap, wide))
+    ]
+
+-- 2D Mixed-Radix Disjointness: distinct (i1, j1) != (i2, j2) with j1, j2 < n_j
+-- and n_j * s_j <= s_i, w <= s_j access disjoint [off, off + w) byte intervals.
+pub mixed-radix-2d-disjoint : (base i1 j1 i2 j2 s_i s_j n_j w : ℕ) →
+    0 < w → w ≤ s_j → j1 < n_j → j2 < n_j → n_j * s_j ≤ s_i →
+    ((i1 ≢ i2) ⊎ (j1 ≢ j2)) →
+    intervals_disjoint (affine_2d base i1 j1 s_i s_j) w (affine_2d base i2 j2 s_i s_j) w
+mixed-radix-2d-disjoint base i1 j1 i2 j2 s_i s_j n_j w pos_w wide bj1 bj2 pack diff =
+    elim (nat-trichotomy i1 i2) [
+        inl ilt ↦
+          let outer : i1 * s_i + s_i ≤ i2 * s_i = step-mul i1 i2 s_i ilt in
+          let inner : j1 * s_j + s_j ≤ n_j * s_j = step-mul j1 n_j s_j bj1 in
+          inl (omega (outer, inner, pack, wide))
+      | inr rest ↦ elim rest [
+            inl ieq ↦
+              let jneq : j1 ≢ j2 = elim diff [
+                    inl ineq ↦ absurd (ineq ieq)
+                  | inr jn ↦ jn
+                ] in
+              elim (nat-ne-order j1 j2 jneq) [
+                  inl jlt ↦
+                    let gap : j1 * s_j + s_j ≤ j2 * s_j = step-mul j1 j2 s_j jlt in
+                    let same_i : i1 * s_i ≡ i2 * s_i = ap (λ x. x * s_i) ieq in
+                    inl (omega (gap, same_i, wide))
+                | inr jgt ↦
+                    let gap : j2 * s_j + s_j ≤ j1 * s_j = step-mul j2 j1 s_j jgt in
+                    let same_i : i1 * s_i ≡ i2 * s_i = ap (λ x. x * s_i) ieq in
+                    inr (omega (gap, same_i, wide))
+              ]
+          | inr igt ↦
+              let outer : i2 * s_i + s_i ≤ i1 * s_i = step-mul i2 i1 s_i igt in
+              let inner : j2 * s_j + s_j ≤ n_j * s_j = step-mul j2 n_j s_j bj2 in
+              inr (omega (outer, inner, pack, wide))
+        ]
+    ]
+
+-- 3D Mixed-Radix Disjointness: covers (ctaid.y, ctaid.x, tid.x) and (batch, head, elem).
+pub mixed-radix-3d-disjoint : (base i1 j1 k1 i2 j2 k2 s_i s_j s_k n_j n_k w : ℕ) →
+    0 < w → w ≤ s_k →
+    k1 < n_k → k2 < n_k → n_k * s_k ≤ s_j →
+    j1 < n_j → j2 < n_j → n_j * s_j ≤ s_i →
+    ((i1 ≢ i2) ⊎ ((j1 ≢ j2) ⊎ (k1 ≢ k2))) →
+    intervals_disjoint (affine_3d base i1 j1 k1 s_i s_j s_k) w (affine_3d base i2 j2 k2 s_i s_j s_k) w
+mixed-radix-3d-disjoint base i1 j1 k1 i2 j2 k2 s_i s_j s_k n_j n_k w pos_w wide bk1 bk2 pack_k bj1 bj2 pack_j diff =
+    elim (nat-trichotomy i1 i2) [
+        inl ilt ↦
+          let outer : i1 * s_i + s_i ≤ i2 * s_i = step-mul i1 i2 s_i ilt in
+          let mid : j1 * s_j + s_j ≤ n_j * s_j = step-mul j1 n_j s_j bj1 in
+          let inner : k1 * s_k + s_k ≤ n_k * s_k = step-mul k1 n_k s_k bk1 in
+          inl (omega (outer, mid, inner, pack_k, pack_j, wide))
+      | inr rest ↦ elim rest [
+            inl ieq ↦
+              let sub_diff : (j1 ≢ j2) ⊎ (k1 ≢ k2) = elim diff [
+                    inl ineq ↦ absurd (ineq ieq)
+                  | inr jk ↦ jk
+                ] in
+              let sub = mixed-radix-2d-disjoint (base + i1 * s_i) j1 k1 j2 k2 s_j s_k n_k w
+                          pos_w wide bk1 bk2 pack_k sub_diff in
+              let same_i : i1 * s_i ≡ i2 * s_i = ap (λ x. x * s_i) ieq in
+              elim sub [
+                  inl le1 ↦ inl (omega (le1, same_i))
+                | inr le2 ↦ inr (omega (le2, same_i))
+              ]
+          | inr igt ↦
+              let outer : i2 * s_i + s_i ≤ i1 * s_i = step-mul i2 i1 s_i igt in
+              let mid : j2 * s_j + s_j ≤ n_j * s_j = step-mul j2 n_j s_j bj2 in
+              let inner : k2 * s_k + s_k ≤ n_k * s_k = step-mul k2 n_k s_k bk2 in
+              inr (omega (outer, mid, inner, pack_k, pack_j, wide))
+        ]
+    ]
+
+-- ---------------------------------------------------------------------------
+-- 3. 1D Linear Thread Coordinates: Injectivity, Bounds & Global Race Freedom
+-- ---------------------------------------------------------------------------
+
+-- Distinct (cta, tid) pairs with tid < bx map to distinct linear thread IDs < gx * bx.
+pub linear-tid-bound : (cta tid gx bx : ℕ) →
+    cta < gx → tid < bx → linear_tid cta bx tid < gx * bx
+linear-tid-bound cta tid gx bx h_cta h_tid =
+    let step : cta * bx + bx ≤ gx * bx = step-mul cta gx bx h_cta in
+    omega (step, h_tid)
+
+pub linear-tid-injective : (cta1 tid1 cta2 tid2 bx : ℕ) →
+    tid1 < bx → tid2 < bx → ((cta1 ≢ cta2) ⊎ (tid1 ≢ tid2)) →
+    linear_tid cta1 bx tid1 ≢ linear_tid cta2 bx tid2
+linear-tid-injective cta1 tid1 cta2 tid2 bx h_t1 h_t2 diff eq =
+    let disj = mixed-radix-2d-disjoint 0 cta1 tid1 cta2 tid2 bx 1 bx 1
+                 omega omega h_t1 h_t2 omega diff in
+    elim disj [
+        inl le1 ↦ absurd (omega (le1, eq))
+      | inr le2 ↦ absurd (omega (le2, eq))
+    ]
+
+-- Complete 1D grid theorem: bounds + alignment + no 32-bit wrap + cross-grid disjointness.
+pub grid-1d-bounds-and-disjoint :
+    (gx bx n stride w len cta1 tid1 cta2 tid2 : ℕ) →
+    linear_1d_grid_ok gx bx n stride w len ≡ true →
+    cta1 < gx → tid1 < bx → linear_tid cta1 bx tid1 < n →
+    cta2 < gx → tid2 < bx → linear_tid cta2 bx tid2 < n →
+    ((cta1 ≢ cta2) ⊎ (tid1 ≢ tid2)) →
+    (linear_tid cta1 bx tid1 < 4294967296)
+    × (linear_tid cta1 bx tid1 * stride + w ≤ len)
+    × ((linear_tid cta1 bx tid1 * stride) % w ≡ 0)
+    × intervals_disjoint (linear_tid cta1 bx tid1 * stride) w (linear_tid cta2 bx tid2 * stride) w
+grid-1d-bounds-and-disjoint gx bx n stride w len cta1 tid1 cta2 tid2 ok h_c1 h_t1 h_n1 h_c2 h_t2 h_n2 diff =
+    let pos_w : 0 < w = grind only ok in
+    let wide : w ≤ stride = grind only ok in
+    let h_al : stride % w ≡ 0 = grind only ok in
+    let h_len : n * stride ≤ len = grind only ok in
+    let h_wrap : gx * bx < 4294967296 = grind only ok in
+    let lt1 : linear_tid cta1 bx tid1 < gx * bx = linear-tid-bound cta1 tid1 gx bx h_c1 h_t1 in
+    let fit1 : linear_tid cta1 bx tid1 * stride + stride ≤ n * stride =
+      step-mul (linear_tid cta1 bx tid1) n stride h_n1 in
+    let neq : linear_tid cta1 bx tid1 ≢ linear_tid cta2 bx tid2 =
+      linear-tid-injective cta1 tid1 cta2 tid2 bx h_t1 h_t2 diff in
+    let disj = stride-disjoint-1d 0 (linear_tid cta1 bx tid1) (linear_tid cta2 bx tid2) stride w pos_w wide neq in
+    let disj0 : intervals_disjoint (linear_tid cta1 bx tid1 * stride) w (linear_tid cta2 bx tid2 * stride) w =
+      elim disj [
+          inl le1 ↦ inl (omega only le1)
+        | inr le2 ↦ inr (omega only le2)
+      ] in
+    (omega (lt1, h_wrap),
+     omega (fit1, h_len, wide),
+     aligned-mul (linear_tid cta1 bx tid1) stride w pos_w h_al,
+     disj0)
+
+-- ---------------------------------------------------------------------------
+-- 4. Single-Writer Disjointness (Reductions & Lane-0 / Tid-0 Stores)
+-- ---------------------------------------------------------------------------
+
+-- If a write is guarded by `tid ≡ owner`, no two distinct threads can both write.
+pub single-writer-race-free : (t1 t2 owner : ℕ) → t1 ≢ t2 → t1 ≡ owner → t2 ≡ owner →
+    intervals_disjoint 0 1 0 1
+single-writer-race-free t1 t2 owner neq h1 h2 =
+    absurd (neq (h1 ∙ sym h2))
+
+-- ---------------------------------------------------------------------------
+-- 5. cp.async Double-Buffer Stage Parity Disjointness
+-- ---------------------------------------------------------------------------
+
+-- Every natural number is either even or odd with opposite successor parity.
+pub parity-split : (s : ℕ) → ((s % 2 ≡ 0) × ((s + 1) % 2 ≡ 1)) ⊎ ((s % 2 ≡ 1) × ((s + 1) % 2 ≡ 0))
+parity-split zero = inl (refl, refl)
+parity-split (suc s) =
+    elim (parity-split s) [
+        inl even ↦
+          let h_s1 : suc s % 2 ≡ 1 = grind only even.1 in
+          let d : s / 2 * 2 + s % 2 ≡ s = div-add-mod' s 2 in
+          let whole : suc s + 1 ≡ (s / 2 + 1) * 2 = grind (d, even.0) in
+          let h_s2 : (suc s + 1) % 2 ≡ 0 = rw whole (mul-mod_left (s / 2 + 1) 2) in
+          inr (h_s1, h_s2)
+      | inr odd ↦
+          let h_s1 : suc s % 2 ≡ 0 = grind only odd.1 in
+          let d : (suc s) / 2 * 2 + (suc s) % 2 ≡ suc s = div-add-mod' (suc s) 2 in
+          let pos2 : 0 < 2 = omega in
+          let lt2 : (suc s + 1) % 2 < 2 = mod-lt (suc s + 1) pos2 in
+          let h_s2 : (suc s + 1) % 2 ≡ 1 = omega (d, h_s1, lt2, div-add-mod' (suc s + 1) 2) in
+          inl (h_s1, h_s2)
+    ]
+
+-- Double-buffered cp.async writes to stage (s + 1) % 2 while ld.shared/ldmatrix
+-- reads stage s % 2: the two stage windows [off_r, off_r + B) and [off_w, off_w + B)
+-- are strictly disjoint and both lie within 2 * B <= smem_bytes.
+pub cp-async-parity-disjoint : (s stage_bytes smem_bytes : ℕ) →
+    cp_async_double_buf_ok stage_bytes smem_bytes true ≡ true →
+    intervals_disjoint (cp_stage_off s stage_bytes) stage_bytes (cp_stage_off (s + 1) stage_bytes) stage_bytes
+    × (cp_stage_off s stage_bytes + stage_bytes ≤ smem_bytes)
+    × (cp_stage_off (s + 1) stage_bytes + stage_bytes ≤ smem_bytes)
+cp-async-parity-disjoint s stage_bytes smem_bytes ok =
+    let fit : 2 * stage_bytes ≤ smem_bytes = grind only ok in
+    elim (parity-split s) [
+        inl even ↦
+          let o_r : cp_stage_off s stage_bytes ≡ 0 =
+            grind (ap (λ p. p * stage_bytes) even.0) in
+          let o_w : cp_stage_off (s + 1) stage_bytes ≡ stage_bytes =
+            grind (ap (λ p. p * stage_bytes) even.1) in
+          (inl (omega (o_r, o_w)), omega (o_r, fit), omega (o_w, fit))
+      | inr odd ↦
+          let o_r : cp_stage_off s stage_bytes ≡ stage_bytes =
+            grind (ap (λ p. p * stage_bytes) odd.0) in
+          let o_w : cp_stage_off (s + 1) stage_bytes ≡ 0 =
+            grind (ap (λ p. p * stage_bytes) odd.1) in
+          (inr (omega (o_r, o_w)), omega (o_r, fit), omega (o_w, fit))
+    ]
+
+-- ---------------------------------------------------------------------------
+-- 6. Host Separation / Non-Aliasing Across Distinct Buffer Capabilities
+-- ---------------------------------------------------------------------------
+
+-- If two distinct buffer capabilities are non-aliasing (and at least one is RW),
+-- then ANY in-bounds access to buffer i is physically disjoint from ANY in-bounds
+-- access to buffer j.
+pub host-separation-non-aliasing : (caps : List BufCap) (i j : ℕ) (a b : BufCap)
+    (off1 w1 off2 w2 : ℕ) →
+    launch_non_aliasing caps →
+    i < length caps → j < length caps → i ≢ j →
+    get_elem? caps i ≡ Some a → get_elem? caps j ≡ Some b →
+    caps_may_conflict a b →
+    off1 + w1 ≤ a.len → off2 + w2 ≤ b.len →
+    intervals_disjoint (a.base + off1) w1 (b.base + off2) w2
+host-separation-non-aliasing caps i j a b off1 w1 off2 w2 sep bi bj neq ha hb conf in1 in2 =
+    let cap_disj = sep i j a b bi bj neq ha hb conf in
+    elim cap_disj [
+        inl left ↦ inl (omega (left, in1))
+      | inr right ↦ inr (omega (right, in2))
+    ]
+
+-- ---------------------------------------------------------------------------
+-- 7. Barrier Uniformity & Quotient-Uniformity Theorems
+-- ---------------------------------------------------------------------------
+
+-- Taint join is CTA-uniform iff both operands are CTA-uniform.
+pub taint-join-uniform : (a b : ℕ) →
+    taint_join a b ≡ taint_uniform → (a ≡ taint_uniform) × (b ≡ taint_uniform)
+taint-join-uniform a b h = (omega only h, omega only h)
+
+-- Quotient-Uniformity Rule (gdn_conv, gdn_filter at block.x = 128):
+-- For any thread tid < B in CTA cta, comparing (cta * B + tid) against a
+-- multiple (c * B) depends ONLY on cta (never on tid).
+pub quotient-uniformity : (cta tid B c : ℕ) →
+    0 < B → tid < B → ltb (cta * B + tid) (c * B) ≡ ltb cta c
+quotient-uniformity cta tid B c pos_B h_tid =
+    elim (nat-trichotomy cta c) [
+        inl lt ↦
+          let step : cta * B + B ≤ c * B = step-mul cta c B lt in
+          let both : cta * B + tid < c * B = omega (step, h_tid) in
+          grind (both, lt)
+      | inr rest ↦ elim rest [
+            inl eq ↦
+              let same : cta * B ≡ c * B = ap (λ x. x * B) eq in
+              grind (same, eq)
+          | inr gt ↦
+              let le : c ≤ cta = omega only gt in
+              let prod : c * B ≤ cta * B = mul-le-mul_right B le in
+              grind (prod, gt)
+        ]
+    ]
+
+-- Quotient uniformity for arbitrary limit divisible by block.x (limit % B == 0).
+pub quotient-uniformity-mod : (cta tid B limit : ℕ) →
+    quotient_uniform_ok B limit ≡ true → tid < B →
+    ltb (cta * B + tid) limit ≡ ltb cta (limit / B)
+quotient-uniformity-mod cta tid B limit ok h_tid =
+    let pos_B : 0 < B = grind only ok in
+    let h_mod : limit % B ≡ 0 = grind only ok in
+    let d : limit / B * B + limit % B ≡ limit = div-add-mod' limit B in
+    let eq_lim : limit / B * B ≡ limit = omega (d, h_mod) in
+    ap (λ x. ltb (cta * B + tid) x) (sym eq_lim)
+      ∙ quotient-uniformity cta tid B (limit / B) pos_B h_tid
+
+-- ---------------------------------------------------------------------------
+-- 8. Master Two-Thread Barrier-Interval Safety Meta-Theorem
+-- ---------------------------------------------------------------------------
+
+-- Composes all four pillars for any two distinct threads (cta1, tid1) != (cta2, tid2):
+--   (1) Physical global bounds + alignment + write permission on buffer capability `a`,
+--   (2) CTA barrier uniformity (`ctrl_taint ≡ 0`),
+--   (3) Same-buffer cross-grid global race freedom (via 1D grid injectivity),
+--   (4) Cross-buffer non-aliasing against any distinct buffer capability `b` (via host separation).
+pub two-thread-safety-meta :
+    (caps : List BufCap) (bi bj : ℕ) (a b : BufCap)
+    (gx bx n stride w : ℕ) (cta1 tid1 cta2 tid2 ctrl_taint off_other w_other : ℕ) →
+    launch_non_aliasing caps →
+    bi < length caps → bj < length caps → bi ≢ bj →
+    get_elem? caps bi ≡ Some a → get_elem? caps bj ≡ Some b →
+    a.mode ≡ mode_rw → a.base % w ≡ 0 → a.base + a.len ≤ 2 ^ 64 →
+    linear_1d_grid_ok gx bx n stride w a.len ≡ true →
+    barrier_uniform ctrl_taint →
+    cta1 < gx → tid1 < bx → linear_tid cta1 bx tid1 < n →
+    cta2 < gx → tid2 < bx → linear_tid cta2 bx tid2 < n →
+    ((cta1 ≢ cta2) ⊎ (tid1 ≢ tid2)) →
+    off_other + w_other ≤ b.len →
+    -- Concludes:
+    -- (1) Thread 1 global write is safe (bounds, alignment, RW, no 64-bit wrap)
+    global_access_safe a.base (linear_tid cta1 bx tid1 * stride) w a.len true a.mode
+    -- (2) Barrier control is CTA-uniform (zero warp/CTA barrier deadlock)
+    × (ctrl_taint ≡ taint_uniform)
+    -- (3) Thread 1 and Thread 2 access disjoint physical intervals in buffer `a`
+    × intervals_disjoint
+        (a.base + linear_tid cta1 bx tid1 * stride) w
+        (a.base + linear_tid cta2 bx tid2 * stride) w
+    -- (4) Thread 1's write in buffer `a` is physically disjoint from any access in buffer `b`
+    × intervals_disjoint
+        (a.base + linear_tid cta1 bx tid1 * stride) w
+        (b.base + off_other) w_other
+two-thread-safety-meta
+    caps bi bj a b gx bx n stride w cta1 tid1 cta2 tid2 ctrl_taint off_other w_othe
+    sep h_bi h_bj h_ne h_a h_b h_rw h_base_al h_nowrap h_grid h_uni
+    h_c1 h_t1 h_n1 h_c2 h_t2 h_n2 diff h_other =
+    let g = grid-1d-bounds-and-disjoint gx bx n stride w a.len cta1 tid1 cta2 tid2
+              h_grid h_c1 h_t1 h_n1 h_c2 h_t2 h_n2 diff in
+    let pos_w : 0 < w = grind only h_grid in
+    let safe1 : global_access_safe a.base (linear_tid cta1 bx tid1 * stride) w a.len true a.mode =
+      (pos_w, h_base_al, g.2, g.1, h_nowrap, λ _. h_rw) in
+    let same_buf_phys :
+        intervals_disjoint
+          (a.base + linear_tid cta1 bx tid1 * stride) w
+          (a.base + linear_tid cta2 bx tid2 * stride) w =
+      elim g.3 [
+          inl le1 ↦ inl (omega only le1)
+        | inr le2 ↦ inr (omega only le2)
+      ] in
+    let other_buf_phys =
+      host-separation-non-aliasing caps bi bj a b
+        (linear_tid cta1 bx tid1 * stride) w off_other w_othe
+        sep h_bi h_bj h_ne h_a h_b (inl h_rw) g.1 h_other in
+    (safe1, h_uni, same_buf_phys, other_buf_phys)

@@ -1,0 +1,291 @@
+//! `-ngl`: how many of a model's layers go on the GPU, as llama.cpp counts them, and how a model runs in two parts.
+
+use std::ops::Range;
+
+use model_registry::{LayerSplit, plan_layer_split};
+
+use crate::budget::{has_layers, next_part};
+use crate::engine::Steps;
+use crate::gguf::Gguf;
+use crate::lanes::PART;
+use crate::options::Options;
+use crate::sampler::argmax;
+
+pub const GPU_LAYERS: [&str; 3] = ["--n-gpu-layers", "-ngl", "--gpu-layers"];
+
+/// What the option asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    /// `auto`, `all` or `-1`: every layer that the model has.
+    All,
+    Layers(usize),
+}
+
+/// Where a model runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    Gpu,
+    Cpu,
+    Both,
+}
+
+/// Reads the option. Without it there is no request, and each program puts all layers in its own place.
+pub fn request(options: &Options) -> Result<Option<Request>, String> {
+    match options.any(&GPU_LAYERS) {
+        None => Ok(None),
+        Some("auto" | "all" | "-1") => Ok(Some(Request::All)),
+        Some(value) => match value.parse::<usize>() {
+            Ok(it) => Ok(Some(Request::Layers(it))),
+            Err(_) => Err(format!("`{}` has to be a number of layers, `auto` or `all`, and not `{value}`", GPU_LAYERS[0])),
+        },
+    }
+}
+
+/// How many layers a file's model has, without those that predict further tokens.
+pub fn layers_of(head: &[u8], gguf: &Gguf) -> Result<usize, String> {
+    let architecture = gguf.text(head, "general.architecture").unwrap_or("");
+    let key = format!("{architecture}.block_count");
+    let blocks = gguf.integer(&key).ok_or_else(|| format!("`{key}` is missing"))?;
+    let further = gguf.integer(&format!("{architecture}.nextn_predict_layers")).unwrap_or(0);
+    blocks.checked_sub(further).filter(|&it| it > 0).ok_or_else(|| format!("`{key}` can't be {blocks}"))
+}
+
+/// How many experts a file's model mixes. None if it isn't a mixture of experts.
+pub fn experts_of(head: &[u8], gguf: &Gguf) -> Option<usize> {
+    let architecture = gguf.text(head, "general.architecture")?;
+    gguf.integer(&format!("{architecture}.expert_count")).filter(|&it| it > 0)
+}
+
+/// Splits a model's layers as asked. Nothing here knows how much memory the GPU has free, so only the request and the
+/// model limit the split.
+pub fn plan(request: Request, layers: usize) -> LayerSplit {
+    let wanted = match request {
+        Request::All => layers,
+        Request::Layers(it) => it,
+    };
+    plan_layer_split(layers, wanted, usize::MAX, 0, 0)
+}
+
+pub fn place(split: LayerSplit) -> Place {
+    match (split.gpu_layers, split.cpu_layers) {
+        (0, _) => Place::Cpu,
+        (_, 0) => Place::Gpu,
+        _ => Place::Both,
+    }
+}
+
+/// What a program says about a split. The first part is for scripts to read.
+pub fn describe(split: LayerSplit) -> String {
+    let plan = format!("layer split: gpu_layers={} cpu_layers={}", split.gpu_layers, split.cpu_layers);
+    match place(split) {
+        Place::Gpu => format!("{plan}, so the GPU engine runs all layers"),
+        Place::Cpu => format!("{plan}, so the CPU engine runs all layers"),
+        Place::Both => {
+            format!("{plan}. The GPU engine can't run only some layers yet, so the CPU engine runs all layers")
+        }
+    }
+}
+
+// ---- A model in two parts
+
+/// Some of a model's layers, with the context that belongs to them.
+pub trait LayerBackend {
+    fn name(&self) -> &str;
+
+    /// Which layers it has, as the whole model counts them.
+    fn layers(&self) -> Range<usize>;
+
+    /// Runs all of its layers. What goes into the first of them, for tokens from the position `start` on, becomes what
+    /// the last of them makes of it.
+    fn run_layers(&mut self, hidden: &mut Vec<f32>, start: usize) -> Result<(), String>;
+}
+
+/// What comes before a model's first layer and after its last one.
+pub trait Ends {
+    fn embed(&mut self, tokens: &[u32], hidden: &mut Vec<f32>);
+
+    /// The logits after the last token.
+    fn finish_logits(&mut self, hidden: &[f32], logits: &mut Vec<f32>);
+}
+
+/// A model whose first layers run in one place and whose other layers run in another. Only the tokens' hidden values go
+/// from one to the other.
+pub struct HybridSplitEngine<'a> {
+    prefix: &'a mut dyn LayerBackend,
+    suffix: &'a mut dyn LayerBackend,
+    ends: &'a mut dyn Ends,
+    hidden: Vec<f32>,
+    logits: Vec<f32>,
+}
+
+impl<'a> HybridSplitEngine<'a> {
+    /// The two have to have each of the model's `layers` once, in order.
+    pub fn new(
+        layers: usize,
+        prefix: &'a mut dyn LayerBackend,
+        suffix: &'a mut dyn LayerBackend,
+        ends: &'a mut dyn Ends,
+    ) -> Result<HybridSplitEngine<'a>, String> {
+        let (first, rest) = (prefix.layers(), suffix.layers());
+        let is_whole = first.start == 0 && first.end == rest.start && rest.end == layers;
+        if !is_whole || !has_layers(first.start, first.end, layers) || !has_layers(rest.start, rest.end, layers) {
+            return Err(format!("the layers {first:?} and {rest:?} aren't the {layers} of the model"));
+        }
+        Ok(HybridSplitEngine { prefix, suffix, ends, hidden: Vec::new(), logits: Vec::new() })
+    }
+
+    /// Runs some tokens from the position `start` on, whose earlier tokens both contexts have.
+    pub fn feed(&mut self, tokens: &[u32], start: usize, wants_logits: bool) -> Result<(), String> {
+        self.ends.embed(tokens, &mut self.hidden);
+        let size = self.hidden.len();
+        for part in [&mut *self.prefix, &mut *self.suffix] {
+            part.run_layers(&mut self.hidden, start)?;
+            if self.hidden.len() != size {
+                return Err(format!("the `{}` layers gave {} values and not {size}", part.name(), self.hidden.len()));
+            }
+        }
+        if wants_logits {
+            self.ends.finish_logits(&self.hidden, &mut self.logits);
+        }
+        Ok(())
+    }
+}
+
+impl Steps for HybridSplitEngine<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize, String> {
+        let mut done = 0;
+        while done < tokens.len() {
+            let end = done + next_part(tokens.len(), done, PART);
+            self.feed(&tokens[done..end], done, end == tokens.len())?;
+            done = end;
+        }
+        Ok(argmax(&self.logits))
+    }
+
+    fn next(&mut self, token: usize, position: usize, _wants_logits: bool) -> Result<usize, String> {
+        self.feed(&[token as u32], position, true)?;
+        Ok(argmax(&self.logits))
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_of(line: &str) -> Result<Option<Request>, String> {
+        let words: Vec<String> = line.split_whitespace().map(|it| String::from(it)).collect();
+        request(&Options::parse(&words, &GPU_LAYERS, &[]).unwrap())
+    }
+
+    #[test]
+    fn reads_the_request() {
+        assert!(request_of("") == Ok(None));
+        for line in ["-ngl auto", "--gpu-layers all", "--n-gpu-layers -1", "-ngl 0 -ngl -1"] {
+            assert!(request_of(line) == Ok(Some(Request::All)), "{line}");
+        }
+        assert!(request_of("-ngl 0") == Ok(Some(Request::Layers(0))));
+        assert!(request_of("--n-gpu-layers 99") == Ok(Some(Request::Layers(99))));
+        for line in ["-ngl -2", "-ngl some", "-ngl 1.5"] {
+            assert!(request_of(line).is_err(), "{line}");
+        }
+    }
+
+    /// Layers that each add a tenth of their number to a token's one value, unless they are broken.
+    struct Adds(Range<usize>, bool);
+
+    impl LayerBackend for Adds {
+        fn name(&self) -> &str {
+            "adds"
+        }
+
+        fn layers(&self) -> Range<usize> {
+            self.0.clone()
+        }
+
+        fn run_layers(&mut self, hidden: &mut Vec<f32>, _: usize) -> Result<(), String> {
+            for layer in self.0.clone() {
+                hidden.iter_mut().for_each(|it| *it = *it * 2.0 + layer as f32);
+            }
+            if self.1 {
+                hidden.pop();
+            }
+            Ok(())
+        }
+    }
+
+    struct Plain;
+
+    impl Ends for Plain {
+        fn embed(&mut self, tokens: &[u32], hidden: &mut Vec<f32>) {
+            *hidden = tokens.iter().map(|&it| it as f32).collect();
+        }
+
+        fn finish_logits(&mut self, hidden: &[f32], logits: &mut Vec<f32>) {
+            *logits = vec![0.0, hidden[hidden.len() - 1]];
+        }
+    }
+
+    #[test]
+    fn runs_every_layer_once_and_in_order() {
+        for at in 0..=3 {
+            let (mut first, mut rest, mut ends) = (Adds(0..at, false), Adds(at..3, false), Plain);
+            let mut engine = HybridSplitEngine::new(3, &mut first, &mut rest, &mut ends).unwrap();
+            // ((5 * 2 + 0) * 2 + 1) * 2 + 2, for the last of more tokens than go together.
+            assert!(engine.prompt(&[[1; 40].as_slice(), &[5]].concat()) == Ok(1) && engine.logits() == [0.0, 44.0]);
+        }
+        for (first, rest) in [(0..1, 2..3), (0..2, 1..3), (1..2, 2..3), (0..1, 1..2), (0..1, 1..4)] {
+            assert!(HybridSplitEngine::new(3, &mut Adds(first, false), &mut Adds(rest, false), &mut Plain).is_err());
+        }
+        let (mut first, mut rest, mut ends) = (Adds(0..1, true), Adds(1..3, false), Plain);
+        assert!(HybridSplitEngine::new(3, &mut first, &mut rest, &mut ends).unwrap().prompt(&[1]).is_err());
+    }
+
+    #[test]
+    fn knows_a_mixture_of_experts() {
+        // One text and at most one number, and no tensors.
+        let file = |experts: Option<u32>| {
+            let mut out = b"GGUF\x03\0\0\0".to_vec();
+            let text = |out: &mut Vec<u8>, it: &str| {
+                out.extend_from_slice(&(it.len() as u64).to_le_bytes());
+                out.extend_from_slice(it.as_bytes());
+            };
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&(1 + experts.is_some() as u64).to_le_bytes());
+            text(&mut out, "general.architecture");
+            out.extend_from_slice(&8u32.to_le_bytes());
+            text(&mut out, "qwen3moe");
+            if let Some(it) = experts {
+                text(&mut out, "qwen3moe.expert_count");
+                out.extend_from_slice(&4u32.to_le_bytes());
+                out.extend_from_slice(&it.to_le_bytes());
+            }
+            out.resize(out.len().next_multiple_of(32), 0);
+            out
+        };
+        for (experts, expected) in [(None, None), (Some(0), None), (Some(128), Some(128))] {
+            let head = file(experts);
+            let gguf = Gguf::parse(&head).unwrap();
+            assert!(experts_of(&head, &gguf) == expected, "{experts:?}");
+        }
+    }
+
+    #[test]
+    fn splits_the_layers() {
+        for (request, gpu_layers, cpu_layers, expected) in [
+            (Request::Layers(0), 0, 28, Place::Cpu),
+            (Request::Layers(1), 1, 27, Place::Both),
+            (Request::Layers(12), 12, 16, Place::Both),
+            (Request::Layers(28), 28, 0, Place::Gpu),
+            (Request::Layers(99), 28, 0, Place::Gpu),
+            (Request::All, 28, 0, Place::Gpu),
+        ] {
+            let split = plan(request, 28);
+            assert!(split == LayerSplit { gpu_layers, cpu_layers } && place(split) == expected, "{request:?}");
+            assert!(describe(split).starts_with(&format!("layer split: gpu_layers={gpu_layers} cpu_layers={cpu_layers}")));
+        }
+    }
+}

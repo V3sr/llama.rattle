@@ -1,0 +1,90 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("//crates/cpu_simd:processor.bzl", "PROCESSOR")
+load(":files.bzl", "files_of", "with_module")
+
+# The crates of //:llama_rattle_cpu_v4 that are above `meet_vnni`. They have the names and the sources of those
+# of //:llama_rattle_cpu, but for one module of `cpu_simd`. So one build makes both programs. A flag for the
+# whole build can't do that, and a transition would build and prove the compiler a second time.
+#
+# `deps` repeats what the BUILD.bazel of the other crate has. If that gets one more, this fails to build.
+
+[
+    files_of(
+        name = "%s_%s" % (crate, name),
+        crate = "//crates/%s:%s_files" % (package, crate),
+        under = under,
+    )
+    for package, crate, name, under in [
+        ("cpu_simd", "cpu_simd", "specs", "specs"),
+        ("cpu_simd", "cpu_simd", "proofs", "proofs"),
+        ("cpu_kernels", "cpu_kernels", "src", "src"),
+        ("cpu_kernels", "cpu_kernels", "root", "src/lib.rt"),
+        ("cpu_kernels", "cpu_kernels", "specs", "specs"),
+        ("cpu_kernels", "cpu_kernels", "proofs", "proofs"),
+        ("cli", "cli_cpu", "src", "src"),
+        ("cli", "cli_cpu", "root", "src/main_cpu.rt"),
+        ("cli", "cli_cpu", "proofs", "proofs"),
+    ]
+]
+
+with_module(
+    name = "cpu_simd_src",
+    crate = "//crates/cpu_simd:cpu_simd_files",
+    module = "tile.rt",
+)
+
+filegroup(
+    name = "cpu_simd_root",
+    srcs = [":cpu_simd_src"],
+    output_group = "root",
+)
+
+rattle_library(
+    name = "cpu_simd",
+    srcs = [":cpu_simd_src"],
+    proofs = [":cpu_simd_proofs"],
+    root = ":cpu_simd_root",
+    specs = [":cpu_simd_specs"],
+    deps = [
+        "//crates/cpu_simd/meet_vnni",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "cpu_simd_test",
+    size = "small",
+    crate = ":cpu_simd",
+    processor = PROCESSOR,
+)
+
+rattle_library(
+    name = "cpu_kernels",
+    srcs = [":cpu_kernels_src"],
+    proofs = [":cpu_kernels_proofs"],
+    root = ":cpu_kernels_root",
+    specs = [":cpu_kernels_specs"],
+    deps = [
+        ":cpu_simd",
+        "//crates/ggml_quants",
+        "//crates/state",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_library(
+    name = "cli_cpu",
+    srcs = [":cli_cpu_src"],
+    proofs = [":cli_cpu_proofs"],
+    root = ":cli_cpu_root",
+    specs = [],
+    deps = [
+        ":cpu_kernels",
+        ":cpu_simd",
+        "//crates/cli:cli_core",
+        "//crates/format",
+        "//crates/ggml_quants",
+        "//crates/model_registry",
+        "@rattle//library/std",
+    ],
+)

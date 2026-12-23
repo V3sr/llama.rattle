@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "cpu_simd",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/cpu_simd/meet",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "cpu_simd_test",
+    size = "small",
+    crate = ":cpu_simd",
+)

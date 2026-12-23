@@ -1,0 +1,358 @@
+//! Production PTX kernel safety certificates, launch residual verification,
+//! and module-level verification entry points.
+//!
+//! All 72 production kernels across six modules are checked against raw PTX bytes.
+//! The 3 unlaunched inline kernels in `crates/cuda_ptx/src/ptx_emit.rt` are kept
+//! in `INLINE_SMOKE_CERTS` as a pipeline smoke fixture and NEVER counted as production kernels.
+
+#![dialect(Rust)]
+
+use crate::BufCap;
+use crate::analyzer::{IndexPattern, KernelCert, KernelReport, verify_kernel_static};
+use crate::kernel_check::{
+    MODE_RO, MODE_RW, check_global_access, check_launch_non_aliasing, check_linear_1d_grid,
+    check_mixed_radix_2d, check_mixed_radix_3d, check_quotient_uniform,
+};
+use crate::parser::{VerifyError, parse_ptx_module};
+
+/// Concrete launch geometry and buffer capabilities for residual verification.
+#[derive(Clone)]
+pub struct LaunchSpec {
+    pub grid_x: u64,
+    pub grid_y: u64,
+    pub block_x: u64,
+    pub dyn_smem_bytes: u64,
+    pub elem_count: u64,
+    pub stride_bytes: u64,
+    pub access_width: u64,
+    pub inner_count: u64,
+    pub inner_stride: u64,
+    pub outer_stride: u64,
+    pub quotient_limit: u64,
+    pub caps: Vec<BufCap>,
+}
+
+/// Result of verifying an entire PTX module against the certificate registry.
+#[derive(Clone, Debug)]
+pub struct ModuleVerifySummary {
+    pub module_name: String,
+    pub total_kernels: usize,
+    pub verified: Vec<KernelReport>,
+    pub rejected_known_deferred: Vec<(String, VerifyError)>,
+}
+
+const fn cert(
+    module: &'static str,
+    name: &'static str,
+    param_modes: &'static str,
+    pattern: IndexPattern,
+    quotient_block_x: u64,
+    fixed_block_x: u64,
+    cp_stage_bytes: u64,
+    min_smem_bytes: u64,
+    allows_atomic_add_f32: bool,
+) -> KernelCert {
+    KernelCert {
+        module,
+        name,
+        param_modes,
+        pattern,
+        quotient_block_x,
+        fixed_block_x,
+        cp_stage_bytes,
+        min_smem_bytes,
+        allows_atomic_add_f32,
+    }
+}
+
+/// Complete certificate table for all 72 verified production kernels across all 6 `.ptx` modules.
+pub const PRODUCTION_CERTS: &[KernelCert] = &[
+    // --- sm86_glimmer_fused.ptx (5/5) ---
+    cert("sm86_glimmer_fused.ptx", "embed_lookup", "RRRSSW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_glimmer_fused.ptx", "embed_prenorm_quant", "RRRRSSWWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 68, false),
+    cert("sm86_glimmer_fused.ptx", "post_res_quant", "RRRWSSSWWWWS", IndexPattern::MixedRadix2D, 0, 0, 0, 26656, false),
+    cert("sm86_glimmer_fused.ptx", "res_rms_quant", "WRRWSSSSSWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 16420, false),
+    cert("sm86_glimmer_fused.ptx", "swiglu_quant", "RSSWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 36, false),
+
+    // --- sm86_hybrid_gdn.ptx (16/16; gdn_conv & gdn_filter use AnTT quotient-uniformity at block.x=128) ---
+    cert("sm86_hybrid_gdn.ptx", "gdn_ba", "RRRW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_conv", "WRW", IndexPattern::Linear1D, 128, 128, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_delta", "RRRRRWW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_filter", "WRRWS", IndexPattern::Linear1D, 128, 128, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_verify", "RRRRRWWS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_gate", "RRW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_commit", "WRRS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "gdn_checkpoint", "RWS", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "hybrid_rope", "RRRRWWW", IndexPattern::MixedRadix3D, 0, 0, 0, 1024, false),
+    cert("sm86_hybrid_gdn.ptx", "hybrid_qsa", "RRRRRRSW", IndexPattern::MixedRadix3D, 0, 0, 0, 6168, false),
+    cert("sm86_hybrid_gdn.ptx", "hc_residual", "WRRS", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "qsa_rank", "RRSSW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "qsa_select", "WSSW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "hc_normalize", "RRW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "hc_project", "RRRSSWW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_hybrid_gdn.ptx", "hc_mix", "RRRSSW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+
+    // --- sm86_moe_w4a8.ptx (16/16) ---
+    cert("sm86_moe_w4a8.ptx", "moe_resume", "S", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_update_page", "WSSS", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_argmax_f32", "RWWSS", IndexPattern::SingleWriter, 0, 0, 0, 96, false),
+    cert("sm86_moe_w4a8.ptx", "moe_topk_route_f32", "RWWSSSRS", IndexPattern::SingleWriter, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_expert_w4a8_gemv", "RRRWSSSSS", IndexPattern::AtomicAddF32, 0, 0, 0, 164, true),
+    cert("sm86_moe_w4a8.ptx", "moe_superbatch_gemm", "RRRWSSSS", IndexPattern::AtomicAddF32, 0, 0, 0, 656, true),
+    cert("sm86_moe_w4a8.ptx", "moe_expert_mxfp4_gemv", "RRRWSSSSSRSS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_weighted_scatter_add", "WRRRSS", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_bind", "WWSRSS", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_dense", "RRWSSSRSS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_norm", "RRWSSS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_pack_a8", "RW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_hc", "WWRR", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_conv", "RRRRWWR", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_delta", "RRRRRWRWR", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_moe_w4a8.ptx", "moe_attention", "RRRWWRS", IndexPattern::MixedRadix3D, 0, 0, 0, 32, false),
+
+    // --- sm86_dense_gqa.ptx (7/7) ---
+    cert("sm86_dense_gqa.ptx", "qk_norm_rope_kv_store", "RRRRWWWSSSSSSSRW", IndexPattern::MixedRadix3D, 0, 0, 0, 8, false),
+    cert("sm86_dense_gqa.ptx", "direct_attention_quant", "RRRRRRSSSSSRSWWW", IndexPattern::MixedRadix3D, 0, 0, 0, 12512, false),
+    cert("sm86_dense_gqa.ptx", "flashdecode_split", "RRRRSSSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
+    cert("sm86_dense_gqa.ptx", "kv_flashdecode_split", "RRRRSSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
+    cert("sm86_dense_gqa.ptx", "flashdecode_gate_quant", "RRSSSSWWWR", IndexPattern::MixedRadix2D, 0, 0, 0, 832, false),
+    cert("sm86_dense_gqa.ptx", "kv_pack", "RWRSS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_dense_gqa.ptx", "kv_flashdecode", "RRRRSSSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 16384, false),
+
+    // --- sm86_dflash2.ptx (11/11) ---
+    cert("sm86_dflash2.ptx", "setup_noise", "RSW", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_dflash2.ptx", "f16_projection", "RRWSSS", IndexPattern::MixedRadix2D, 0, 0, 0, 2048, false),
+    cert("sm86_dflash2.ptx", "conv_quant", "RRRSSSSWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_dflash2.ptx", "conv_res_quant", "RRRRSSSSWWWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 32, false),
+    cert("sm86_dflash2.ptx", "draft_norm_quant", "RRSSWWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 32, false),
+    cert("sm86_dflash2.ptx", "draft_store", "RRRRRSSSSSSSSWWW", IndexPattern::MixedRadix3D, 0, 0, 0, 528, false),
+    cert("sm86_dflash2.ptx", "draft_split", "RRRRRRSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 17408, false),
+    cert("sm86_dflash2.ptx", "draft_combine_quant", "RWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 64, false),
+    cert("sm86_dflash2.ptx", "selector_walk", "RRRRRRSWW", IndexPattern::SingleWriter, 0, 0, 0, 1092, false),
+    cert("sm86_dflash2.ptx", "advance_greedy", "WWSS", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+    cert("sm86_dflash2.ptx", "verify_greedy", "RRSSWR", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+
+    // --- sm86_w4a8_imma.ptx (17/17) ---
+    cert("sm86_w4a8_imma.ptx", "quantize_act_int8", "RSWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 68, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_gemv", "RRRRRWSS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_gemv_split", "RRRRRWSS", IndexPattern::MixedRadix2D, 0, 0, 0, 128, false),
+    cert("sm86_w4a8_imma.ptx", "lm_head_one", "RRRRRWSSWSRW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_swiglu_one", "RRRRRSSWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 2112, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_swiglu16", "RRRRRSSWWW", IndexPattern::CpAsyncDoubleBuf, 0, 0, 8192, 24832, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_imma", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 4096, 8192, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_imma_4096", "RRRRRWSS", IndexPattern::MixedRadix2D, 0, 0, 0, 32768, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_imma_split", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 4096, 8192, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_persistent64_split", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 16384, 32768, false),
+    cert("sm86_w4a8_imma.ptx", "lm_head_block", "RRRRRWSSWSW", IndexPattern::CpAsyncDoubleBuf, 0, 0, 8192, 16384, false),
+    cert("sm86_w4a8_imma.ptx", "lm_head_reduce", "RRSW", IndexPattern::SingleWriter, 0, 0, 0, 64, false),
+    cert("sm86_w4a8_imma.ptx", "reduce_splitk", "RWS", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_prefill64", "RRRRRWSSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 24576, 49152, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_prefill128", "RRRRRWSSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 20480, 40960, false),
+    cert("sm86_w4a8_imma.ptx", "draft_top16", "RRRRRSSSWW", IndexPattern::MixedRadix2D, 0, 0, 0, 15104, false),
+    cert("sm86_w4a8_imma.ptx", "draft_top16_reduce", "RRSWW", IndexPattern::SingleWriter, 0, 0, 0, 68, false),
+];
+
+/// Any future deferral must still reproduce a rejection.
+pub const DEFERRED_PRODUCTION_CERTS: &[KernelCert] = &[];
+
+/// Pipeline smoke fixture certificates for the 3 unlaunched inline kernels in `ptx_emit.rt`.
+/// Kept strictly separate from `PRODUCTION_CERTS` (never inflated into production kernel counts).
+pub const INLINE_SMOKE_CERTS: &[KernelCert] = &[
+    cert("ptx_emit.rt", "vec_add_f32", "RRWS", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    cert("ptx_emit.rt", "argmax_f32", "RWS", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+    cert("ptx_emit.rt", "rmsnorm_f32", "RRWSS", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
+];
+
+pub fn find_production_cert(module: &str, name: &str) -> Option<&'static KernelCert> {
+    PRODUCTION_CERTS
+        .iter()
+        .find(|c| c.module == module && c.name == name)
+}
+
+pub fn find_deferred_cert(module: &str, name: &str) -> Option<&'static KernelCert> {
+    DEFERRED_PRODUCTION_CERTS
+        .iter()
+        .find(|c| c.module == module && c.name == name)
+}
+
+pub fn verify_launch_residual(cert: &KernelCert, launch: &LaunchSpec) -> Result<(), VerifyError> {
+    if !check_launch_non_aliasing(&launch.caps) {
+        return Err(VerifyError::LaunchResidualViolation {
+            kernel: cert.name.to_string(),
+            detail: "aliased RW buffer capabilities or 64-bit address wrap".to_string(),
+        });
+    }
+
+    if cert.fixed_block_x > 0 && launch.block_x != cert.fixed_block_x {
+        return Err(VerifyError::LaunchResidualViolation {
+            kernel: cert.name.to_string(),
+            detail: format!(
+                "requires block.x == {}, got {}",
+                cert.fixed_block_x, launch.block_x
+            ),
+        });
+    }
+
+    if cert.quotient_block_x > 0 {
+        if launch.block_x != cert.quotient_block_x
+            || !check_quotient_uniform(launch.block_x, launch.quotient_limit)
+        {
+            return Err(VerifyError::LaunchResidualViolation {
+                kernel: cert.name.to_string(),
+                detail: format!(
+                    "quotient-uniformity failed: block.x={} limit={} (required block.x={})",
+                    launch.block_x, launch.quotient_limit, cert.quotient_block_x
+                ),
+            });
+        }
+    }
+
+    let ptr_modes: Vec<u8> = cert
+        .param_modes
+        .bytes()
+        .filter(|&b| b == b'R' || b == b'W')
+        .map(|b| if b == b'W' { MODE_RW } else { MODE_RO })
+        .collect();
+    if launch.caps.len() != ptr_modes.len() {
+        return Err(VerifyError::LaunchResidualViolation {
+            kernel: cert.name.to_string(),
+            detail: format!(
+                "expected {} pointer capabilities, got {}",
+                ptr_modes.len(),
+                launch.caps.len()
+            ),
+        });
+    }
+    for (idx, (cap, &req_mode)) in launch.caps.iter().zip(ptr_modes.iter()).enumerate() {
+        let is_write = req_mode == MODE_RW;
+        if cap.len > 0
+            && !check_global_access(cap.base, 0, launch.access_width, cap.len, is_write, cap.mode)
+        {
+            return Err(VerifyError::LaunchResidualViolation {
+                kernel: cert.name.to_string(),
+                detail: format!(
+                    "pointer capability {idx} failed bounds/alignment/mode check (base={} len={} w={} mode={})",
+                    cap.base, cap.len, launch.access_width, cap.mode
+                ),
+            });
+        }
+    }
+
+    match cert.pattern {
+        IndexPattern::Linear1D => {
+            let min_rw_len = launch
+                .caps
+                .iter()
+                .filter(|c| c.mode == MODE_RW)
+                .map(|c| c.len)
+                .min()
+                .unwrap_or(0);
+            if !check_linear_1d_grid(
+                launch.grid_x,
+                launch.block_x,
+                launch.elem_count,
+                launch.stride_bytes,
+                launch.access_width,
+                min_rw_len,
+            ) {
+                return Err(VerifyError::LaunchResidualViolation {
+                    kernel: cert.name.to_string(),
+                    detail: "1D linear grid bounds/overflow/stride residual failed".to_string(),
+                });
+            }
+        }
+        IndexPattern::MixedRadix2D | IndexPattern::CpAsyncDoubleBuf => {
+            if !check_mixed_radix_2d(
+                launch.access_width,
+                launch.inner_stride,
+                launch.inner_count,
+                launch.outer_stride,
+            ) {
+                return Err(VerifyError::LaunchResidualViolation {
+                    kernel: cert.name.to_string(),
+                    detail: "2D mixed-radix disjointness residual failed".to_string(),
+                });
+            }
+        }
+        IndexPattern::MixedRadix3D => {
+            if !check_mixed_radix_3d(
+                launch.access_width,
+                launch.access_width,
+                launch.inner_count,
+                launch.inner_stride,
+                launch.grid_y.max(1),
+                launch.outer_stride,
+            ) {
+                return Err(VerifyError::LaunchResidualViolation {
+                    kernel: cert.name.to_string(),
+                    detail: "3D mixed-radix disjointness residual failed".to_string(),
+                });
+            }
+        }
+        IndexPattern::SingleWriter | IndexPattern::AtomicAddF32 => {
+            if launch.grid_x == 0 || launch.block_x == 0 {
+                return Err(VerifyError::LaunchResidualViolation {
+                    kernel: cert.name.to_string(),
+                    detail: "grid_x and block_x must be positive".to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn verify_production_module_bytes(
+    module_name: &str,
+    raw_ptx: &[u8],
+) -> Result<ModuleVerifySummary, VerifyError> {
+    let parsed = parse_ptx_module(raw_ptx)?;
+    let mut verified = Vec::new();
+    let mut rejected_known_deferred = Vec::new();
+
+    for kernel in &parsed.kernels {
+        if let Some(c) = find_production_cert(module_name, &kernel.name) {
+            let report = verify_kernel_static(kernel, &parsed.global_decls, c)?;
+            verified.push(report);
+        } else if let Some(dc) = find_deferred_cert(module_name, &kernel.name) {
+            match verify_kernel_static(kernel, &parsed.global_decls, dc) {
+                Err(e) => rejected_known_deferred.push((kernel.name.clone(), e)),
+                Ok(_) => {
+                    return Err(VerifyError::LaunchResidualViolation {
+                        kernel: kernel.name.clone(),
+                        detail: "deferred kernel unexpectedly passed without certificate promotion".to_string(),
+                    });
+                }
+            }
+        } else {
+            return Err(VerifyError::MissingCertificate(format!(
+                "{module_name}::{}",
+                kernel.name
+            )));
+        }
+    }
+
+    Ok(ModuleVerifySummary {
+        module_name: module_name.to_string(),
+        total_kernels: parsed.kernels.len(),
+        verified,
+        rejected_known_deferred,
+    })
+}
+
+pub fn verify_module_with_certs(
+    raw_ptx: &[u8],
+    certs: &[KernelCert],
+) -> Result<Vec<KernelReport>, VerifyError> {
+    let parsed = parse_ptx_module(raw_ptx)?;
+    let mut reports = Vec::with_capacity(parsed.kernels.len());
+    for kernel in &parsed.kernels {
+        let c = certs
+            .iter()
+            .find(|c| c.name == kernel.name)
+            .ok_or_else(|| VerifyError::MissingCertificate(kernel.name.clone()))?;
+        let report = verify_kernel_static(kernel, &parsed.global_decls, c)?;
+        reports.push(report);
+    }
+    Ok(reports)
+}

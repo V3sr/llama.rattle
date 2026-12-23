@@ -1,0 +1,240 @@
+//! Pure-Rattle `#[total]` PTX safety checkers with machine-checked AnTT contracts.
+//! Zero `unsafe`, zero FFI, zero axioms.
+
+ghost { from native.List use get_elem? as cap_at };
+
+use crate::BufCap;
+
+/// Device buffer access mode: read-only (`0`) or read-write (`1`).
+pub const MODE_RO: u8 = 0;
+pub const MODE_RW: u8 = 1;
+
+/// Uniformity lattice tags: CTA-uniform (`0`), warp-uniform (`1`), varying (`2`).
+pub const TAINT_UNIFORM: u8 = 0;
+pub const TAINT_WARP: u8 = 1;
+pub const TAINT_VARYING: u8 = 2;
+
+/// Checks whether two half-open byte intervals `[o1, o1 + w1)` and `[o2, o2 + w2)`
+/// are disjoint, without 64-bit overflow.
+#[inline(always)]
+#[total]
+pub fn intervals_disjoint(o1: u64, w1: u64, o2: u64, w2: u64) -> bool
+    requires no_wrap1 { o1 + w1 < 2 ^ 64 }
+    requires no_wrap2 { o2 + w2 < 2 ^ 64 }
+    ensures spec { result ≡ specs.intervals_disjoint_b o1 w1 o2 w2 }
+    ensures sound { result ≡ true → specs.intervals_disjoint o1 w1 o2 w2 }
+{
+    if o1 + w1 <= o2 {
+        return true;
+    }
+    if o2 + w2 <= o1 {
+        return true;
+    }
+    false
+}
+
+/// Checks global memory access safety: positive width, base & offset alignment,
+/// in-bounds (`off + w <= len`), no 64-bit wrap (`base + len <= 2^64`), and RW mode for writes.
+#[total]
+pub fn check_global_access(
+    base: u64,
+    off: u64,
+    width: u64,
+    len: u64,
+    is_write: bool,
+    mode: u8,
+) -> bool
+    ensures spec { result ≡ specs.global_access_safe_b base off width len is_write mode }
+    ensures sound { result ≡ true → specs.global_access_safe base off width len is_write mode }
+{
+    if width == 0 {
+        return false;
+    }
+    if base % width != 0 {
+        return false;
+    }
+    if off % width != 0 {
+        return false;
+    }
+    if off > len {
+        return false;
+    }
+    if width > len - off {
+        return false;
+    }
+    if len > 0 {
+        let room: u64 = 18446744073709551615 - base;
+        if len - 1 > room {
+            return false;
+        }
+    }
+    if is_write && mode != MODE_RW {
+        return false;
+    }
+    true
+}
+
+/// Checks shared memory access safety: positive width, alignment, and bounds inside `smem_bytes`.
+#[total]
+pub fn check_shared_access(off: u64, width: u64, smem_bytes: u64) -> bool
+    ensures spec { result ≡ specs.shared_access_safe_b off width smem_bytes }
+    ensures sound { result ≡ true → specs.shared_access_safe off width smem_bytes }
+{
+    if width == 0 {
+        return false;
+    }
+    if off % width != 0 {
+        return false;
+    }
+    if off > smem_bytes {
+        return false;
+    }
+    if width > smem_bytes - off {
+        return false;
+    }
+    true
+}
+
+/// Checks that every buffer capability fits in 64-bit address space and every pair
+/// of distinct capabilities where at least one is RW is physically disjoint.
+#[total]
+pub fn check_launch_non_aliasing(caps: &[BufCap]) -> bool
+    ensures sound { result ≡ true → specs.launch_non_aliasing caps.now }
+{
+    let n = caps.len();
+    let mut i: usize = 0;
+    while i < n {
+        let ci = caps[i];
+        let room_i: u64 = 18446744073709551615 - ci.base;
+        if ci.len > room_i {
+            return false;
+        }
+        let mut j: usize = 0;
+        while j < n {
+            if i != j {
+                let cj = caps[j];
+                let room_j: u64 = 18446744073709551615 - cj.base;
+                if cj.len > room_j {
+                    return false;
+                }
+                if ci.mode == MODE_RW || cj.mode == MODE_RW {
+                    if !intervals_disjoint(ci.base, ci.len, cj.base, cj.len) {
+                        return false;
+                    }
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checks 2D mixed-radix disjointness preconditions: `0 < w <= s_j`, `0 < n_j`, `n_j * s_j <= s_i`.
+#[total]
+pub fn check_mixed_radix_2d(w: u64, s_j: u64, n_j: u64, s_i: u64) -> bool
+    ensures spec { result ≡ specs.mixed_radix_2d_ok w s_j n_j s_i }
+{
+    if w == 0 || w > s_j || n_j == 0 {
+        return false;
+    }
+    let Some(span) = n_j.checked_mul(s_j) else {
+        return false;
+    };
+    span <= s_i
+}
+
+/// Checks 3D mixed-radix disjointness preconditions for `(ctaid.y, ctaid.x, tid.x)` / `(batch, head, elem)`.
+#[total]
+pub fn check_mixed_radix_3d(w: u64, s_k: u64, n_k: u64, s_j: u64, n_j: u64, s_i: u64) -> bool
+    ensures spec { result ≡ specs.mixed_radix_3d_ok w s_k n_k s_j n_j s_i }
+{
+    if !check_mixed_radix_2d(w, s_k, n_k, s_j) {
+        return false;
+    }
+    if n_j == 0 {
+        return false;
+    }
+    let Some(span) = n_j.checked_mul(s_j) else {
+        return false;
+    };
+    span <= s_i
+}
+
+/// Checks 1D linear grid preconditions: no 32-bit `gx * bx` overflow, positive
+/// width, aligned stride `>= w`, and `n * stride <= len`.
+#[total]
+pub fn check_linear_1d_grid(gx: u64, bx: u64, n: u64, stride: u64, w: u64, len: u64) -> bool
+    ensures spec { result ≡ specs.linear_1d_grid_ok gx bx n stride w len }
+{
+    if gx == 0 || bx == 0 {
+        return false;
+    }
+    let Some(threads) = gx.checked_mul(bx) else {
+        return false;
+    };
+    if threads >= 4294967296 {
+        return false;
+    }
+    if w == 0 || w > stride {
+        return false;
+    }
+    if stride % w != 0 {
+        return false;
+    }
+    let Some(total) = n.checked_mul(stride) else {
+        return false;
+    };
+    total <= len
+}
+
+/// Checks `cp.async` double-buffering preconditions: 16-byte aligned positive stage,
+/// `2 * stage_bytes <= smem_bytes`, and `cp.async.wait_group` + `bar.sync` before cross-thread read.
+#[total]
+pub fn check_cp_async_double_buf(stage_bytes: u64, smem_bytes: u64, wait_before_read: bool) -> bool
+    ensures spec { result ≡ specs.cp_async_double_buf_ok stage_bytes smem_bytes wait_before_read }
+{
+    if stage_bytes == 0 || stage_bytes % 16 != 0 {
+        return false;
+    }
+    let Some(two_stages) = stage_bytes.checked_mul(2) else {
+        return false;
+    };
+    if two_stages > smem_bytes {
+        return false;
+    }
+    wait_before_read
+}
+
+/// Monotone join on the 3-level uniformity lattice.
+#[inline(always)]
+#[total]
+pub fn taint_join(a: u8, b: u8) -> u8
+    ensures value { result ≡ specs.taint_join a b }
+{
+    if a >= b {
+        return a;
+    }
+    b
+}
+
+/// Checks that a barrier's controlling branch predicate is CTA-uniform.
+#[inline(always)]
+#[total]
+pub fn check_barrier_uniform(ctrl_taint: u8) -> bool
+    ensures sound { result ≡ true → specs.barrier_uniform ctrl_taint }
+{
+    ctrl_taint == TAINT_UNIFORM
+}
+
+/// Checks the quotient-uniformity side condition: `block.x > 0` divides `limit`.
+#[inline(always)]
+#[total]
+pub fn check_quotient_uniform(block_x: u64, limit: u64) -> bool
+    ensures spec { result ≡ specs.quotient_uniform_ok block_x limit }
+{
+    if block_x == 0 {
+        return false;
+    }
+    limit % block_x == 0
+}

@@ -1,0 +1,202 @@
+//! Validate tensor sizes and bind absolute file offsets before graph capture.
+use crate::runtime::{Runtime, Status};
+
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub layers: u32,
+    pub width: u32,
+    pub ff: u32,
+    pub heads: u32,
+    pub kv: u32,
+    pub eps: f32,
+    pub theta: f64,
+}
+
+impl Shape {
+    pub fn valid(&self) -> bool {
+        self.layers > 0 && self.layers <= 256 &&
+        self.width > 0 && self.width <= 16384 && self.width % 256 == 0 &&
+        self.ff > 0 && self.ff <= 262144 && self.ff % 256 == 0 &&
+        self.heads > 0 && self.heads <= 256 && self.heads % 2 == 0 &&
+        self.kv > 0 && self.heads % self.kv == 0 &&
+        self.eps.is_finite() && self.eps > 0.0 && self.theta.is_finite() && self.theta > 0.0
+    }
+}
+
+pub(crate) struct Config {
+    pub target: Shape,
+    pub draft: Shape,
+    pub hybrid: bool,
+    pub has_qk_norm: bool,
+    pub serial_kv: bool,
+    pub quant: crate::KvQuant,
+    pub vocab: u32,
+    pub padded: u32,
+    pub mask: u32,
+    pub taps: Vec<u32>,
+    pub capacity: u32,
+}
+
+impl Config {
+    pub fn check(&self) -> Status<()> {
+        if !self.target.valid() || !self.draft.valid() || self.target.width != self.draft.width ||
+           self.mask >= self.vocab || self.vocab > self.padded || self.padded > 1048576 ||
+           self.padded % 8 != 0 || self.capacity == 0 || self.capacity > 1048576 ||
+           self.taps.is_empty() || self.taps.len() > 32 {
+            return Err(-5);
+        }
+        for (i, tap) in self.taps.iter().enumerate() {
+            if *tap >= self.target.layers || self.taps[..i].contains(tap) { return Err(-5); }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Matrix {
+    pub data: u64,
+    pub so: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Layer {
+    pub pre: u64, pub mid: u64, pub post_a: u64, pub post_f: u64,
+    pub qw: u64, pub kw: u64,
+    pub qkv: Matrix, pub inject: Matrix, pub o: Matrix, pub gu: Matrix, pub down: Matrix,
+    pub k: u64, pub v: u64, pub window: u32,
+    pub conv_a_so: u64, pub conv_f_so: u64,
+    pub conv_a: u64, pub base_a: u64, pub conv_f: u64, pub base_f: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Model {
+    pub layers: Vec<Layer>,
+    pub norm: u64, pub embed: Matrix, pub head: Matrix,
+    pub fc: Matrix, pub hidden: u64,
+    pub packed_rows: u32, pub selector_so: u64,
+    pub selector: u64, pub prev: u64, pub next: u64,
+}
+
+pub(crate) struct Weights {
+    pub tensors: Vec<(String, u64, u64)>,
+}
+
+impl Weights {
+    pub(crate) fn get(&mut self, key: &str, bytes: u64) -> Status<u64> {
+        for i in 0..self.tensors.len() {
+            if self.tensors[i].0 == key {
+                let (_, ptr, size) = self.tensors.swap_remove(i);
+                if bytes != size || ptr == 0 { return Err(-6); }
+                return Ok(ptr);
+            }
+        }
+        Err(-6)
+    }
+
+    pub(crate) fn matrix(&mut self, name: &str, n: u64, k: u64) -> Status<Matrix> {
+        let data = self.get(&format!("{}.packed", name), n*k/2)?;
+        let so = self.get(&format!("{}.so", name), n*k/64)?;
+        Ok(Matrix { data, so })
+    }
+
+    pub fn bind(self, rt: &mut Runtime, cfg: &Config, draft: bool) -> Status<Model> {
+        self.bind_inner(Some(rt), cfg, draft)
+    }
+
+    // Check names and sizes even for an all-zero placeholder. File offsets
+    // in the temporary model are never used as device pointers.
+    pub fn check_placeholder(self, cfg: &Config) -> Status<()> {
+        self.bind_inner(None, cfg, true)?;
+        Ok(())
+    }
+
+    fn bind_inner(mut self, mut rt: Option<&mut Runtime>, cfg: &Config, draft: bool) -> Status<Model> {
+        let s = if draft { cfg.draft } else { cfg.target };
+        let mut model = Model::default();
+        let h = s.width as u64;
+        let q = s.heads as u64 * 128;
+        let kv = s.kv as u64 * 128;
+        let ff = s.ff as u64;
+        let packed = draft && cfg.hybrid && s.width == 5120;
+        let hybrid = cfg.hybrid && !packed;
+        let gated = hybrid && !draft;
+        let vocab = cfg.vocab as u64;
+        if draft {
+            model.fc = self.matrix("fc", h, h*cfg.taps.len() as u64)?;
+            model.hidden = self.get("hidden_norm", h*4)?;
+            if cfg.hybrid {
+                if packed {
+                    let selector = self.matrix("selector_hidden", 256, h)?;
+                    model.selector = selector.data;
+                    model.selector_so = selector.so;
+                } else {
+                    model.selector = self.get("selector_hidden", 512*h)?;
+                }
+                model.prev = self.get("selector_prev", 512*vocab)?;
+                model.next = self.get("selector_next", 512*vocab)?;
+            }
+        } else {
+            model.embed = self.matrix("embed_tokens", vocab, h)?;
+            model.head = self.matrix("lm_head", cfg.padded as u64, h)?;
+        }
+        let norm = if packed { "final_norm" } else if !hybrid { "norm" } else if draft { "output_norm" } else { "final_norm" };
+        model.norm = self.get(norm, h*4)?;
+        for i in 0..s.layers {
+            let p = if hybrid { format!("L{}.", i) } else { format!("layers.{}.", i) };
+            let mut l = Layer::default();
+            let pre = if hybrid { "attn_norm" } else { "input_layernorm" };
+            let mid = if hybrid { "ffn_norm" } else { "post_attention_layernorm" };
+            l.pre = self.get(&format!("{}{}", p, pre), h*4)?;
+            l.mid = self.get(&format!("{}{}", p, mid), h*4)?;
+            if gated {
+                l.post_a = self.get(&format!("{}attn_post_norm", p), h*4)?;
+                l.post_f = self.get(&format!("{}ffn_post_norm", p), h*4)?;
+                l.qkv = self.matrix(&format!("{}qkvg", p), 2*q+2*kv, h)?;
+            } else {
+                if draft || cfg.has_qk_norm {
+                    l.qw = self.get(&format!("{}q_norm", p), 512)?;
+                    l.kw = self.get(&format!("{}k_norm", p), 512)?;
+                }
+                l.qkv = self.matrix(&format!("{}qkv", p), q+2*kv, h)?;
+            }
+            if draft && cfg.hybrid {
+                // Q occupies a whole number of eight-column tiles.
+                l.inject = Matrix { data: l.qkv.data + q*h/2, so: l.qkv.so + q*h/64 };
+                if packed {
+                    let a = self.matrix(&format!("{}attn_conv_proj", p),h/4,h)?;
+                    let f = self.matrix(&format!("{}ffn_conv_proj", p),h/4,h)?;
+                    l.conv_a = a.data;
+                    l.conv_a_so = a.so;
+                    l.conv_f = f.data;
+                    l.conv_f_so = f.so;
+                } else {
+                    l.conv_a = self.get(&format!("{}attn_conv_proj", p), h*h/2)?;
+                    l.conv_f = self.get(&format!("{}ffn_conv_proj", p), h*h/2)?;
+                }
+                l.base_a = self.get(&format!("{}attn_conv_base", p), 16*h)?;
+                l.base_f = self.get(&format!("{}ffn_conv_base", p), 16*h)?;
+            } else if draft {
+                l.inject = self.matrix(&format!("{}kv", p), 2*kv, h)?;
+            }
+            l.o = self.matrix(&format!("{}o_proj", p), h, q)?;
+            l.gu = self.matrix(&format!("{}mlp_gu", p), 2*ff, h)?;
+            l.down = self.matrix(&format!("{}mlp_down", p), h, ff)?;
+            l.window = if cfg.hybrid && (draft || i % 4 != 3) { 2048 } else { 0 };
+            let slots = if l.window > 0 { l.window + 64 } else { cfg.capacity };
+            // Only full-context target tables use the requested codec. Validate the last
+            // row and its end with the same geometry used for KV addressing.
+            let stride = if draft || l.window > 0 { kv as usize * 2 }
+                         else { kv as usize / 32 * cfg.quant.group_bytes() };
+            let last = state::kv_slot_offset(0, slots as usize - 1, 1, slots as usize, stride)
+                .ok_or(-5)?;
+            let bytes = last.checked_add(stride).ok_or(-5)?;
+            if let Some(device) = &mut rt {
+                l.k = device.alloc(bytes)?;
+                l.v = device.alloc(bytes)?;
+            }
+            model.layers.push(l);
+        }
+        if !self.tensors.is_empty() { return Err(-6); }
+        Ok(model)
+    }
+}

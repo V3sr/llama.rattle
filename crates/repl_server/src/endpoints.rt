@@ -1,0 +1,946 @@
+//! The JSON of `llama-server`: what its endpoints accept and answer, member by member.
+//!
+//! Nothing here opens a socket. A server hands over a method, a path and a body, and sends what it
+//! gets back. For a chat it feeds the bytes of each token to a `ChatReply`.
+#![dialect(Rust)]
+
+use grammar::json::Json;
+use grammar::json_schema::{SchemaGrammar, response_format};
+use grammar::think::{ThinkConfig, ThinkDelta, ThinkStream};
+use grammar::tool_call::{Tool, ToolCall, ToolCallStream, ToolChoice, parse_tool_choice, parse_tools};
+
+use crate::penalties::SamplerParams;
+use crate::slots::{SlotManager, SlotState};
+
+// ---- JSON values
+
+fn whole(value: usize) -> Json {
+    Json::Number(value.to_string())
+}
+
+/// JSON has no infinities and no NaN, and `llama-server` writes null for them.
+fn real(value: f64) -> Json {
+    if value.is_finite() { Json::Number(format!("{value:?}")) } else { Json::Null }
+}
+
+/// The digits of an `f32` as a double, which is how `llama-server` writes its settings.
+fn single(value: f32) -> Json {
+    real(value as f64)
+}
+
+// ---- Errors
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    InvalidRequest,
+    Authentication,
+    Permission,
+    NotFound,
+    Server,
+    NotSupported,
+    Unavailable,
+    ContextFull,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(kind: ErrorKind, message: &str) -> ApiError {
+        ApiError { kind, message: String::from(message) }
+    }
+
+    /// The HTTP status.
+    pub fn status(&self) -> u16 {
+        match self.kind {
+            ErrorKind::InvalidRequest | ErrorKind::ContextFull => 400,
+            ErrorKind::Authentication => 401,
+            ErrorKind::Permission => 403,
+            ErrorKind::NotFound => 404,
+            ErrorKind::Server => 500,
+            ErrorKind::NotSupported => 501,
+            ErrorKind::Unavailable => 503,
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        let kind = match self.kind {
+            ErrorKind::InvalidRequest => "invalid_request_error",
+            ErrorKind::Authentication => "authentication_error",
+            ErrorKind::Permission => "permission_error",
+            ErrorKind::NotFound => "not_found_error",
+            ErrorKind::Server => "server_error",
+            ErrorKind::NotSupported => "not_supported_error",
+            ErrorKind::Unavailable => "unavailable_error",
+            ErrorKind::ContextFull => "exceed_context_size_error",
+        };
+        Json::object(vec![(
+            "error",
+            Json::object(vec![
+                ("code", whole(self.status() as usize)),
+                ("message", Json::text(&self.message)),
+                ("type", Json::text(kind)),
+            ]),
+        )])
+    }
+}
+
+fn invalid(message: &str) -> ApiError {
+    ApiError::new(ErrorKind::InvalidRequest, message)
+}
+
+// ---- Members of a request
+
+fn parse_body(body: &str) -> Result<Json, ApiError> {
+    let json = Json::parse(body).map_err(|why| invalid(&format!("the body isn't JSON: {why}")))?;
+    match json {
+        Json::Object(_) => Ok(json),
+        _ => Err(invalid("the body must be a JSON object")),
+    }
+}
+
+/// A member, where null counts as absent.
+fn member<'a>(json: &'a Json, name: &str) -> Option<&'a Json> {
+    match json.get(name) {
+        None | Some(Json::Null) => None,
+        found => found,
+    }
+}
+
+fn flag(json: &Json, name: &str, default: bool) -> Result<bool, ApiError> {
+    match member(json, name) {
+        None => Ok(default),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid(&format!("`{name}` must be true or false"))),
+    }
+}
+
+fn number(json: &Json, name: &str) -> Result<Option<f64>, ApiError> {
+    let value = match member(json, name) {
+        None => return Ok(None),
+        Some(Json::Number(digits)) => digits.parse::<f64>().ok(),
+        Some(_) => None,
+    };
+    match value {
+        Some(value) if value.is_finite() => Ok(Some(value)),
+        _ => Err(invalid(&format!("`{name}` must be a number"))),
+    }
+}
+
+fn setting(json: &Json, name: &str, default: f32) -> Result<f32, ApiError> {
+    let value = number(json, name)?.map_or(default, |value| value as f32);
+    if value.is_finite() { Ok(value) } else { Err(invalid(&format!("`{name}` is too large"))) }
+}
+
+fn integer(json: &Json, name: &str) -> Result<Option<i64>, ApiError> {
+    match number(json, name)? {
+        None => Ok(None),
+        Some(value) if value.trunc() == value && value.abs() < 9007199254740992.0 => Ok(Some(value as i64)),
+        Some(_) => Err(invalid(&format!("`{name}` must be a whole number"))),
+    }
+}
+
+fn strings(json: &Json, name: &str) -> Result<Vec<String>, ApiError> {
+    let wrong = || invalid(&format!("`{name}` must be a string or a list of strings"));
+    match member(json, name) {
+        None => Ok(Vec::new()),
+        Some(Json::Text(one)) => Ok(vec![one.clone()]),
+        Some(Json::List(items)) => {
+            items.iter().map(|item| item.as_text().map(String::from).ok_or_else(wrong)).collect()
+        }
+        Some(_) => Err(wrong()),
+    }
+}
+
+// ---- /tokenize and /detokenize
+
+/// What the endpoints need from a tokenizer.
+pub trait Tokenizer {
+    fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32>;
+
+    /// The bytes of a token, which may end inside a character. None if there is no such token.
+    fn piece(&self, token: u32) -> Option<Vec<u8>>;
+}
+
+fn token_number(item: &Json) -> Option<u32> {
+    match item {
+        Json::Number(digits) => digits.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+/// `content` is a text, or a list of texts and tokens. Only a text that comes first gets special
+/// tokens around it.
+fn encode_mixed<T: Tokenizer>(tokenizer: &T, content: &Json, special: bool, parse: bool) -> Result<Vec<u32>, ApiError> {
+    if let Some(text) = content.as_text() {
+        return Ok(tokenizer.encode(text, special, parse));
+    }
+    let Some(items) = content.as_list() else {
+        return Err(invalid("`content` must be a string or a list of strings and tokens"));
+    };
+    let mut tokens = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(text) = item.as_text() {
+            tokens.extend(tokenizer.encode(text, special && i == 0, parse));
+        } else if let Some(token) = token_number(item) {
+            tokens.push(token);
+        } else {
+            return Err(invalid("`content` must be a string or a list of strings and tokens"));
+        }
+    }
+    Ok(tokens)
+}
+
+/// `POST /tokenize`.
+pub fn tokenize<T: Tokenizer>(tokenizer: &T, body: &str) -> Result<Json, ApiError> {
+    let request = parse_body(body)?;
+    let add_special = flag(&request, "add_special", false)?;
+    let parse_special = flag(&request, "parse_special", true)?;
+    let with_pieces = flag(&request, "with_pieces", false)?;
+    let tokens = match member(&request, "content") {
+        Some(content) => encode_mixed(tokenizer, content, add_special, parse_special)?,
+        None => Vec::new(),
+    };
+    let mut items = Vec::new();
+    for token in tokens {
+        let id = whole(token as usize);
+        if !with_pieces {
+            items.push(id);
+            continue;
+        }
+        let Some(piece) = tokenizer.piece(token) else {
+            return Err(invalid(&format!("there is no token {token}")));
+        };
+        // A piece that isn't text by itself is a list of its bytes.
+        let piece = match std::str::from_utf8(&piece) {
+            Ok(text) => Json::text(text),
+            Err(_) => Json::List(piece.iter().map(|&byte| whole(byte as usize)).collect()),
+        };
+        items.push(Json::object(vec![("id", id), ("piece", piece)]));
+    }
+    Ok(Json::object(vec![("tokens", Json::List(items))]))
+}
+
+/// `POST /detokenize`.
+pub fn detokenize<T: Tokenizer>(tokenizer: &T, body: &str) -> Result<Json, ApiError> {
+    let request = parse_body(body)?;
+    let mut bytes = Vec::new();
+    if let Some(tokens) = member(&request, "tokens") {
+        let Some(tokens) = tokens.as_list() else {
+            return Err(invalid("`tokens` must be a list of tokens"));
+        };
+        for item in tokens {
+            let Some(token) = token_number(item) else {
+                return Err(invalid("`tokens` must be a list of tokens"));
+            };
+            let Some(piece) = tokenizer.piece(token) else {
+                return Err(invalid(&format!("there is no token {token}")));
+            };
+            bytes.extend_from_slice(&piece);
+        }
+    }
+    Ok(Json::object(vec![("content", Json::text(&String::from_utf8_lossy(&bytes)))]))
+}
+
+// ---- /health, /props and /slots
+
+/// `GET /health`.
+pub fn health(is_loaded: bool) -> Result<Json, ApiError> {
+    if is_loaded {
+        Ok(Json::object(vec![("status", Json::text("ok"))]))
+    } else {
+        Err(ApiError::new(ErrorKind::Unavailable, "Loading model"))
+    }
+}
+
+/// What a task was asked to do, as `/slots` and `/props` show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskSettings {
+    pub sampler: SamplerParams,
+    /// None if only the context limits it.
+    pub max_tokens: Option<usize>,
+    pub stream: bool,
+    pub chat_format: String,
+    pub reasoning_format: String,
+    pub timings_per_token: bool,
+    /// Whether the text so far has a line break.
+    pub has_new_line: bool,
+}
+
+impl TaskSettings {
+    pub fn new(sampler: SamplerParams) -> TaskSettings {
+        TaskSettings {
+            sampler,
+            max_tokens: None,
+            stream: true,
+            chat_format: String::from("Content-only"),
+            reasoning_format: String::from("none"),
+            timings_per_token: false,
+            has_new_line: false,
+        }
+    }
+
+    /// Samplers that this engine doesn't have are shown with the value that turns them off.
+    fn to_json(&self) -> Json {
+        let s = &self.sampler;
+        let limit = self.max_tokens.map_or(Json::Number(String::from("-1")), whole);
+        let samplers = ["penalties", "top_k", "top_p", "min_p", "temperature"];
+        Json::object(vec![
+            ("seed", Json::Number(s.seed.to_string())),
+            ("temperature", single(s.temp)),
+            ("dynatemp_range", real(0.0)),
+            ("dynatemp_exponent", real(1.0)),
+            ("top_k", whole(s.top_k)),
+            ("top_p", single(s.top_p)),
+            ("min_p", single(s.min_p)),
+            ("top_n_sigma", real(-1.0)),
+            ("xtc_probability", real(0.0)),
+            ("xtc_threshold", single(0.1)),
+            ("typical_p", real(1.0)),
+            ("repeat_last_n", whole(s.repeat_last_n)),
+            ("repeat_penalty", single(s.repeat_penalty)),
+            ("presence_penalty", single(s.presence_penalty)),
+            ("frequency_penalty", single(s.frequency_penalty)),
+            ("dry_multiplier", real(0.0)),
+            ("dry_base", real(1.75)),
+            ("dry_allowed_length", whole(2)),
+            ("dry_penalty_last_n", whole(0)),
+            ("mirostat", whole(0)),
+            ("mirostat_tau", real(5.0)),
+            ("mirostat_eta", single(0.1)),
+            ("adaptive_target", real(-1.0)),
+            ("adaptive_decay", single(0.9)),
+            ("max_tokens", limit.clone()),
+            ("n_predict", limit),
+            ("n_keep", whole(0)),
+            ("n_discard", whole(0)),
+            ("ignore_eos", Json::Bool(false)),
+            ("stream", Json::Bool(self.stream)),
+            ("n_probs", whole(0)),
+            ("min_keep", whole(0)),
+            ("chat_format", Json::text(&self.chat_format)),
+            ("reasoning_format", Json::text(&self.reasoning_format)),
+            ("reasoning_in_content", Json::Bool(false)),
+            ("generation_prompt", Json::text("")),
+            ("samplers", Json::List(samplers.iter().map(|name| Json::text(name)).collect())),
+            ("speculative.types", Json::text("none")),
+            ("timings_per_token", Json::Bool(self.timings_per_token)),
+            ("post_sampling_probs", Json::Bool(false)),
+            ("backend_sampling", Json::Bool(false)),
+            ("lora", Json::List(Vec::new())),
+        ])
+    }
+}
+
+/// What `/props` says of the model and the server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerInfo {
+    pub is_loaded: bool,
+    pub model_alias: String,
+    /// The weights' format, such as `Q4_K - Medium`.
+    pub model_ftype: String,
+    pub model_path: String,
+    pub chat_template: String,
+    pub supports_tools: bool,
+    pub bos_token: String,
+    pub eos_token: String,
+    pub build_info: String,
+    /// Whether `GET /slots` is on.
+    pub has_slots: bool,
+    pub defaults: SamplerParams,
+}
+
+/// `GET /props`.
+pub fn props(info: &ServerInfo, slots: &SlotManager) -> Json {
+    let no = || Json::Bool(false);
+    let n_ctx = slots.get(0).map_or(0, |slot| slot.n_ctx());
+    Json::object(vec![
+        (
+            "default_generation_settings",
+            Json::object(vec![
+                ("params", TaskSettings::new(info.defaults).to_json()),
+                ("n_ctx", whole(n_ctx)),
+            ]),
+        ),
+        ("total_slots", whole(slots.len())),
+        ("model_alias", Json::text(&info.model_alias)),
+        ("model_ftype", Json::text(&info.model_ftype)),
+        ("model_path", Json::text(&info.model_path)),
+        ("modalities", Json::object(vec![("vision", no()), ("video", no()), ("audio", no())])),
+        ("media_marker", Json::text("<__media__>")),
+        ("endpoint_slots", Json::Bool(info.has_slots)),
+        ("endpoint_props", no()),
+        ("endpoint_metrics", no()),
+        ("ui", no()),
+        ("ui_settings", Json::object(Vec::new())),
+        ("chat_template", Json::text(&info.chat_template)),
+        (
+            "chat_template_caps",
+            Json::object(vec![
+                ("supports_tools", Json::Bool(info.supports_tools)),
+                ("supports_tool_calls", Json::Bool(info.supports_tools)),
+                ("supports_system_role", Json::Bool(true)),
+            ]),
+        ),
+        ("bos_token", Json::text(&info.bos_token)),
+        ("eos_token", Json::text(&info.eos_token)),
+        ("build_info", Json::text(&info.build_info)),
+        ("is_sleeping", no()),
+        ("cors_proxy_enabled", no()),
+    ])
+}
+
+/// `GET /slots`. `tasks` has the settings of each slot's last task, in the slots' order.
+pub fn slots(slots: &SlotManager, tasks: &[Option<TaskSettings>]) -> Json {
+    let mut items = Vec::new();
+    for (id, slot) in slots.slots().iter().enumerate() {
+        let mut members = vec![
+            ("id", whole(id)),
+            ("n_ctx", whole(slot.n_ctx())),
+            ("speculative", Json::Bool(false)),
+            ("is_processing", Json::Bool(slot.is_processing())),
+        ];
+        if let (Some(task), Some(Some(settings))) = (slot.task(), tasks.get(id)) {
+            let next = Json::object(vec![
+                ("has_next_token", Json::Bool(slot.state() != SlotState::Idle && slot.has_room())),
+                ("has_new_line", Json::Bool(settings.has_new_line)),
+                ("n_remain", slot.remaining().map_or(Json::Number(String::from("-1")), whole)),
+                ("n_decoded", whole(slot.decoded_tokens())),
+            ]);
+            members.push(("id_task", Json::Number(task.to_string())));
+            members.push(("n_prompt_tokens", whole(slot.used())));
+            members.push(("n_prompt_tokens_processed", whole(slot.processed_tokens())));
+            members.push(("n_prompt_tokens_cache", whole(slot.cached_tokens())));
+            members.push(("params", settings.to_json()));
+            members.push(("next_token", Json::List(vec![next])));
+        }
+        items.push(Json::object(members));
+    }
+    Json::List(items)
+}
+
+/// A status and a body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Json,
+}
+
+/// Answers the endpoints that need no model. None if the request isn't for one of them.
+pub fn answer<T: Tokenizer>(
+    method: &str,
+    target: &str,
+    body: &str,
+    info: &ServerInfo,
+    slot_manager: &SlotManager,
+    tasks: &[Option<TaskSettings>],
+    tokenizer: &T,
+) -> Option<Reply> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let result = match (method, path) {
+        ("GET", "/health" | "/v1/health") => health(info.is_loaded),
+        ("GET", "/props" | "/slots") | ("POST", "/tokenize" | "/detokenize") if !info.is_loaded => health(false),
+        ("GET", "/props") => Ok(props(info, slot_manager)),
+        ("GET", "/slots") if !info.has_slots => Err(ApiError::new(
+            ErrorKind::NotSupported,
+            "This server does not support slots endpoint. Start it with `--slots`",
+        )),
+        ("GET", "/slots") => {
+            let must_have_one = query.split('&').any(|part| part.starts_with("fail_on_no_slot="));
+            if must_have_one && slot_manager.idle_count() == 0 {
+                Err(ApiError::new(ErrorKind::Unavailable, "no slot available"))
+            } else {
+                Ok(slots(slot_manager, tasks))
+            }
+        }
+        ("POST", "/tokenize") => tokenize(tokenizer, body),
+        ("POST", "/detokenize") => detokenize(tokenizer, body),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(body) => Reply { status: 200, body },
+        Err(error) => Reply { status: error.status(), body: error.to_json() },
+    })
+}
+
+// ---- The request of a chat
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+    pub reasoning_content: String,
+    /// What an assistant called.
+    pub tool_calls: Vec<ToolCall>,
+    /// Which call a `tool` message answers.
+    pub tool_call_id: Option<String>,
+}
+
+fn message_text(message: &Json) -> Result<String, ApiError> {
+    let parts = match member(message, "content") {
+        None => return Ok(String::new()),
+        Some(Json::Text(text)) => return Ok(text.clone()),
+        Some(Json::List(parts)) => parts,
+        Some(_) => return Err(invalid("`content` must be a string or a list of parts")),
+    };
+    let mut text = String::new();
+    for part in parts {
+        match (part.get("type").and_then(|it| it.as_text()), part.get("text").and_then(|it| it.as_text())) {
+            (Some("text"), Some(more)) => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(more);
+            }
+            (Some(kind), _) => return Err(invalid(&format!("this model can't read a `{kind}` part"))),
+            _ => return Err(invalid("a part of `content` has no `type`")),
+        }
+    }
+    Ok(text)
+}
+
+fn message_calls(message: &Json) -> Result<Vec<ToolCall>, ApiError> {
+    let Some(calls) = member(message, "tool_calls") else {
+        return Ok(Vec::new());
+    };
+    let Some(calls) = calls.as_list() else {
+        return Err(invalid("`tool_calls` must be a list"));
+    };
+    let mut read = Vec::new();
+    for call in calls {
+        let function = call.get("function");
+        let Some(name) = function.and_then(|it| it.get("name")).and_then(|it| it.as_text()) else {
+            return Err(invalid("a tool call has no `function.name`"));
+        };
+        let arguments_json = match function.and_then(|it| it.get("arguments")) {
+            Some(Json::Text(text)) => text.clone(),
+            Some(other) => other.compact(),
+            None => String::from("{}"),
+        };
+        let id = call.get("id").and_then(|it| it.as_text()).unwrap_or("");
+        read.push(ToolCall { id: String::from(id), name: String::from(name), arguments_json });
+    }
+    Ok(read)
+}
+
+fn read_message(message: &Json) -> Result<Message, ApiError> {
+    let Some(role) = message.get("role").and_then(|it| it.as_text()) else {
+        return Err(invalid("a message has no `role`"));
+    };
+    // OpenAI's newer name for a system prompt.
+    let role = if role == "developer" { "system" } else { role };
+    if !["system", "user", "assistant", "tool"].contains(&role) {
+        return Err(invalid(&format!("a message has the unknown role `{role}`")));
+    }
+    let reasoning = message.get("reasoning_content").and_then(|it| it.as_text()).unwrap_or("");
+    Ok(Message {
+        role: String::from(role),
+        content: message_text(message)?,
+        reasoning_content: String::from(reasoning),
+        tool_calls: message_calls(message)?,
+        tool_call_id: message.get("tool_call_id").and_then(|it| it.as_text()).map(String::from),
+    })
+}
+
+/// `POST /v1/chat/completions`.
+pub struct ChatRequest {
+    pub messages: Vec<Message>,
+    pub model: Option<String>,
+    pub sampler: SamplerParams,
+    /// None if only the context limits it.
+    pub max_tokens: Option<usize>,
+    /// Texts that end the reply. The one who decodes looks for them.
+    pub stop: Vec<String>,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub timings_per_token: bool,
+    /// Whether `<think>` goes to `reasoning_content`.
+    pub splits_reasoning: bool,
+    /// Empty if `tool_choice` is `none`.
+    pub tools: Vec<Tool>,
+    pub tool_choice: ToolChoice,
+    /// What `response_format` allows.
+    pub grammar: Option<SchemaGrammar>,
+}
+
+/// Reads the sampler settings of a request. What it leaves out is as in `defaults`, which has a
+/// fresh seed if the server wants one.
+fn read_sampler(request: &Json, defaults: &SamplerParams, n_ctx: usize) -> Result<SamplerParams, ApiError> {
+    let repeat_last_n = match integer(request, "repeat_last_n")? {
+        None => defaults.repeat_last_n,
+        Some(-1) => n_ctx,
+        Some(n) if n >= 0 => (n as usize).min(n_ctx),
+        Some(_) => return Err(invalid("`repeat_last_n` must be at least -1")),
+    };
+    let seed = match integer(request, "seed")? {
+        // Both ask for a random one.
+        None | Some(-1 | 4294967295) => defaults.seed,
+        Some(seed) if seed >= 0 => seed as u64,
+        Some(_) => return Err(invalid("`seed` must be at least -1")),
+    };
+    let repeat_penalty = setting(request, "repeat_penalty", defaults.repeat_penalty)?;
+    if repeat_penalty <= 0.0 {
+        return Err(invalid("`repeat_penalty` must be more than 0"));
+    }
+    Ok(SamplerParams {
+        repeat_penalty,
+        repeat_last_n,
+        frequency_penalty: setting(request, "frequency_penalty", defaults.frequency_penalty)?,
+        presence_penalty: setting(request, "presence_penalty", defaults.presence_penalty)?,
+        min_p: setting(request, "min_p", defaults.min_p)?,
+        top_k: integer(request, "top_k")?.map_or(defaults.top_k, |k| k.max(0) as usize),
+        top_p: setting(request, "top_p", defaults.top_p)?,
+        temp: setting(request, "temperature", defaults.temp)?,
+        seed,
+    })
+}
+
+impl ChatRequest {
+    pub fn parse(body: &str, defaults: &SamplerParams, n_ctx: usize) -> Result<ChatRequest, ApiError> {
+        let request = parse_body(body)?;
+        let messages = match member(&request, "messages").and_then(|it| it.as_list()) {
+            Some(items) if !items.is_empty() => items.iter().map(read_message).collect::<Result<Vec<_>, _>>()?,
+            _ => return Err(invalid("`messages` must be a list with a message")),
+        };
+        if integer(&request, "n")?.is_some_and(|n| n != 1) {
+            return Err(invalid("only one completion is supported, so `n` must be 1"));
+        }
+
+        let tool_choice = match member(&request, "tool_choice") {
+            Some(choice) => parse_tool_choice(choice).map_err(|why| invalid(&why))?,
+            None => ToolChoice::Auto,
+        };
+        let mut tools = match member(&request, "tools") {
+            Some(tools) => parse_tools(tools).map_err(|why| invalid(&why))?,
+            None => Vec::new(),
+        };
+        match &tool_choice {
+            ToolChoice::None => tools.clear(),
+            ToolChoice::Function(name) if !tools.iter().any(|tool| tool.name == *name) => {
+                return Err(invalid(&format!("`tool_choice` names `{name}`, which isn't in `tools`")));
+            }
+            ToolChoice::Required if tools.is_empty() => {
+                return Err(invalid("`tool_choice` is `required` but there are no `tools`"));
+            }
+            _ => {}
+        }
+
+        let grammar = match member(&request, "response_format") {
+            Some(format) => response_format(format).map_err(|why| invalid(&why))?,
+            None => None,
+        };
+        let mut limit = None;
+        for name in ["max_completion_tokens", "max_tokens", "n_predict"] {
+            limit = limit.or(integer(&request, name)?);
+        }
+        let include_usage = match member(&request, "stream_options") {
+            Some(options) => flag(options, "include_usage", false)?,
+            None => false,
+        };
+        let format = member(&request, "reasoning_format").and_then(|it| it.as_text());
+        Ok(ChatRequest {
+            messages,
+            model: member(&request, "model").and_then(|it| it.as_text()).map(String::from),
+            sampler: read_sampler(&request, defaults, n_ctx)?,
+            max_tokens: limit.and_then(|n| usize::try_from(n).ok()),
+            stop: strings(&request, "stop")?,
+            stream: flag(&request, "stream", false)?,
+            include_usage,
+            timings_per_token: flag(&request, "timings_per_token", false)?,
+            splits_reasoning: format != Some("none"),
+            tools,
+            tool_choice,
+            grammar,
+        })
+    }
+}
+
+// ---- The reply of a chat
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    /// How many tokens of the prompt were in the cache.
+    pub cached_tokens: usize,
+}
+
+impl Usage {
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("completion_tokens", whole(self.completion_tokens)),
+            ("prompt_tokens", whole(self.prompt_tokens)),
+            ("total_tokens", whole(self.prompt_tokens + self.completion_tokens)),
+            ("prompt_tokens_details", Json::object(vec![("cached_tokens", whole(self.cached_tokens))])),
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timings {
+    pub cache_n: usize,
+    /// Tokens of the prompt that weren't in the cache.
+    pub prompt_n: usize,
+    pub prompt_ms: f64,
+    pub predicted_n: usize,
+    pub predicted_ms: f64,
+}
+
+impl Timings {
+    pub fn prompt_per_second(&self) -> f64 {
+        1e3 / self.prompt_ms * self.prompt_n as f64
+    }
+
+    pub fn predicted_per_second(&self) -> f64 {
+        1e3 / self.predicted_ms * self.predicted_n as f64
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("cache_n", whole(self.cache_n)),
+            ("prompt_n", whole(self.prompt_n)),
+            ("prompt_ms", real(self.prompt_ms)),
+            ("prompt_per_token_ms", real(self.prompt_ms / self.prompt_n as f64)),
+            ("prompt_per_second", real(self.prompt_per_second())),
+            ("predicted_n", whole(self.predicted_n)),
+            ("predicted_ms", real(self.predicted_ms)),
+            ("predicted_per_token_ms", real(self.predicted_ms / self.predicted_n as f64)),
+            ("predicted_per_second", real(self.predicted_per_second())),
+        ])
+    }
+}
+
+/// What every object of one reply repeats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyMeta {
+    /// Such as `chatcmpl-` and some random letters.
+    pub id: String,
+    pub model: String,
+    /// Seconds since 1970.
+    pub created: u64,
+    pub build_info: String,
+}
+
+/// Why the model stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// It ended its turn, or wrote a stop text.
+    Done,
+    /// It ran out of tokens.
+    Length,
+}
+
+/// Takes the whole characters off the front of some bytes. Bytes that no more could complete are
+/// replaced, and an unfinished character at the end stays.
+fn take_text(bytes: &mut Vec<u8>) -> String {
+    let mut text = String::new();
+    loop {
+        let (good, bad) = match std::str::from_utf8(bytes) {
+            Ok(rest) => {
+                text.push_str(rest);
+                bytes.clear();
+                return text;
+            }
+            Err(error) => (error.valid_up_to(), error.error_len()),
+        };
+        text.push_str(&String::from_utf8_lossy(&bytes[..good]));
+        match bad {
+            Some(len) => {
+                text.push('\u{FFFD}');
+                bytes.drain(..good + len);
+            }
+            None => {
+                bytes.drain(..good);
+                return text;
+            }
+        }
+    }
+}
+
+/// Splits what a model writes into `reasoning_content`, `content` and `tool_calls`, as it comes.
+///
+/// `push` gives the chunks of a stream. A reply that isn't streamed ignores them, and ends with
+/// `finish` and `completion`.
+pub struct ChatReply {
+    meta: ReplyMeta,
+    // The start of a character whose other bytes are in the next token.
+    pending: Vec<u8>,
+    think: Option<ThinkStream>,
+    tools: Option<ToolCallStream>,
+    has_started: bool,
+    pub reasoning_content: String,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl ChatReply {
+    /// `starts_inside` is for a prompt that ends with `<think>`. The seed is for the calls' ids.
+    pub fn new(request: &ChatRequest, meta: ReplyMeta, starts_inside: bool, seed: u64) -> ChatReply {
+        let config = if starts_inside { ThinkConfig::inside() } else { ThinkConfig::new() };
+        ChatReply {
+            meta,
+            pending: Vec::new(),
+            think: request.splits_reasoning.then(|| ThinkStream::new(config)),
+            tools: (!request.tools.is_empty()).then(|| ToolCallStream::new(&request.tools, seed)),
+            has_started: false,
+            reasoning_content: String::new(),
+            content: String::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// The bytes of the next tokens.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Json> {
+        self.pending.extend_from_slice(bytes);
+        let text = take_text(&mut self.pending);
+        let delta = match &mut self.think {
+            Some(think) => think.push(&text),
+            None => ThinkDelta { reasoning_content: String::new(), content: text },
+        };
+        let mut deltas = Vec::new();
+        self.take(delta, &mut deltas);
+        self.chunks(deltas)
+    }
+
+    /// The end of the model's text, which gives out what was held back.
+    pub fn finish(&mut self) -> Vec<Json> {
+        let left = std::mem::take(&mut self.pending);
+        let left = String::from_utf8_lossy(&left).into_owned();
+        let mut deltas = Vec::new();
+        match &mut self.think {
+            Some(think) => {
+                let more = think.push(&left);
+                let last = think.finish();
+                self.take(more, &mut deltas);
+                self.take(last, &mut deltas);
+            }
+            None => self.take(ThinkDelta { reasoning_content: String::new(), content: left }, &mut deltas),
+        }
+        if let Some(tools) = &mut self.tools {
+            let last = tools.finish();
+            self.add_content(last.content, &mut deltas);
+            self.add_calls(last.calls, &mut deltas);
+        }
+        self.chunks(deltas)
+    }
+
+    fn take(&mut self, delta: ThinkDelta, deltas: &mut Vec<Json>) {
+        if !delta.reasoning_content.is_empty() {
+            self.reasoning_content.push_str(&delta.reasoning_content);
+            deltas.push(Json::object(vec![("reasoning_content", Json::Text(delta.reasoning_content))]));
+        }
+        match &mut self.tools {
+            Some(tools) => {
+                let found = tools.push(&delta.content);
+                self.add_content(found.content, deltas);
+                self.add_calls(found.calls, deltas);
+            }
+            None => self.add_content(delta.content, deltas),
+        }
+    }
+
+    fn add_content(&mut self, text: String, deltas: &mut Vec<Json>) {
+        if !text.is_empty() {
+            self.content.push_str(&text);
+            deltas.push(Json::object(vec![("content", Json::Text(text))]));
+        }
+    }
+
+    fn add_calls(&mut self, calls: Vec<ToolCall>, deltas: &mut Vec<Json>) {
+        for call in calls {
+            let delta = call.to_delta_json(self.tool_calls.len());
+            deltas.push(Json::object(vec![("tool_calls", Json::List(vec![delta]))]));
+            self.tool_calls.push(call);
+        }
+    }
+
+    fn chunks(&mut self, deltas: Vec<Json>) -> Vec<Json> {
+        let mut chunks = Vec::new();
+        if !self.has_started {
+            self.has_started = true;
+            let role = Json::object(vec![("role", Json::text("assistant")), ("content", Json::Null)]);
+            chunks.push(self.chunk(vec![choice(Json::Null, "delta", role)]));
+        }
+        for delta in deltas {
+            chunks.push(self.chunk(vec![choice(Json::Null, "delta", delta)]));
+        }
+        chunks
+    }
+
+    fn chunk(&self, choices: Vec<Json>) -> Json {
+        Json::object(vec![
+            ("choices", Json::List(choices)),
+            ("created", Json::Number(self.meta.created.to_string())),
+            ("id", Json::text(&self.meta.id)),
+            ("model", Json::text(&self.meta.model)),
+            ("system_fingerprint", Json::text(&self.meta.build_info)),
+            ("object", Json::text("chat.completion.chunk")),
+        ])
+    }
+
+    fn finish_reason(&self, stop: Stop) -> Json {
+        Json::text(match stop {
+            Stop::Length => "length",
+            Stop::Done if self.tool_calls.is_empty() => "stop",
+            Stop::Done => "tool_calls",
+        })
+    }
+
+    /// The chunks that end a stream after `finish`: one with the reason, and one with the usage if
+    /// the request asked for it. The timings are on the last one.
+    pub fn last_chunks(&self, stop: Stop, usage: Option<&Usage>, timings: Option<&Timings>) -> Vec<Json> {
+        let last = choice(self.finish_reason(stop), "delta", Json::object(Vec::new()));
+        let mut chunks = vec![self.chunk(vec![last])];
+        if let Some(usage) = usage {
+            let mut chunk = self.chunk(Vec::new());
+            add(&mut chunk, "usage", usage.to_json());
+            chunks.push(chunk);
+        }
+        if let (Some(timings), Some(chunk)) = (timings, chunks.last_mut()) {
+            add(chunk, "timings", timings.to_json());
+        }
+        chunks
+    }
+
+    /// The whole reply as one object, after `finish`.
+    pub fn completion(&self, stop: Stop, usage: &Usage, timings: Option<&Timings>) -> Json {
+        let mut message = vec![("role", Json::text("assistant")), ("content", Json::text(&self.content))];
+        if !self.reasoning_content.is_empty() {
+            message.push(("reasoning_content", Json::text(&self.reasoning_content)));
+        }
+        if !self.tool_calls.is_empty() {
+            message.push(("tool_calls", Json::List(self.tool_calls.iter().map(|call| call.to_json()).collect())));
+        }
+        let mut reply = Json::object(vec![
+            ("choices", Json::List(vec![choice(self.finish_reason(stop), "message", Json::object(message))])),
+            ("created", Json::Number(self.meta.created.to_string())),
+            ("model", Json::text(&self.meta.model)),
+            ("system_fingerprint", Json::text(&self.meta.build_info)),
+            ("object", Json::text("chat.completion")),
+            ("usage", usage.to_json()),
+            ("id", Json::text(&self.meta.id)),
+        ]);
+        if let Some(timings) = timings {
+            add(&mut reply, "timings", timings.to_json());
+        }
+        reply
+    }
+}
+
+fn choice(finish_reason: Json, name: &str, value: Json) -> Json {
+    Json::object(vec![("finish_reason", finish_reason), ("index", whole(0)), (name, value)])
+}
+
+fn add(object: &mut Json, name: &str, value: Json) {
+    if let Json::Object(members) = object {
+        members.push((String::from(name), value));
+    }
+}
+
+/// One server-sent event.
+pub fn event(json: &Json) -> String {
+    format!("data: {}\n\n", json.compact())
+}

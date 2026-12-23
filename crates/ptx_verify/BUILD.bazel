@@ -1,0 +1,44 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load(":ptx_verify_test.bzl", "ptx_verify_prod_test")
+
+rattle_library(
+    name = "ptx_verify",
+    const_eval = True,
+    srcs = glob(
+        ["src/*.rt"],
+        exclude = ["src/bin_cli.rt"],
+    ),
+    root = "src/lib.rt",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "ptx_verify_test",
+    size = "medium",
+    crate = ":ptx_verify",
+)
+
+rattle_binary(
+    name = "ptx_verify_cli",
+    srcs = ["src/bin_cli.rt"],
+    root = "src/bin_cli.rt",
+    specs = [],
+    proofs = [],
+    o3 = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ptx_verify",
+        "@rattle//library/std",
+    ],
+)
+
+ptx_verify_prod_test(
+    name = "ptx_verify_prod_test",
+    size = "small",
+    cli = ":ptx_verify_cli",
+    ptx_groups = [
+        "//ptx:modules",
+        "//ptx/moe:moe",
+    ],
+)

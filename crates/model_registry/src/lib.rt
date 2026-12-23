@@ -1,0 +1,23 @@
+#![targets("x86_64-linux")]
+
+//! The model families that llama.cpp runs: what a GGUF file's metadata says
+//! about a model's shape, its rotary positions and its chat template, and how
+//! many of its layers fit a GPU.
+//!
+//! `split` is total and proven against `specs`: every layer is placed, within
+//! the request and the budget, and no larger number of GPU layers would fit.
+//! `arch`, `rope` and `templates` are safe code in the Rust dialect. That they
+//! agree with llama.cpp is tested, and not proven.
+
+pub mod arch;
+pub mod rope;
+pub mod split;
+pub mod templates;
+
+pub use arch::{ArchConfig, ArchError, FamilyClass, LayerConfig, MetaValue, Metadata, Mixer, ModelFamily, detect_family};
+pub use rope::{RopeConfig, RopeLayout, RopeMode};
+pub use split::{LayerSplit, plan_layer_split};
+pub use templates::{Message, RenderOptions, Role, TemplateKind, choose_template, detect_template, render};
+
+#[cfg(test)]
+mod tests;

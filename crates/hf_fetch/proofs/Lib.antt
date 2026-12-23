@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.hf_fetch.specs use
+    all_safe, extend, is_dot, is_dotdot, parent, safe_byte, safe_segment, shard_valid, split, step, walk
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, length, leb, refl, true, ℕ, ◌&&◌, ◌+◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
+from native.List use get_elem?
+from std.Path use ap, sym, ◌∙◌
+
+-- ---------------------------------------------------------------------------
+-- Bytes
+-- ---------------------------------------------------------------------------
+
+-- Safe bytes are printable ASCII, and neither slash is one.
+pub safe-visible : (b : ℕ) → safe_byte b ≡ true → (32 < b) × (b < 127)
+safe-visible b safe = (grind, grind)
+
+pub safe-no-slash : (b : ℕ) → safe_byte b ≡ true → (b ≢ 47) × (b ≢ 92)
+safe-no-slash b safe = (grind, grind)
+
+-- ---------------------------------------------------------------------------
+-- A safe segment can't leave its folder
+-- ---------------------------------------------------------------------------
+
+pub safe-tail : (b : ℕ) (bs : List ℕ) → all_safe (b ∷ bs) → all_safe bs
+safe-tail b bs safe i x found = safe (suc i) x found
+
+-- It has no slash, so what follows it starts at the next name.
+pub split-safe : (seg rest : List ℕ) → all_safe seg → split (seg ++ (47 ∷ rest)) ≡ seg ∷ split rest
+split-safe [] rest safe = refl
+split-safe (b ∷ bs) rest safe =
+    let here : b ≢ 47 = (safe-no-slash b (safe 0 b refl)).0 in
+    let later = split-safe bs rest (safe-tail b bs safe) in
+    grind (here, later)
+
+pub split-last : (seg : List ℕ) → all_safe seg → split seg ≡ seg ∷ []
+split-last [] safe = refl
+split-last (b ∷ bs) safe =
+    let here : b ≢ 47 = (safe-no-slash b (safe 0 b refl)).0 in
+    let later = split-last bs (safe-tail b bs safe) in
+    grind (here, later)
+
+-- One step into it goes exactly one folder down.
+pub step-down : (at : List (List ℕ)) (seg : List ℕ) → safe_segment seg → step at seg ≡ seg ∷ at
+step-down at [] safe = absurd (omega (safe.0))
+step-down at (b ∷ bs) safe = grind (safe.2, safe.3)
+
+-- So wherever a file system starts, a safe segment names a direct child.
+pub no-traversal : (at : List (List ℕ)) (seg : List ℕ) → safe_segment seg → walk at (split seg) ≡ seg ∷ at
+no-traversal at seg safe = grind (split-last seg safe.4, step-down at seg safe)
+
+-- And a longer path goes on from that child.
+pub no-traversal-within : (at : List (List ℕ)) (seg rest : List ℕ) → safe_segment seg →
+    walk at (split (seg ++ (47 ∷ rest))) ≡ walk (seg ∷ at) (split rest)
+no-traversal-within at seg rest safe = grind (split-safe seg rest safe.4, step-down at seg safe)
+
+-- ---------------------------------------------------------------------------
+-- The default tactic
+-- ---------------------------------------------------------------------------
+
+pub ruleset default_tactic = (auto, at_bound, safe-visible, safe-no-slash, no-traversal)

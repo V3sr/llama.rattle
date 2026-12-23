@@ -1,0 +1,51 @@
+//! Nanoseconds for each call, of 4096 products. The least of many rounds, which take turns.
+
+#![dialect(Rust)]
+
+use meet::{meet, meet_six};
+use meet_vnni::{meet_six_vnni8, meet_vnni8};
+use std::hint::black_box;
+use std::time::Instant;
+
+const CALLS: usize = 20_000;
+const ROUNDS: usize = 400;
+
+fn time(mut call: impl FnMut()) -> f64 {
+    let start = Instant::now();
+    for _ in 0..CALLS {
+        call();
+    }
+    start.elapsed().as_nanos() as f64 / CALLS as f64
+}
+
+fn main() {
+    let mut w = [0u8; 256];
+    let mut x = [0u8; 512];
+    for i in 0..256 {
+        w[i] = (i * 7 % 64) as u8;
+    }
+    for i in 0..512 {
+        x[i] = (i * 31 % 256) as u8;
+    }
+    let (s, s8) = ([3u8; 16], [3i32; 8]);
+    let (s6, s16) = ([5u16; 32], [5i32; 16]);
+    let mut out = [[0u32; 128]; 4];
+    let mut least = [f64::INFINITY; 4];
+    for _ in 0..ROUNDS {
+        let round = [
+            time(|| meet(black_box(&w), black_box(&x), black_box(&s), &mut out[0])),
+            time(|| meet_vnni8(black_box(&w), black_box(&x), black_box(&s8), &mut out[1])),
+            time(|| meet_six(black_box(&w), black_box(&x), black_box(&s6), &mut out[2])),
+            time(|| meet_six_vnni8(black_box(&w), black_box(&x), black_box(&s16), &mut out[3])),
+        ];
+        for i in 0..4 {
+            least[i] = least[i].min(round[i]);
+        }
+    }
+    assert!(out[0] == out[1] && out[2] == out[3]);
+    let names = ["meet", "meet_vnni8", "meet_six", "meet_six_vnni8"];
+    for i in 0..4 {
+        println!("{:<15} {:7.2} ns  {:6.1} products/ns", names[i], least[i], 4096.0 / least[i]);
+    }
+    println!("four bits: {:.2} times as fast, six bits: {:.2}", least[0] / least[1], least[2] / least[3]);
+}

@@ -1,0 +1,45 @@
+{
+  "schema": "llama-rattle-baseline/1",
+  "engine": "llama.cpp",
+  "build_commit": "e86f02bcd",
+  "build_number": 12995,
+  "spec_type": "draft-dflash2",
+  "backend": "cuda",
+  "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "draft_model": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "prompt": "fibonacci_19tok_code",
+  "prompt_sha256": "017ec1509a46e0459db393dfba33256c75d706bc4150c82fcfb79f494b0f9477",
+  "sampling": "greedy",
+  "speculative": true,
+  "paired_with": "v010_rtx3090_muse30b_dflash2_code_paired.json",
+  "samples": [
+    {
+      "prompt_tokens": 19,
+      "generated_tokens": 128,
+      "prefill_tokens_per_second": 342.29300281040565,
+      "decode_tokens_per_second": 109.67459461420019,
+      "drafted_tokens": 111,
+      "accepted_tokens": 88
+    },
+    {
+      "prompt_tokens": 19,
+      "generated_tokens": 128,
+      "prefill_tokens_per_second": 345.5613553280105,
+      "decode_tokens_per_second": 113.95909137814229,
+      "drafted_tokens": 111,
+      "accepted_tokens": 88
+    },
+    {
+      "prompt_tokens": 19,
+      "generated_tokens": 128,
+      "prefill_tokens_per_second": 348.64944216089253,
+      "decode_tokens_per_second": 112.31215350153036,
+      "drafted_tokens": 111,
+      "accepted_tokens": 88
+    }
+  ],
+  "median": {
+    "prefill_tokens_per_second": 345.5613553280105,
+    "decode_tokens_per_second": 112.31215350153036
+  }
+}

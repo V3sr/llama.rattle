@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌≤◌, ◌<◌
+
+-- A speculative block fits inside the extra slots of each sliding-window ring.
+pub ring_room : (window rows : ℕ) → rows ≤ 16 → window + rows < window + 64
+ring_room window rows bound = omega
+
+-- During a block, no destination is a full ring beyond a still-live
+-- predecessor. Their positive distance is therefore below the ring size.
+pub live_distance : (old first offset window : ℕ) → old < first →
+    first ≤ old + window → offset < 16 →
+    (old < first + offset) × (first + offset < old + (window + 64))
+live_distance old first offset window earlier live in_block = (omega, omega)

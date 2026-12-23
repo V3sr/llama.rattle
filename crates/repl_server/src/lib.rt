@@ -1,0 +1,15 @@
+//! What makes the engine a drop-in for `llama-cli` and `llama-server`: the sampler chain, the
+//! slots, the JSON of the endpoints and the terminal chat.
+//!
+//! `penalties` and `slots` are plain Rattle, where every function is total. The other modules are
+//! safe code in the Rust dialect, so a bad index or an overflow aborts and is never undefined.
+
+#![targets("x86_64-linux")]
+
+pub mod endpoints;
+pub mod penalties;
+pub mod repl;
+pub mod slots;
+
+#[cfg(test)]
+mod tests;

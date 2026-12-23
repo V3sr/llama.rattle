@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_right
+
+pub page-end : (index count bytes : ℕ) → index < count → index * bytes + bytes ≤ count * bytes
+page-end index count bytes valid =
+    let next : index + 1 ≤ count = omega in
+    let bound = mul-le-mul_right bytes next in
+    grind (bound)
+
+pub ruleset default_tactic = (auto, page-end)

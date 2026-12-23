@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.cpu_kernels.crate.given use
+    pool-impl-Shared-wait-given, quant-build_f16_lut-given, quant-dot_i8_32-given,
+    quant-tile_k-given, simd_ops-argmax-given
+from Prim.Native.Nat use ◌%◌
+from std.Bool use false
+from Rattle.cpu_kernels.specs use fits_sum, prefix
+from RattleGenerated.Prelude use length, ⊤, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+
+abbrev pub quant-dot_i8_32 {𝓁} : quant-dot_i8_32-given {𝓁, _}
+quant-dot_i8_32 = record {
+    loop-i = λ now.
+        (length now.a.now ≡ 32) × (length now.b.now ≡ 32) × (now.i ≤ 32)
+        × (now.sum ≡ prefix now.a.now now.b.now now.i) × fits_sum now.i now.sum;
+    loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub quant-build_f16_lut {𝓁} : quant-build_f16_lut-given {𝓁, _}
+quant-build_f16_lut = record {
+    loop-i = λ now. length now.table ≡ now.i;
+}
+
+abbrev pub simd_ops-argmax {𝓁} : simd_ops-argmax-given {𝓁, _}
+simd_ops-argmax = record {
+    loop-i = λ now. now.best < length now.logits.now;
+}
+
+-- A sleeper holds a plain mutex, so its guard never owes a wake-up.
+abbrev pub pool-impl-Shared-wait {𝓁} : pool-impl-Shared-wait-given {𝓁, _}
+pool-impl-Shared-wait = record {
+    loop-self = λ now. now.guard.debt.is_owed ≡ false;
+}
+
+-- Four rows of whole superblocks against whole groups of 256 activations.
+abbrev pub quant-tile_k {𝓁} : quant-tile_k-given {𝓁, _}
+quant-tile_k = record {
+    loop-a = λ now.
+        let rows = now.a-iterator.left in
+        let a = rows.left.left.chunks in
+        let b = rows.left.right.chunks in
+        let c = rows.right.left.chunks in
+        let e = rows.right.right.chunks in
+        let input = now.a-iterator.right.chunks in
+        (a.size ≡ 144) × (length a.rest % 144 ≡ 0) × (b.size ≡ 144) × (length b.rest % 144 ≡ 0)
+        × (c.size ≡ 144) × (length c.rest % 144 ≡ 0) × (e.size ≡ 144) × (length e.rest % 144 ≡ 0)
+        × (input.size ≡ 256) × (length input.rest % 256 ≡ 0);
+    -- The inner loops only fill fixed arrays. The block lengths carry over.
+    loop-r = λ _. ⊤;
+    loop-g = λ _. ⊤;
+    loop-r-2 = λ _. ⊤;
+    loop-lane = λ _. ⊤;
+    loop-r-3 = λ _. ⊤;
+}

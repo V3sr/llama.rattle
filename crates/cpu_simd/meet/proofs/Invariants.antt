@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.meet.crate.given use meet-given, meet_six-given
+from Rattle.meet.specs use at, met, six_met
+from std.Path use ◌≡◌
+
+abbrev pub meet {𝓁} : meet-given {𝓁, _}
+meet = record {
+  loop-i = λ now.
+      (now.out.new ≡ now.args.out.new)
+      × ((i : ℕ)
+          → i < now.i
+          → at now.out.old i ≡ met now.args.w.now now.args.x.now now.args.s.now now.args.out.old i)
+      × ((i : ℕ) → now.i ≤ i → at now.out.old i ≡ at now.args.out.old i);
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub meet_six {𝓁} : meet_six-given {𝓁, _}
+meet_six = record {
+  loop-i = λ now.
+      (now.out.new ≡ now.args.out.new)
+      × ((i : ℕ)
+          → i < now.i
+          → at now.out.old i ≡ six_met now.args.w.now now.args.x.now now.args.s.now now.args.out.old i)
+      × ((i : ℕ) → now.i ≤ i → at now.out.old i ≡ at now.args.out.old i);
+  loop-i-measure = λ now. 128 - now.i;
+}

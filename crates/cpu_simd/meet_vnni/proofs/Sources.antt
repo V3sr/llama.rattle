@@ -1,0 +1,37 @@
+-- What the activations of two tokens give each product.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane
+from RattleAssembly.State use joined, lane, size32, size8
+from Rattle.meet.specs use at
+from Rattle.meet_vnni.crate.proofs.Wide use PicksBlock, Repeats, blocks, shuffled, source-lane
+from native.Nat use mod-eq_of_lt
+from std.List use List
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (x : List ℕ) (x-bytes : (i : ℕ) → i < 512 → at x i < 256) where
+  abbrev pub HasTokens : (u : ℕ) (g : ℕ → ℕ) → Type 0
+  HasTokens u g = (b : ℕ) → b < 64 → g b ≡ at x (64 * u + b)
+
+  -- Lane `r` is for token `2 * u + r / 8`, and has four activations from `16 * h + 4 * q` on.
+  pub source-byte : (blocks_order h order q u r j k : ℕ) (g : ℕ → ℕ)
+      → u < 8
+      → HasTokens u g
+      → PicksBlock blocks_order h
+      → h < 2
+      → Repeats order q
+      → q < 4
+      → r < 16
+      → k ≡ 32 * (2 * u + r / 8) + 16 * h + 4 * q
+      → j < 4
+      → lane size8 j (lane size32 r (shuffled order (blocks blocks_order (joined size8 64 g))))
+        ≡ at x (k + j)
+  source-byte blocks_order h order q u r j k g is_turn has picks is_half repeats is_part is_in same is_byte =
+      let i = 8 * (r / 8) + 4 * h + q in
+      let own : g (4 * i + j) ≡ at x (k + j) = has (4 * i + j) omega ∙ ap (at x) omega in
+      let small : at x (k + j) < 256 = x-bytes (k + j) omega in
+      ap (lane size8 j)
+        (source-lane blocks_order h order q r (joined size8 64 g) picks is_half repeats is_part is_in)
+      ∙ lane-lane size8 size32 4 j i _ refl is_byte
+      ∙ lane-joined size8 (4 * i + j) 64 g omega
+      ∙ rw own (mod-eq_of_lt small)

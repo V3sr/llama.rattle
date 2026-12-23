@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use Bool, leb, ltb, ℕ, ◌&&◌
+
+abbrev pub valid_prefix : ℕ → ℕ → Bool
+valid_prefix rows count = ltb 0 count && leb count rows && leb rows 16

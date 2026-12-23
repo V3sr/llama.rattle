@@ -1,0 +1,333 @@
+//! JSON as schemas, tools and tool calls need it: the members of an object
+//! keep their order, and numbers keep the text that they were written with.
+
+#![dialect(Rust)]
+
+/// The deepest nesting of lists and objects.
+pub const MAX_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// The number's text, which is valid JSON.
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+struct Reader<'a> {
+    source: &'a str,
+    at: usize,
+    /// Allows line ends and other control characters inside strings, which
+    /// models write into the code that they pass to tools.
+    is_lenient: bool,
+}
+
+impl Json {
+    pub fn parse(source: &str) -> Result<Json, String> {
+        Json::read(source, false)
+    }
+
+    /// Like `parse`, but strings may hold unescaped control characters.
+    pub fn parse_lenient(source: &str) -> Result<Json, String> {
+        Json::read(source, true)
+    }
+
+    fn read(source: &str, is_lenient: bool) -> Result<Json, String> {
+        let mut reader = Reader { source, at: 0, is_lenient };
+        let value = reader.value(0)?;
+        reader.space();
+        if reader.at != source.len() {
+            return reader.fail("text after the value");
+        }
+        Ok(value)
+    }
+
+    pub fn text(value: &str) -> Json {
+        Json::Text(String::from(value))
+    }
+
+    /// An object with these members.
+    pub fn object(members: Vec<(&str, Json)>) -> Json {
+        let mut result = Vec::new();
+        for (name, value) in members {
+            result.push((String::from(name), value));
+        }
+        Json::Object(result)
+    }
+
+    /// A member of an object, which is the last one if its name is repeated.
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => members.iter().rev().find(|it| it.0 == name).map(|it| &it.1),
+            _ => None,
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Json]> {
+        match self {
+            Json::List(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Object(members) => Some(members.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// The value as text with no spaces.
+    pub fn compact(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, ",", ":");
+        out
+    }
+
+    /// The value as text with a space after each comma and colon, which is how
+    /// chat templates write tools.
+    pub fn spaced(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, ", ", ": ");
+        out
+    }
+
+    fn write(&self, out: &mut String, comma: &str, colon: &str) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(true) => out.push_str("true"),
+            Json::Bool(false) => out.push_str("false"),
+            Json::Number(text) => out.push_str(text),
+            Json::Text(text) => write_text(text, out),
+            Json::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(comma);
+                    }
+                    item.write(out, comma, colon);
+                }
+                out.push(']');
+            }
+            Json::Object(members) => {
+                out.push('{');
+                for (index, (name, value)) in members.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(comma);
+                    }
+                    write_text(name, out);
+                    out.push_str(colon);
+                    value.write(out, comma, colon);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+impl Reader<'_> {
+    fn fail<T>(&self, what: &str) -> Result<T, String> {
+        Err(format!("invalid JSON at byte {}: {what}", self.at))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.source.as_bytes().get(self.at).copied()
+    }
+
+    fn accept(&mut self, byte: u8) -> bool {
+        let is_next = self.peek() == Some(byte);
+        if is_next {
+            self.at += 1;
+        }
+        is_next
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.at += 1;
+        }
+    }
+
+    fn word(&mut self, word: &str, value: Json) -> Result<Json, String> {
+        if !self.source.as_bytes()[self.at..].starts_with(word.as_bytes()) {
+            return self.fail("expected a value");
+        }
+        self.at += word.len();
+        Ok(value)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return self.fail("nested too deeply");
+        }
+        self.space();
+        match self.peek() {
+            Some(b'{') => {
+                self.at += 1;
+                let mut members = Vec::new();
+                self.space();
+                if self.accept(b'}') {
+                    return Ok(Json::Object(members));
+                }
+                loop {
+                    self.space();
+                    let name = self.string()?;
+                    self.space();
+                    if !self.accept(b':') {
+                        return self.fail("expected `:`");
+                    }
+                    members.push((name, self.value(depth + 1)?));
+                    self.space();
+                    if self.accept(b'}') {
+                        return Ok(Json::Object(members));
+                    }
+                    if !self.accept(b',') {
+                        return self.fail("expected `,` or `}`");
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.accept(b']') {
+                    return Ok(Json::List(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    if self.accept(b']') {
+                        return Ok(Json::List(items));
+                    }
+                    if !self.accept(b',') {
+                        return self.fail("expected `,` or `]`");
+                    }
+                }
+            }
+            Some(b'"') => Ok(Json::Text(self.string()?)),
+            Some(b't') => self.word("true", Json::Bool(true)),
+            Some(b'f') => self.word("false", Json::Bool(false)),
+            Some(b'n') => self.word("null", Json::Null),
+            _ => self.number(),
+        }
+    }
+
+    fn digits(&mut self) -> Result<(), String> {
+        if !self.peek().is_some_and(|it| it.is_ascii_digit()) {
+            return self.fail("expected a value");
+        }
+        while self.peek().is_some_and(|it| it.is_ascii_digit()) {
+            self.at += 1;
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        self.accept(b'-');
+        if !self.accept(b'0') {
+            self.digits()?;
+        }
+        if self.accept(b'.') {
+            self.digits()?;
+        }
+        if self.accept(b'e') || self.accept(b'E') {
+            if !self.accept(b'-') {
+                self.accept(b'+');
+            }
+            self.digits()?;
+        }
+        Ok(Json::Number(String::from(&self.source[start..self.at])))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if !self.accept(b'"') {
+            return self.fail("expected a string");
+        }
+        let mut text = String::new();
+        loop {
+            let start = self.at;
+            while self.peek().is_some_and(|it| it != b'"' && it != b'\\' && (it >= 0x20 || self.is_lenient)) {
+                self.at += 1;
+            }
+            text.push_str(&self.source[start..self.at]);
+            if self.accept(b'"') {
+                return Ok(text);
+            }
+            if !self.accept(b'\\') {
+                return self.fail("a string has no end or an unescaped control character");
+            }
+            let Some(escape) = self.peek() else {
+                return self.fail("a string has no end");
+            };
+            self.at += 1;
+            text.push(match escape {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => self.unicode()?,
+                _ => return self.fail("an unknown escape"),
+            });
+        }
+    }
+
+    /// The character of a `\u` escape, or of two that are a surrogate pair. A
+    /// surrogate on its own becomes U+FFFD.
+    fn unicode(&mut self) -> Result<char, String> {
+        let first = self.hex()?;
+        if (0xd800..0xdc00).contains(&first) && self.source.as_bytes()[self.at..].starts_with(b"\\u") {
+            let back = self.at;
+            self.at += 2;
+            let second = self.hex()?;
+            if (0xdc00..0xe000).contains(&second) {
+                let code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                return Ok(char::from_u32(code).unwrap_or('\u{fffd}'));
+            }
+            self.at = back;
+        }
+        Ok(char::from_u32(first).unwrap_or('\u{fffd}'))
+    }
+
+    fn hex(&mut self) -> Result<u32, String> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let Some(digit) = self.peek().and_then(|it| (it as char).to_digit(16)) else {
+                return self.fail("expected a hex digit");
+            };
+            self.at += 1;
+            code = code * 16 + digit;
+        }
+        Ok(code)
+    }
+}

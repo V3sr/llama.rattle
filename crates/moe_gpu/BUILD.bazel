@@ -1,0 +1,57 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+_CUDA = [
+    "src/lib.rt",
+    "src/cuda_driver.rt",
+    "src/index.rt",
+    "src/directory.rt",
+    "src/run.rt",
+    "src/generate.rt",
+]
+
+rattle_library(
+    name = "moe_gpu",
+    root = "src/host.rt",
+    srcs = glob(["src/*.rt"], exclude = _CUDA),
+    visibility = ["//visibility:public"],
+    deps = ["//crates/moe_cache", "@rattle//library/std"],
+)
+
+rattle_test(
+    name = "moe_gpu_test",
+    size = "small",
+    crate = ":moe_gpu",
+)
+
+# Reuse the public -lcuda link target, including its WSL search path.
+_DRIVER = ["//crates/cuda_ptx:cuda_driver"]
+
+rattle_library(
+    name = "moe_gpu_cuda",
+    visibility = ["//visibility:public"],
+    root = "src/lib.rt",
+    srcs = _CUDA,
+    proofs = ["proofs/Lib.antt"],
+    specs = [],
+    cc_deps = _DRIVER,
+    deps = [
+        ":moe_gpu",
+        "//crates/format",
+        "//crates/cuda_ptx",
+        "//crates/ggml_quants",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "llama_rattle_moe",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    proofs = ["proofs/Lib.antt"],
+    specs = [],
+    axioms = ["moe_gpu_cuda::cuda_driver::*", "cuda_ptx::driver::*"],
+    cc_deps = _DRIVER,
+    foreign_stack = 4 << 20,
+    o3 = True,
+    deps = [":moe_gpu_cuda", "@rattle//library/std"],
+)

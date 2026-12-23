@@ -1,0 +1,284 @@
+//! The chat in a terminal, as in `llama-cli`: it writes tokens as they come, remembers the turns
+//! and has a few slash commands. A line that ends with `\` goes on in the next one.
+#![dialect(Rust)]
+
+use std::io::{self, BufRead, Write};
+
+use grammar::think::{ThinkConfig, ThinkStream};
+
+use crate::endpoints::Timings;
+use crate::penalties::SamplerParams;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub role: Role,
+    pub content: String,
+}
+
+/// What runs the model.
+pub trait Engine {
+    /// Replies to the last turn, and gives the bytes of each token to `on_token` as it comes. It
+    /// stops early once that returns false.
+    fn reply(
+        &mut self,
+        turns: &[Turn],
+        sampler: &SamplerParams,
+        on_token: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Timings, String>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ReplOptions {
+    pub system: Option<String>,
+    pub sampler: SamplerParams,
+    /// Whether each reply is followed by its speed.
+    pub shows_timings: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Command {
+    Help,
+    Reset,
+    System(String),
+    Temp(String),
+    Stats,
+    Exit,
+    Unknown(String),
+}
+
+impl Command {
+    /// None if the text is a message.
+    fn parse(text: &str) -> Option<Command> {
+        let text = text.trim();
+        let rest = text.strip_prefix('/')?;
+        let (name, value) = rest.split_once(|c: char| c.is_whitespace()).unwrap_or((rest, ""));
+        let value = String::from(value.trim());
+        Some(match name {
+            "help" | "?" => Command::Help,
+            "reset" | "clear" => Command::Reset,
+            "system" => Command::System(value),
+            "temp" => Command::Temp(value),
+            "stats" => Command::Stats,
+            "exit" | "quit" => Command::Exit,
+            _ => Command::Unknown(String::from(name)),
+        })
+    }
+}
+
+const HELP: &str = "\
+/help            show this
+/reset           forget the chat, but not the system prompt
+/system <prompt> set the system prompt, or show it
+/temp <val>      set the temperature, or show it
+/stats           show speeds and counts
+/exit            leave, as Ctrl-D does
+End a line with \\ to go on in the next one.
+";
+
+/// The state of one chat.
+pub struct Repl {
+    options: ReplOptions,
+    /// The user's and the assistant's turns.
+    turns: Vec<Turn>,
+    last: Option<Timings>,
+    replies: usize,
+    total: Timings,
+}
+
+enum Input {
+    Text(String),
+    End,
+}
+
+/// One line without its end. None at the end of the input.
+fn read_line<R: BufRead>(input: &mut R) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    if input.read_until(b'\n', &mut bytes)? == 0 {
+        return Ok(None);
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// One message, which may have several lines. If the input ends in the middle of it, it is
+/// what there was.
+fn read_message<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> io::Result<Input> {
+    write!(output, "\n> ")?;
+    output.flush()?;
+    let mut text = String::new();
+    let mut is_first = true;
+    loop {
+        let Some(line) = read_line(input)? else {
+            return Ok(if is_first { Input::End } else { Input::Text(text) });
+        };
+        is_first = false;
+        let Some(start) = line.strip_suffix('\\') else {
+            text.push_str(&line);
+            return Ok(Input::Text(text));
+        };
+        text.push_str(start);
+        text.push('\n');
+    }
+}
+
+/// What a later turn sees of a reply, which leaves out its reasoning.
+fn without_reasoning(reply: &str) -> String {
+    let mut think = ThinkStream::new(ThinkConfig::new());
+    let mut content = think.push(reply).content;
+    content.push_str(&think.finish().content);
+    content
+}
+
+fn write_speeds<W: Write>(output: &mut W, timings: &Timings) -> io::Result<()> {
+    let speed = |value: f64| if value.is_finite() { value } else { 0.0 };
+    let prompt = speed(timings.prompt_per_second());
+    let predicted = speed(timings.predicted_per_second());
+    writeln!(output, "[ Prompt: {prompt:.1} t/s | Generation: {predicted:.1} t/s ]")
+}
+
+impl Repl {
+    pub fn new(options: ReplOptions) -> Repl {
+        let total = Timings { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
+        Repl { options, turns: Vec::new(), last: None, replies: 0, total }
+    }
+
+    /// The turns so far, without the system prompt.
+    pub fn turns(&self) -> &[Turn] {
+        &self.turns
+    }
+
+    pub fn options(&self) -> &ReplOptions {
+        &self.options
+    }
+
+    /// Chats until `/exit` or the end of the input. An error is one of the terminal's: what goes
+    /// wrong in the engine is written to the output, and the chat goes on.
+    pub fn run<E: Engine, R: BufRead, W: Write>(
+        &mut self,
+        engine: &mut E,
+        input: &mut R,
+        output: &mut W,
+    ) -> io::Result<()> {
+        writeln!(output, "Type a message, or /help for the commands.")?;
+        loop {
+            let text = match read_message(input, output)? {
+                Input::Text(text) => text,
+                Input::End => {
+                    writeln!(output)?;
+                    return output.flush();
+                }
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            match Command::parse(&text) {
+                Some(Command::Exit) => return output.flush(),
+                Some(command) => self.obey(command, output)?,
+                None => self.chat(text, engine, output)?,
+            }
+        }
+    }
+
+    fn obey<W: Write>(&mut self, command: Command, output: &mut W) -> io::Result<()> {
+        match command {
+            Command::Help => write!(output, "{HELP}"),
+            Command::Reset => {
+                self.turns.clear();
+                writeln!(output, "The chat starts again.")
+            }
+            Command::System(prompt) if prompt.is_empty() => match &self.options.system {
+                Some(prompt) => writeln!(output, "{prompt}"),
+                None => writeln!(output, "There is no system prompt."),
+            },
+            Command::System(prompt) => {
+                self.options.system = Some(prompt);
+                writeln!(output, "The system prompt is set.")
+            }
+            Command::Temp(value) if value.is_empty() => writeln!(output, "{}", self.options.sampler.temp),
+            Command::Temp(value) => match value.parse::<f32>() {
+                Ok(temp) if temp.is_finite() && temp >= 0.0 => {
+                    self.options.sampler.temp = temp;
+                    writeln!(output, "The temperature is {temp}.")
+                }
+                _ => writeln!(output, "The temperature must be a number that is at least 0."),
+            },
+            Command::Stats => self.write_stats(output),
+            Command::Unknown(name) => writeln!(output, "There is no command /{name}. Try /help."),
+            Command::Exit => Ok(()),
+        }
+    }
+
+    fn write_stats<W: Write>(&self, output: &mut W) -> io::Result<()> {
+        let Some(last) = &self.last else {
+            return writeln!(output, "There are no replies yet.");
+        };
+        let total = &self.total;
+        write!(output, "Last reply: {} + {} tokens ", last.cache_n + last.prompt_n, last.predicted_n)?;
+        write_speeds(output, last)?;
+        write!(output, "{} replies: {} + {} tokens ", self.replies, total.cache_n + total.prompt_n, total.predicted_n)?;
+        write_speeds(output, total)
+    }
+
+    fn chat<E: Engine, W: Write>(&mut self, text: String, engine: &mut E, output: &mut W) -> io::Result<()> {
+        let mut turns = Vec::new();
+        if let Some(system) = &self.options.system {
+            turns.push(Turn { role: Role::System, content: system.clone() });
+        }
+        turns.extend_from_slice(&self.turns);
+        turns.push(Turn { role: Role::User, content: text.clone() });
+
+        let mut reply = Vec::new();
+        let mut written: io::Result<()> = Ok(());
+        let result = engine.reply(&turns, &self.options.sampler, &mut |bytes: &[u8]| {
+            reply.extend_from_slice(bytes);
+            written = output.write_all(bytes).and_then(|()| output.flush());
+            written.is_ok()
+        });
+        written?;
+        writeln!(output)?;
+        match result {
+            Ok(timings) => {
+                let reply = String::from_utf8_lossy(&reply).into_owned();
+                self.turns.push(Turn { role: Role::User, content: text });
+                self.turns.push(Turn { role: Role::Assistant, content: without_reasoning(&reply) });
+                self.count(timings);
+                if self.options.shows_timings {
+                    write_speeds(output, &timings)?;
+                }
+                Ok(())
+            }
+            // The turn is forgotten, so the user can send it again.
+            Err(why) => writeln!(output, "error: {why}"),
+        }
+    }
+
+    fn count(&mut self, timings: Timings) {
+        self.replies += 1;
+        self.total.cache_n += timings.cache_n;
+        self.total.prompt_n += timings.prompt_n;
+        self.total.prompt_ms += timings.prompt_ms;
+        self.total.predicted_n += timings.predicted_n;
+        self.total.predicted_ms += timings.predicted_ms;
+        self.last = Some(timings);
+    }
+}
+
+/// Chats over the process's own input and output.
+#[unconfined]
+pub fn run_in_terminal<E: Engine>(engine: &mut E, options: ReplOptions) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    Repl::new(options).run(engine, &mut stdin.lock(), &mut stdout.lock())
+}

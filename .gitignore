@@ -1,0 +1,12 @@
+/bazel-*
+/MODULE.bazel.lock
+/user.bazelrc
+/dist/
+/build/
+/docs/marketing_pack/
+*.gguf
+*.glim4*
+*.cubin
+__pycache__/
+*.pyc
+.pytest_cache/

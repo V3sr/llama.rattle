@@ -1,0 +1,2816 @@
+//! An HTTP/1.1 server with the parts of OpenAI's API that text generation needs, and llama-server's `/completion`,
+//! `/props`, `/slots`, `/tokenize` and `/detokenize`.
+//!
+//! Each connection is read on a thread of its own, with limits on size and time, which also turns its prompt into
+//! tokens. The engine stays on the thread that calls `serve`, since a CUDA context belongs to one, and takes requests
+//! from a bounded queue. Only completions wait for that queue. There is no TLS, and no authentication unless the server
+//! was started with a key, so it listens on localhost unless it is told otherwise. See `Access` for which web pages may
+//! read its answers.
+//!
+//! With several slots and an engine that has lanes, each slot generates in a lane of its own, and all of them move on
+//! token by token: see `lanes`. An engine with one context generates for one request at a time, and there a slot belongs
+//! to a request that generates or that is next in the queue.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use grammar::gbnf::{Grammar, Vocabulary};
+use grammar::json::Json as WireJson;
+use grammar::json_schema::{self, SchemaGrammar};
+use grammar::think::{ThinkConfig, ThinkStream};
+use grammar::tool_call::{
+    Tool, ToolCall, ToolCallStream, ToolChoice, ToolDelta, ToolStyle, format_tool_result, format_tools,
+};
+use repl_server::endpoints::{self, ApiError, ChatRequest, Message, Reply, ServerInfo, TaskSettings};
+use repl_server::slots::SlotManager;
+
+use crate::budget::{context_budget, has_room};
+use crate::engine::{Engine, Timing};
+use crate::json::{self, Json, count, object, text};
+use crate::lanes::{LaneEngine, Lanes, schedule};
+use crate::sampler::{Constraint, Sampling, fresh_seed};
+use crate::tokenizer::{BARE_TURN, CallStyle, MistralResult, MistralStyle, Part, TextStream, Tokenizer, Turn};
+
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONNECTIONS: usize = 64;
+const MAX_QUEUED: usize = 16;
+/// For a whole request, so that a client can't hold a thread by sending a byte at a time.
+const REQUEST_TIME: Duration = Duration::from_secs(30);
+const WRITE_TIME: Duration = Duration::from_secs(30);
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    /// What comes after the path's `?`.
+    pub query: String,
+    /// What the headers `Authorization`, `Origin` and `Access-Control-Request-Headers` say.
+    pub authorization: Option<String>,
+    pub origin: Option<String>,
+    pub wanted_headers: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// A status and a message for the client.
+#[derive(Debug)]
+pub struct Refusal {
+    pub status: u16,
+    pub message: String,
+}
+
+fn refuse<T>(status: u16, message: &str) -> Result<T, Refusal> {
+    Err(Refusal { status, message: String::from(message) })
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+// ---- Reading a request
+
+struct Head {
+    method: String,
+    path: String,
+    query: String,
+    authorization: Option<String>,
+    origin: Option<String>,
+    wanted_headers: Option<String>,
+    body_size: usize,
+    expects_continue: bool,
+}
+
+fn parse_head(head: &[u8]) -> Result<Head, Refusal> {
+    let Ok(head) = std::str::from_utf8(head) else {
+        return refuse(400, "the request's head isn't UTF-8");
+    };
+    let mut lines = head.split("\r\n");
+    let words: Vec<&str> = lines.next().unwrap_or("").split(' ').collect();
+    if words.len() != 3 || words[0].is_empty() || !words[1].starts_with('/') || !words[2].starts_with("HTTP/1.") {
+        return refuse(400, "malformed request line");
+    }
+
+    let mut body_size = None;
+    let mut expects_continue = false;
+    let [mut authorization, mut origin, mut wanted_headers] = [None, None, None];
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return refuse(400, "malformed header");
+        };
+        let value = value.trim();
+        if name.is_empty() || name.ends_with(' ') || name.starts_with(' ') || name.starts_with('\t') {
+            return refuse(400, "malformed header");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            // Two lengths, or a sign, would let two parsers disagree on where the request ends.
+            if body_size.is_some() || value.is_empty() || !value.bytes().all(|it| it.is_ascii_digit()) {
+                return refuse(400, "malformed Content-Length");
+            }
+            let Ok(size) = value.parse::<usize>() else {
+                return refuse(413, "the body is too large");
+            };
+            body_size = Some(size);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return refuse(501, "chunked bodies aren't supported, so send a Content-Length");
+        } else if name.eq_ignore_ascii_case("expect") {
+            if !value.eq_ignore_ascii_case("100-continue") {
+                return refuse(417, "unknown expectation");
+            }
+            expects_continue = true;
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.replace(String::from(value)).is_some() {
+                return refuse(400, "more than one Authorization");
+            }
+        } else if name.eq_ignore_ascii_case("origin") {
+            if origin.replace(String::from(value)).is_some() {
+                return refuse(400, "more than one Origin");
+            }
+        } else if name.eq_ignore_ascii_case("access-control-request-headers") {
+            wanted_headers = Some(String::from(value));
+        }
+    }
+
+    let method = String::from(words[0]);
+    if method == "POST" && body_size.is_none() {
+        return refuse(411, "a POST needs a Content-Length");
+    }
+    let body_size = body_size.unwrap_or(0);
+    if !has_room(0, body_size, MAX_BODY_BYTES) {
+        return refuse(413, "the body is too large");
+    }
+    let (path, query) = words[1].split_once('?').unwrap_or((words[1], ""));
+    let (path, query) = (String::from(path), String::from(query));
+    Ok(Head { method, path, query, authorization, origin, wanted_headers, body_size, expects_continue })
+}
+
+/// Reads some more, for as long as `deadline` allows.
+fn read_more(stream: &mut TcpStream, into: &mut Vec<u8>, deadline: Instant) -> Result<(), Refusal> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        return refuse(408, "the request took too long");
+    }
+    let mut buffer = [0; 8192];
+    match stream.read(&mut buffer) {
+        Ok(0) => refuse(400, "the connection closed inside the request"),
+        Ok(size) => {
+            into.extend_from_slice(&buffer[..size]);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(_) => refuse(408, "the request took too long"),
+    }
+}
+
+fn find_head_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let from = from.saturating_sub(3);
+    bytes[from..].windows(4).position(|it| it == b"\r\n\r\n").map(|it| from + it)
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
+    let deadline = Instant::now() + REQUEST_TIME;
+    let mut bytes = Vec::new();
+    let mut seen = 0;
+    let head_end = loop {
+        let end = find_head_end(&bytes, seen);
+        if end.unwrap_or(bytes.len()) > MAX_HEAD_BYTES {
+            return refuse(431, "the request's head is too large");
+        }
+        if let Some(end) = end {
+            break end;
+        }
+        seen = bytes.len();
+        read_more(stream, &mut bytes, deadline)?;
+    };
+
+    let head = parse_head(&bytes[..head_end])?;
+    let mut body = bytes.split_off(head_end + 4);
+    if head.expects_continue && body.len() < head.body_size {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    while body.len() < head.body_size {
+        read_more(stream, &mut body, deadline)?;
+    }
+    body.truncate(head.body_size);
+    Ok(Request {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        authorization: head.authorization,
+        origin: head.origin,
+        wanted_headers: head.wanted_headers,
+        body,
+    })
+}
+
+// ---- Who may ask
+
+/// Who may use the server, and which web pages may read what it answers.
+///
+/// A browser lets a page read an answer only if that names the page's origin. Pages on this machine are always named.
+/// With a key, others are too, since a page has to know the key. Without one they aren't, or any site that the user
+/// visits could use the model, unless they are listed one by one.
+#[derive(Clone, Default)]
+pub struct Access {
+    key: Option<String>,
+    /// None if none were listed.
+    origins: Option<Vec<String>>,
+}
+
+impl Access {
+    /// `origins` is a list with commas, or `*` for all, which needs a key.
+    pub fn new(key: Option<&str>, origins: Option<&str>) -> Result<Access, String> {
+        if key.is_some_and(|it| it.is_empty() || !it.bytes().all(|byte| byte.is_ascii_graphic())) {
+            return Err(String::from("`--api-key` has to be ASCII text without spaces"));
+        }
+        let origins: Option<Vec<String>> =
+            origins.map(|it| it.split(',').map(|one| String::from(one.trim().trim_end_matches('/'))).collect());
+        for origin in origins.iter().flatten() {
+            if origin == "*" {
+                if key.is_none() {
+                    return Err(String::from("`--cors *` would let every web page use this server, so it needs `--api-key`"));
+                }
+            } else if !is_origin(origin) {
+                return Err(format!("`--cors` needs origins such as `https://example.com`, and not `{origin}`"));
+            }
+        }
+        Ok(Access { key: key.map(|it| String::from(it)), origins })
+    }
+
+    /// Whether a request with this `Authorization` may go on.
+    fn admits(&self, authorization: Option<&str>) -> bool {
+        let Some(key) = &self.key else {
+            return true;
+        };
+        let Some((scheme, given)) = authorization.and_then(|it| it.split_once(' ')) else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("bearer") && is_same(key.as_bytes(), given.trim().as_bytes())
+    }
+
+    fn allows(&self, origin: &str) -> bool {
+        let is_listed = match &self.origins {
+            Some(origins) => origins.iter().any(|it| it == "*" || it == origin),
+            None => self.key.is_some(),
+        };
+        is_local(origin) || is_listed
+    }
+
+    /// The headers for an answer to a page of this origin, each with its line's end.
+    fn headers(&self, origin: Option<&str>) -> String {
+        match origin {
+            // It is written back, so it can't have anything that would end the line. `null` is a page with no origin.
+            Some(it) if (is_origin(it) || it == "null") && self.allows(it) => {
+                format!("Access-Control-Allow-Origin: {it}\r\nVary: Origin\r\n")
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Takes the same time wherever the two differ, so that a key can't be guessed letter by letter.
+fn is_same(key: &[u8], given: &[u8]) -> bool {
+    let mut difference = (key.len() != given.len()) as u8;
+    for (index, byte) in key.iter().enumerate() {
+        difference |= byte ^ given.get(index).copied().unwrap_or(0);
+    }
+    difference == 0
+}
+
+fn without_scheme(origin: &str) -> Option<&str> {
+    origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
+}
+
+/// Whether this is a scheme and a host, perhaps with a port.
+fn is_origin(text: &str) -> bool {
+    let is_fine = |it: u8| it.is_ascii_alphanumeric() || matches!(it, b'.' | b'-' | b'_' | b':' | b'[' | b']');
+    text.len() <= 256 && without_scheme(text).is_some_and(|it| !it.is_empty() && it.bytes().all(is_fine))
+}
+
+fn is_local(origin: &str) -> bool {
+    let Some(host) = without_scheme(origin) else {
+        return false;
+    };
+    ["localhost", "127.0.0.1", "[::1]"].iter().any(|name| match host.strip_prefix(*name) {
+        Some("") => true,
+        // `localhost.example.com` is somebody else's.
+        Some(port) => port.strip_prefix(':').is_some_and(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    })
+}
+
+/// What a browser asks before it sends a request with a key or JSON from another origin.
+fn preflight(request: &Request, headers: &str) -> (u16, String) {
+    if request.origin.is_some() && headers.is_empty() {
+        return (403, String::new());
+    }
+    let is_fine = |it: u8| it.is_ascii_alphanumeric() || matches!(it, b'-' | b'_' | b',' | b' ');
+    // OpenAI's own client sends headers of its own, so what is asked for is allowed.
+    let wanted = request.wanted_headers.as_deref().filter(|it| !it.is_empty() && it.bytes().all(is_fine));
+    let mut out = String::from("Allow: GET, POST, OPTIONS\r\n");
+    if !headers.is_empty() {
+        out.push_str(&format!(
+            "{headers}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: {}\r\n\
+             Access-Control-Max-Age: 600\r\n",
+            wanted.unwrap_or("Authorization, Content-Type")
+        ));
+    }
+    (204, out)
+}
+
+// ---- What a request asks for
+
+pub struct Chat {
+    pub messages: Vec<Message>,
+    /// Empty if the model may not call any.
+    pub tools: Vec<Tool>,
+    pub tool_choice: ToolChoice,
+    /// Whether `<think>` goes to `reasoning_content`.
+    pub splits_reasoning: bool,
+}
+
+pub enum Input {
+    Prompt(String),
+    /// A prompt that is tokens already, and is taken as it is.
+    Tokens(Vec<u32>),
+    Chat(Chat),
+}
+
+pub struct Completion {
+    pub input: Input,
+    /// Whether the answer is as llama-server's own `/completion` has it, and not as OpenAI's API does.
+    pub is_native: bool,
+    /// At most so many tokens, or `usize::MAX` for what the context has room for.
+    pub limit: usize,
+    pub stops: Vec<String>,
+    pub is_streamed: bool,
+    pub includes_usage: bool,
+    pub sampling: Sampling,
+    /// What the answer has to fit.
+    pub grammar: Option<Grammar>,
+}
+
+/// A schema's grammar. What it can't enforce is only said on the server's side, as llama-server does.
+fn enforced(schema: SchemaGrammar) -> Grammar {
+    for it in &schema.unenforced {
+        eprintln!("a request's JSON schema has a part that isn't enforced: {it}");
+    }
+    schema.grammar
+}
+
+/// The grammar that a request asks for, in any of the ways that llama-server has.
+fn requested_grammar(body: &WireJson) -> Result<Option<Grammar>, Refusal> {
+    let bad = |what: &str, why: String| Refusal { status: 400, message: format!("`{what}`: {why}") };
+    let given = |name: &str| body.get(name).filter(|it| **it != WireJson::Null);
+    let mut found = Vec::new();
+    if let Some(format) = given("response_format") {
+        let schema = json_schema::response_format(format).map_err(|it| bad("response_format", it))?;
+        found.extend(schema.map(|it| enforced(it)));
+    }
+    if let Some(schema) = given("json_schema") {
+        found.push(enforced(json_schema::compile(schema).map_err(|it| bad("json_schema", it))?));
+    }
+    match given("grammar").map(|it| it.as_text()) {
+        None | Some(Some("")) => {}
+        Some(Some(text)) => found.push(Grammar::parse(text).map_err(|it| bad("grammar", it))?),
+        Some(None) => return refuse(400, "`grammar` has to be text"),
+    }
+    if found.len() > 1 {
+        return refuse(400, "give only one of `response_format`, `json_schema` and `grammar`");
+    }
+    Ok(found.pop())
+}
+
+fn stop_texts(body: &Json) -> Result<Vec<String>, Refusal> {
+    let listed = match body.get("stop") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Text(one)) => vec![one.clone()],
+        Some(Json::List(items)) if items.len() <= 4 => {
+            let texts: Vec<String> = items.iter().filter_map(|it| it.as_str()).map(|it| String::from(it)).collect();
+            if texts.len() != items.len() {
+                return refuse(400, "`stop` has to hold text");
+            }
+            texts
+        }
+        Some(_) => return refuse(400, "`stop` has to be text, or a list of up to four"),
+    };
+    if listed.iter().any(|it| it.is_empty()) {
+        return refuse(400, "a `stop` can't be empty");
+    }
+    Ok(listed)
+}
+
+/// How a request wants its tokens chosen. What it leaves out is as the server was started.
+fn requested_sampling(body: &Json, default: &Sampling) -> Result<Sampling, Refusal> {
+    let number = |name: &str| match body.get(name) {
+        None | Some(Json::Null) => Ok(None),
+        Some(it) => match it.as_f64() {
+            Some(value) => Ok(Some(value)),
+            None => Err(Refusal { status: 400, message: format!("`{name}` has to be a number") }),
+        },
+    };
+    let mut out = *default;
+    if let Some(it) = number("temperature")? {
+        out.temperature = it as f32;
+    }
+    if let Some(it) = number("top_p")? {
+        out.top_p = it as f32;
+    }
+    let settings = [
+        ("min_p", &mut out.min_p),
+        ("repeat_penalty", &mut out.repeat_penalty),
+        ("frequency_penalty", &mut out.frequency_penalty),
+        ("presence_penalty", &mut out.presence_penalty),
+    ];
+    for (name, setting) in settings {
+        if let Some(it) = number(name)? {
+            *setting = it as f32;
+        }
+    }
+    match number("repeat_last_n")? {
+        None => {}
+        // The whole context.
+        Some(-1.0) => out.repeat_last_n = usize::MAX,
+        Some(_) => match body.get("repeat_last_n").and_then(|it| it.as_usize()) {
+            Some(it) => out.repeat_last_n = it,
+            None => return refuse(400, "`repeat_last_n` has to be a whole number"),
+        },
+    }
+    // -1 is what some servers have for no limit.
+    match number("top_k")? {
+        None => {}
+        Some(-1.0) => out.top_k = 0,
+        Some(_) => match body.get("top_k").and_then(|it| it.as_usize()) {
+            Some(it) => out.top_k = it,
+            None => return refuse(400, "`top_k` has to be a whole number"),
+        },
+    }
+    match number("seed")? {
+        None => {}
+        Some(-1.0) => out.seed = fresh_seed(),
+        Some(_) => match body.get("seed").and_then(|it| it.as_usize()) {
+            Some(it) => out.seed = it as u64,
+            None => return refuse(400, "`seed` has to be a whole number"),
+        },
+    }
+    out.check().map_err(|message| Refusal { status: 400, message })?;
+    Ok(out)
+}
+
+/// The prompt of a plain completion: text, a list of tokens, or a list with one of those.
+fn requested_prompt(body: &Json) -> Result<Input, Refusal> {
+    let mut prompt = body.get("prompt");
+    if let Some(Json::List(items)) = prompt {
+        match items.as_slice() {
+            [one @ (Json::Text(_) | Json::List(_))] => prompt = Some(one),
+            [Json::Text(_) | Json::List(_), ..] => return refuse(400, "only one prompt at a time is supported"),
+            _ => {}
+        }
+    }
+    match prompt {
+        Some(Json::Text(prompt)) => Ok(Input::Prompt(prompt.clone())),
+        Some(Json::List(items)) => {
+            let ids = items.iter().map(|it| it.as_usize().and_then(|id| u32::try_from(id).ok()));
+            match ids.collect::<Option<Vec<u32>>>() {
+                Some(ids) => Ok(Input::Tokens(ids)),
+                None => refuse(400, "a `prompt` that is a list has to hold tokens, which are whole numbers"),
+            }
+        }
+        _ => refuse(400, "`prompt` has to be text or a list of tokens"),
+    }
+}
+
+/// How many tokens a request wants at most. Without a limit, or with -1, the context is the only one.
+fn requested_limit(body: &Json) -> Result<usize, Refusal> {
+    // The newest name counts if there are several.
+    for name in ["max_completion_tokens", "max_tokens", "n_predict"] {
+        return match body.get(name) {
+            None | Some(Json::Null) => continue,
+            Some(Json::Number(-1.0)) => Ok(usize::MAX),
+            Some(it) => match it.as_usize() {
+                Some(value) if value > 0 => Ok(value),
+                _ => Err(Refusal {
+                    status: 400,
+                    message: format!("`{name}` has to be a positive whole number, or -1 for no limit"),
+                }),
+            },
+        };
+    }
+    Ok(usize::MAX)
+}
+
+/// Reads a request's body. What the server can't do is refused, and never ignored.
+pub fn parse_completion(body: &[u8], is_chat: bool) -> Result<Completion, Refusal> {
+    parse_completion_with(body, is_chat, &Sampling::default())
+}
+
+/// The same for a server that was started with other settings than greedy ones.
+pub fn parse_completion_with(body: &[u8], is_chat: bool, default: &Sampling) -> Result<Completion, Refusal> {
+    let Ok(written) = std::str::from_utf8(body) else {
+        return refuse(400, "the body isn't UTF-8");
+    };
+    let body = json::parse(body).map_err(|message| Refusal { status: 400, message })?;
+    let wire = WireJson::parse(written).map_err(|message| Refusal { status: 400, message })?;
+
+    let sampling = requested_sampling(&body, default)?;
+    if let Some(it) = body.get("n") {
+        if *it != Json::Null && it.as_usize() != Some(1) {
+            return refuse(400, "only one choice is supported");
+        }
+    }
+
+    let grammar = requested_grammar(&wire)?;
+    let input = if is_chat {
+        let chat = ChatRequest::parse(written, &default.params(usize::MAX), usize::MAX).map_err(|it| refusal(&it))?;
+        if grammar.is_some() && !chat.tools.is_empty() {
+            return refuse(400, "a grammar or `response_format` leaves no way to call a tool, so give one or the other");
+        }
+        Input::Chat(Chat {
+            messages: chat.messages,
+            tools: chat.tools,
+            tool_choice: chat.tool_choice,
+            splits_reasoning: chat.splits_reasoning,
+        })
+    } else {
+        requested_prompt(&body)?
+    };
+
+    let includes_usage = body.get("stream_options").and_then(|it| it.get("include_usage")).and_then(|it| it.as_bool());
+    Ok(Completion {
+        input,
+        is_native: false,
+        limit: requested_limit(&body)?,
+        stops: stop_texts(&body)?,
+        is_streamed: body.get("stream").and_then(|it| it.as_bool()).unwrap_or(false),
+        includes_usage: includes_usage.unwrap_or(false),
+        sampling,
+        grammar,
+    })
+}
+
+fn refusal(error: &ApiError) -> Refusal {
+    Refusal { status: error.status(), message: error.message.clone() }
+}
+
+// ---- What a request becomes for the engine
+
+/// What the server has to know of its engine before a request reaches it.
+pub struct Abilities {
+    backend: String,
+    max_context: usize,
+    can_sample: bool,
+    can_constrain: bool,
+}
+
+impl Abilities {
+    pub fn of<E: Engine>(engine: &E) -> Abilities {
+        Abilities {
+            backend: String::from(engine.backend()),
+            max_context: engine.max_context(),
+            can_sample: engine.can_sample(),
+            can_constrain: engine.can_constrain(),
+        }
+    }
+}
+
+struct Prepared {
+    prompt: Vec<u32>,
+    limit: usize,
+    grammar: Option<Grammar>,
+    /// Whether the model writes its calls as Mistral's do.
+    is_mistral: bool,
+    /// What the prompt ends with that belongs to the answer, such as the start of a call that has to come.
+    opened: String,
+}
+
+/// A chat's messages in the roles that a template has. The tools go into the system message, and calls and their
+/// results into the text, as the model was trained to see them.
+fn chat_turns(chat: &Chat, style: ToolStyle) -> Result<Vec<Turn>, String> {
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut last_is_result = false;
+    for message in &chat.messages {
+        let is_result = message.role == "tool";
+        if is_result {
+            // The marks around a result are the template's, and what is between them is only text.
+            let whole = format_tool_result("\0", style);
+            let (before, after) = whole.split_once('\0').unwrap_or(("", ""));
+            let mut content = Vec::new();
+            for part in [
+                Part::Marked(String::from(before)),
+                Part::Plain(message.content.clone()),
+                Part::Marked(String::from(after)),
+            ] {
+                if !matches!(&part, Part::Marked(text) if text.is_empty()) {
+                    content.push(part);
+                }
+            }
+            match turns.last_mut() {
+                // The results of several calls share a turn.
+                Some(turn) if last_is_result && style != ToolStyle::Llama => {
+                    turn.content.push(Part::Plain(String::from("\n")));
+                    turn.content.extend(content);
+                }
+                _ => {
+                    let role = if style == ToolStyle::Llama { "ipython" } else { "user" };
+                    turns.push(Turn { role: String::from(role), content });
+                }
+            }
+        } else {
+            let mut turn = Turn::plain(&message.role, &message.content);
+            for call in &message.tool_calls {
+                let is_first = turn.content.iter().all(|it| *it == Part::Plain(String::new()));
+                let gap = if is_first { "" } else { "\n" };
+                turn.content.push(Part::Marked(format!("{gap}{}", call.to_prompt(style))));
+            }
+            turns.push(turn);
+        }
+        last_is_result = is_result;
+    }
+
+    if let Some(text) = format_tools(&chat.tools, &chat.tool_choice, style)? {
+        match turns.first_mut() {
+            Some(first) if first.role == "system" => first.content.push(Part::Marked(format!("\n\n{text}"))),
+            _ => turns.insert(0, Turn { role: String::from("system"), content: vec![Part::Marked(text)] }),
+        }
+    }
+    Ok(turns)
+}
+
+/// An id as Mistral's templates want it, which is nine letters or digits. The same id always gives the same one, so
+/// that a result still belongs to its call.
+fn mistral_id(id: &str) -> String {
+    let known: Vec<char> = id.chars().filter(|it| it.is_ascii_alphanumeric()).collect();
+    let mut out = "0".repeat(9_usize.saturating_sub(known.len()));
+    out.extend(&known[known.len().saturating_sub(9)..]);
+    out
+}
+
+/// The same for Mistral's templates, where tools, calls and results are turns of their own between control tokens.
+/// Whatever comes from the client is only text there.
+fn mistral_turns(chat: &Chat, style: MistralStyle) -> Vec<Turn> {
+    let bare = |content: Vec<Part>| Turn { role: String::from(BARE_TURN), content };
+    let mut turns: Vec<Turn> = Vec::new();
+    for message in &chat.messages {
+        if message.role == "tool" {
+            let id = mistral_id(message.tool_call_id.as_deref().unwrap_or(""));
+            let mut content = vec![Part::Control("[TOOL_RESULTS]")];
+            match style.result {
+                MistralResult::Json => {
+                    let result = WireJson::object(vec![
+                        ("content", WireJson::text(&message.content)),
+                        ("call_id", WireJson::text(&id)),
+                    ]);
+                    content.push(Part::Plain(result.spaced()));
+                }
+                MistralResult::AfterId => {
+                    content.extend([Part::Plain(id), Part::Control("[TOOL_CONTENT]")]);
+                    content.push(Part::Plain(message.content.clone()));
+                }
+                MistralResult::Text => content.push(Part::Plain(message.content.clone())),
+            }
+            content.push(Part::Control("[/TOOL_RESULTS]"));
+            turns.push(bare(content));
+            continue;
+        }
+        if message.tool_calls.is_empty() {
+            turns.push(Turn::plain(&message.role, &message.content));
+            continue;
+        }
+
+        let mut content = vec![Part::Plain(message.content.clone())];
+        let arguments = |it: &ToolCall| WireJson::parse(&it.arguments_json).unwrap_or(WireJson::Object(Vec::new()));
+        if style.names_first {
+            for call in &message.tool_calls {
+                content.extend([Part::Control("[TOOL_CALLS]"), Part::Plain(call.name.clone())]);
+                if style.has_call_id {
+                    content.extend([Part::Control("[CALL_ID]"), Part::Plain(mistral_id(&call.id))]);
+                }
+                content.extend([Part::Control("[ARGS]"), Part::Plain(arguments(call).spaced())]);
+            }
+        } else {
+            let calls = message.tool_calls.iter().map(|it| {
+                WireJson::object(vec![
+                    ("name", WireJson::text(&it.name)),
+                    ("arguments", arguments(it)),
+                    ("id", WireJson::text(&mistral_id(&it.id))),
+                ])
+            });
+            content.extend([Part::Control("[TOOL_CALLS]"), Part::Plain(WireJson::List(calls.collect()).spaced())]);
+        }
+        content.push(Part::Control("</s>"));
+        turns.push(bare(content));
+    }
+
+    if !chat.tools.is_empty() {
+        let tools = WireJson::List(chat.tools.iter().map(|it| it.to_json()).collect()).spaced();
+        let tools = bare(vec![
+            Part::Control("[AVAILABLE_TOOLS]"),
+            Part::Plain(tools),
+            Part::Control("[/AVAILABLE_TOOLS]"),
+        ]);
+        let has_system = |at: usize| turns.get(at).is_some_and(|it| it.role == "system");
+        let at = if style.names_first && !style.has_call_id {
+            has_system(0) as usize
+        } else {
+            // The other templates have them before the user's last message.
+            let last = turns.iter().rposition(|it| it.role == "user").unwrap_or(0);
+            if style.joins_system && last > 0 && has_system(last - 1) { last - 1 } else { last }
+        };
+        turns.insert(at, tools);
+    }
+    turns
+}
+
+/// What a Mistral model has to go on with if it must call a tool, and what the prompt ends with before that.
+///
+/// A grammar can't ask for a control token, so those are given to the model.
+fn mistral_call_grammar(chat: &Chat, style: MistralStyle) -> Result<(Grammar, String), String> {
+    let named = chat.tools.iter().filter(|it| !matches!(&chat.tool_choice, ToolChoice::Function(name) if *name != it.name));
+    let named: Vec<&Tool> = named.collect();
+    if let (true, [tool]) = (style.names_first, named.as_slice()) {
+        let any = WireJson::object(vec![("type", WireJson::text("object"))]);
+        let is_object = tool.parameters.get("type").and_then(|it| it.as_text()) == Some("object");
+        let schema = if is_object { json_schema::compile(&tool.parameters) } else { json_schema::compile(&any) };
+        let schema = schema.or_else(|_| json_schema::compile(&any))?;
+        let id = if style.has_call_id { format!("[CALL_ID]{}", random_id(fresh_seed(), 0)) } else { String::new() };
+        return Ok((schema.grammar, format!("[TOOL_CALLS]{}{id}[ARGS]", tool.name)));
+    }
+    // With a choice of names, the list that all of these models know has them inside of the JSON.
+    let schema = call_schema(chat, "arguments")?;
+    let rules = schema.gbnf.strip_prefix("root ::= ").ok_or("the tools have no grammar")?;
+    let grammar = Grammar::parse(&format!("root ::= \"[\" listed-call \"]\"\nlisted-call ::= {rules}"))?;
+    Ok((grammar, String::from("[TOOL_CALLS]")))
+}
+
+/// A schema for one call of one of the tools that a request allows.
+fn call_schema(chat: &Chat, key: &str) -> Result<SchemaGrammar, String> {
+    let compile = |has_schemas: bool| {
+        let mut calls = Vec::new();
+        for tool in &chat.tools {
+            if matches!(&chat.tool_choice, ToolChoice::Function(name) if *name != tool.name) {
+                continue;
+            }
+            let any = WireJson::object(vec![("type", WireJson::text("object"))]);
+            let arguments = if has_schemas { tool.parameters.clone() } else { any };
+            let name = WireJson::object(vec![("const", WireJson::text(&tool.name))]);
+            calls.push(WireJson::object(vec![
+                ("type", WireJson::text("object")),
+                ("properties", WireJson::object(vec![("name", name), (key, arguments)])),
+                ("required", WireJson::List(vec![WireJson::text("name"), WireJson::text(key)])),
+                ("additionalProperties", WireJson::Bool(false)),
+            ]));
+        }
+        json_schema::compile(&WireJson::object(vec![("anyOf", WireJson::List(calls))]))
+    };
+    // A tool's schema can refer to itself by a path that isn't right inside the call's. Any object fits then.
+    compile(true).or_else(|_| compile(false))
+}
+
+/// A grammar for one call of one of the tools, for a request that has to end in one.
+fn call_grammar(chat: &Chat, style: ToolStyle) -> Result<Grammar, String> {
+    let schema = call_schema(chat, if style == ToolStyle::Llama { "parameters" } else { "arguments" })?;
+    if style == ToolStyle::Llama {
+        return Ok(schema.grammar);
+    }
+    let Some(rules) = schema.gbnf.strip_prefix("root ::= ") else {
+        return Err(String::from("the tools have no grammar"));
+    };
+    Grammar::parse(&format!("root ::= \"<tool_call>\\n\" tagged-call \"\\n</tool_call>\"\ntagged-call ::= {rules}"))
+}
+
+/// Checks a request against the engine, and turns its prompt into tokens. After this, a stream can say that all is well.
+fn prepare(tokenizer: &Tokenizer, abilities: &Abilities, request: &Completion) -> Result<Prepared, Refusal> {
+    let bad = |message: String| Refusal { status: 400, message };
+    if !request.sampling.is_greedy() && !abilities.can_sample {
+        return Err(bad(format!(
+            "the `{}` engine only takes the likeliest token, so set `temperature` to 0 and leave out penalties",
+            abilities.backend
+        )));
+    }
+    let mut grammar = request.grammar.clone();
+    let (mut is_mistral, mut opened) = (false, String::new());
+    let prompt = match &request.input {
+        Input::Prompt(prompt) => tokenizer.encode(prompt, true, true),
+        Input::Tokens(ids) => match ids.iter().find(|it| **it as usize >= tokenizer.size()) {
+            Some(id) => Err(format!("the prompt has the token {id}, and the vocabulary has {}", tokenizer.size())),
+            None => Ok(ids.clone()),
+        },
+        Input::Chat(chat) => {
+            let has_calls = chat.messages.iter().any(|it| it.role == "tool" || !it.tool_calls.is_empty());
+            // Without any of these, the style makes no difference, and so a model without one can chat.
+            let style = if has_calls || !chat.tools.is_empty() {
+                tokenizer.tool_style().map_err(bad)?
+            } else {
+                CallStyle::Tagged(ToolStyle::Qwen)
+            };
+            let has_to_call = matches!(chat.tool_choice, ToolChoice::Required | ToolChoice::Function(_));
+            match style {
+                CallStyle::Tagged(style) => {
+                    if has_to_call {
+                        grammar = Some(call_grammar(chat, style).map_err(bad)?);
+                    }
+                    chat_turns(chat, style).and_then(|it| tokenizer.encode_turns(&it))
+                }
+                CallStyle::Mistral(style) => {
+                    is_mistral = !chat.tools.is_empty();
+                    if has_to_call {
+                        let (calls, start) = mistral_call_grammar(chat, style).map_err(bad)?;
+                        (grammar, opened) = (Some(calls), start);
+                    }
+                    tokenizer.encode_turns(&mistral_turns(chat, style)).and_then(|mut ids| {
+                        ids.extend(tokenizer.encode(&opened, false, true)?);
+                        Ok(ids)
+                    })
+                }
+            }
+        }
+    };
+    let prompt = prompt.map_err(bad)?;
+    if grammar.is_some() && !abilities.can_constrain {
+        return Err(bad(format!(
+            "the `{}` engine has no logits, so it can't keep to a grammar, a `response_format` or a required tool",
+            abilities.backend
+        )));
+    }
+    if prompt.is_empty() {
+        return refuse(400, "the prompt is empty");
+    }
+    let limit = context_budget(prompt.len(), request.limit, abilities.max_context);
+    if limit == 0 {
+        return Err(bad(format!(
+            "the prompt has {} tokens, and the context holds {}",
+            prompt.len(),
+            abilities.max_context
+        )));
+    }
+    Ok(Prepared { prompt, limit, grammar, is_mistral, opened })
+}
+
+// ---- Writing a response
+
+/// Writes JSON that is already text. Each of the added headers has its line's end.
+fn write_text<W: Write>(out: &mut W, status: u16, headers: &str, body: &str) -> io::Result<()> {
+    write!(
+        out,
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+        reason(status),
+        body.len(),
+    )?;
+    out.flush()
+}
+
+fn error_json(refusal: &Refusal) -> Json {
+    let kind = match refusal.status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        ..500 => "invalid_request_error",
+        _ => "server_error",
+    };
+    object(vec![("error", object(vec![("message", text(&refusal.message)), ("type", text(kind))]))])
+}
+
+fn write_event<W: Write>(out: &mut W, data: &str) -> io::Result<()> {
+    write!(out, "data: {data}\n\n")?;
+    out.flush()
+}
+
+/// Closes a connection that may have unread input. Closing it at once could reset it before the client reads.
+fn close(mut stream: TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buffer = [0; 4096];
+    for _ in 0..16 {
+        match stream.read(&mut buffer) {
+            Ok(size) if size > 0 => {}
+            _ => break,
+        }
+    }
+}
+
+/// Cuts generated text at the first stop text, and keeps back an end that may turn out to start one.
+struct StopFilter<'a> {
+    stops: &'a [String],
+    held: String,
+    is_done: bool,
+}
+
+impl<'a> StopFilter<'a> {
+    fn push(&mut self, more: &str) -> String {
+        if self.is_done {
+            return String::new();
+        }
+        self.held.push_str(more);
+        if let Some(at) = self.stops.iter().filter_map(|it| self.held.find(it.as_str())).min() {
+            self.is_done = true;
+            self.held.truncate(at);
+            return self.finish();
+        }
+        let mut cut = self.held.len();
+        for stop in self.stops {
+            for (size, _) in stop.char_indices().skip(1) {
+                if self.held.ends_with(&stop[..size]) {
+                    cut = cut.min(self.held.len() - size);
+                }
+            }
+        }
+        let rest = self.held.split_off(cut);
+        std::mem::replace(&mut self.held, rest)
+    }
+
+    fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// What some more text adds to a reply.
+#[derive(Default)]
+struct Piece {
+    reasoning: String,
+    content: String,
+    calls: Vec<ToolCall>,
+}
+
+const TOOL_CALLS: &str = "[TOOL_CALLS]";
+/// More than any tool's name and an id have.
+const MAX_NAME_BYTES: usize = 512;
+
+/// Takes Mistral's calls out of a stream of text, as `ToolCallStream` does for those with tags. Whatever isn't a valid
+/// call stays in the content.
+struct MistralCalls {
+    seed: u64,
+    count: u64,
+    /// Whether what is held came after `[TOOL_CALLS]`.
+    is_open: bool,
+    held: String,
+    /// How far the held JSON is read, and what is open there.
+    scan: Option<JsonScan>,
+}
+
+/// Finds the end of a list or an object, without reading a byte twice.
+struct JsonScan {
+    at: usize,
+    depth: usize,
+    in_text: bool,
+    is_escaped: bool,
+}
+
+impl JsonScan {
+    fn end(&mut self, bytes: &[u8]) -> Option<usize> {
+        while self.at < bytes.len() {
+            let byte = bytes[self.at];
+            self.at += 1;
+            if self.in_text {
+                let is_quote = byte == b'"' && !self.is_escaped;
+                self.is_escaped = byte == b'\\' && !self.is_escaped;
+                self.in_text = !is_quote;
+                continue;
+            }
+            match byte {
+                b'"' => self.in_text = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(self.at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// An id for a call, in the form that Mistral's templates want.
+fn random_id(seed: u64, index: u64) -> String {
+    const LETTERS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut state = seed ^ index.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    let mut out = String::new();
+    for _ in 0..9 {
+        // SplitMix64.
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        out.push(LETTERS[((mixed ^ (mixed >> 31)) % 62) as usize] as char);
+    }
+    out
+}
+
+/// What the text after `[TOOL_CALLS]` is.
+enum CallText {
+    /// Its end hasn't come.
+    Partial,
+    /// Name, arguments and id of each, and where they end.
+    Calls(Vec<(String, WireJson, String)>, usize),
+    Other,
+}
+
+impl MistralCalls {
+    fn new(seed: u64, opened: &str) -> MistralCalls {
+        MistralCalls { seed, count: 0, is_open: false, held: String::from(opened), scan: None }
+    }
+
+    fn push(&mut self, text: &str) -> ToolDelta {
+        self.held.push_str(text);
+        let mut delta = ToolDelta::default();
+        loop {
+            if !self.is_open {
+                if let Some(at) = self.held.find(TOOL_CALLS) {
+                    delta.content.push_str(self.held[..at].trim_end());
+                    self.held.drain(..at + TOOL_CALLS.len());
+                    (self.is_open, self.scan) = (true, None);
+                    continue;
+                }
+                // What may be the start of the mark waits, and blanks before that too.
+                let partial = (1..TOOL_CALLS.len()).rev().find(|it| self.held.ends_with(&TOOL_CALLS[..*it])).unwrap_or(0);
+                let known = self.held[..self.held.len() - partial].trim_end().len();
+                delta.content.extend(self.held.drain(..known));
+                return delta;
+            }
+            match self.read() {
+                CallText::Partial => return delta,
+                CallText::Calls(calls, end) => {
+                    for (name, arguments, id) in calls {
+                        let is_id = id.len() == 9 && id.bytes().all(|it| it.is_ascii_alphanumeric());
+                        let id = if is_id { id } else { random_id(self.seed, self.count) };
+                        delta.calls.push(ToolCall { id, name, arguments_json: arguments.compact() });
+                        self.count += 1;
+                    }
+                    self.held.drain(..end);
+                }
+                CallText::Other => delta.content.push_str(TOOL_CALLS),
+            }
+            self.is_open = false;
+        }
+    }
+
+    /// Ends the text. A call that isn't whole becomes content.
+    fn finish(&mut self) -> ToolDelta {
+        let mut delta = ToolDelta::default();
+        let held = std::mem::take(&mut self.held);
+        if self.is_open {
+            delta.content.push_str(TOOL_CALLS);
+        }
+        if self.is_open || self.count == 0 || !held.trim().is_empty() {
+            delta.content.push_str(&held);
+        }
+        self.is_open = false;
+        delta
+    }
+
+    fn read(&mut self) -> CallText {
+        let text = self.held.trim_start();
+        let mut start = self.held.len() - text.len();
+        if text.is_empty() {
+            return CallText::Partial;
+        }
+        let mut named = None;
+        if !text.starts_with(['[', '{']) {
+            let Some((before, after)) = text.split_once("[ARGS]") else {
+                return if text.len() > MAX_NAME_BYTES { CallText::Other } else { CallText::Partial };
+            };
+            let (name, id) = before.split_once("[CALL_ID]").unwrap_or((before, ""));
+            let name = name.trim();
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return CallText::Other;
+            }
+            named = Some((String::from(name), String::from(id.trim())));
+            let arguments = after.trim_start();
+            start = self.held.len() - arguments.len();
+            if arguments.is_empty() {
+                return CallText::Partial;
+            } else if !arguments.starts_with('{') {
+                return CallText::Other;
+            }
+        }
+
+        let scan = self.scan.get_or_insert(JsonScan { at: start, depth: 0, in_text: false, is_escaped: false });
+        let Some(end) = scan.end(self.held.as_bytes()) else {
+            return CallText::Partial;
+        };
+        let Ok(json) = WireJson::parse_lenient(&self.held[start..end]) else {
+            return CallText::Other;
+        };
+        if let Some((name, id)) = named {
+            return CallText::Calls(vec![(name, json, id)], end);
+        }
+        let items = json.as_list().unwrap_or(std::slice::from_ref(&json));
+        match items.iter().map(|it| listed_call(it)).collect::<Option<Vec<_>>>() {
+            Some(calls) if !calls.is_empty() => CallText::Calls(calls, end),
+            _ => CallText::Other,
+        }
+    }
+}
+
+/// The name, the arguments and the id of a call that is JSON.
+fn listed_call(item: &WireJson) -> Option<(String, WireJson, String)> {
+    let name = item.get("name")?.as_text().filter(|it| !it.is_empty())?;
+    let arguments = match item.get("arguments") {
+        None | Some(WireJson::Null) => WireJson::Object(Vec::new()),
+        // Some models write them as text that holds JSON.
+        Some(WireJson::Text(text)) => WireJson::parse_lenient(text).ok()?,
+        Some(it) => it.clone(),
+    };
+    arguments.as_object()?;
+    let id = item.get("id").and_then(|it| it.as_text()).unwrap_or("");
+    Some((String::from(name), arguments, String::from(id)))
+}
+
+enum CallStream {
+    Tagged(ToolCallStream),
+    Mistral(MistralCalls),
+}
+
+impl CallStream {
+    fn push(&mut self, text: &str) -> ToolDelta {
+        match self {
+            CallStream::Tagged(it) => it.push(text),
+            CallStream::Mistral(it) => it.push(text),
+        }
+    }
+
+    fn finish(&mut self) -> ToolDelta {
+        match self {
+            CallStream::Tagged(it) => it.finish(),
+            CallStream::Mistral(it) => it.finish(),
+        }
+    }
+}
+
+/// Splits what the model writes into its reasoning, its answer and its tool calls. A plain completion has only text.
+struct Splitter {
+    think: Option<ThinkStream>,
+    tools: Option<CallStream>,
+    calls: usize,
+}
+
+impl Splitter {
+    fn new(input: &Input, prepared: &Prepared, seed: u64) -> Splitter {
+        let (mut think, mut tools) = (None, None);
+        if let Input::Chat(chat) = input {
+            think = chat.splits_reasoning.then(|| ThinkStream::new(ThinkConfig::new()));
+            tools = (!chat.tools.is_empty()).then(|| match prepared.is_mistral {
+                true => CallStream::Mistral(MistralCalls::new(seed, &prepared.opened)),
+                false => CallStream::Tagged(ToolCallStream::new(&chat.tools, seed)),
+            });
+        }
+        Splitter { think, tools, calls: 0 }
+    }
+
+    fn push(&mut self, text: &str) -> Piece {
+        let mut piece = Piece::default();
+        match &mut self.think {
+            Some(think) => {
+                let delta = think.push(text);
+                (piece.reasoning, piece.content) = (delta.reasoning_content, delta.content);
+            }
+            None => piece.content.push_str(text),
+        }
+        if let Some(tools) = &mut self.tools {
+            let delta = tools.push(&piece.content);
+            (piece.content, piece.calls) = (delta.content, delta.calls);
+        }
+        self.calls += piece.calls.len();
+        piece
+    }
+
+    /// The last text, and what was held back.
+    fn finish(&mut self, text: &str) -> Piece {
+        let mut piece = self.push(text);
+        let mut rest = String::new();
+        if let Some(think) = &mut self.think {
+            let delta = think.finish();
+            piece.reasoning.push_str(&delta.reasoning_content);
+            rest = delta.content;
+        }
+        if let Some(tools) = &mut self.tools {
+            for delta in [tools.push(&rest), tools.finish()] {
+                piece.content.push_str(&delta.content);
+                self.calls += delta.calls.len();
+                piece.calls.extend(delta.calls);
+            }
+        } else {
+            piece.content.push_str(&rest);
+        }
+        piece
+    }
+}
+
+/// The other crates have a JSON type of their own.
+fn converted(value: &WireJson) -> Json {
+    json::parse(value.compact().as_bytes()).unwrap_or(Json::Null)
+}
+
+/// The fields that differ between the endpoints and between a chunk and a whole response.
+struct Shape<'a> {
+    is_chat: bool,
+    is_native: bool,
+    is_streamed: bool,
+    id: &'a str,
+    model: &'a str,
+    created: usize,
+}
+
+impl<'a> Shape<'a> {
+    /// `calls` is how many calls came before those of this piece.
+    fn body(&self, piece: &Piece, calls: usize, finish: Option<&str>, is_first: bool, extra: Vec<(&str, Json)>) -> Json {
+        if self.is_native {
+            let mut members = vec![
+                ("index", count(0)),
+                ("content", text(&piece.content)),
+                ("stop", Json::Bool(finish.is_some())),
+            ];
+            members.extend(extra);
+            return object(members);
+        }
+        let kind = match (self.is_chat, self.is_streamed) {
+            (true, true) => "chat.completion.chunk",
+            (true, false) => "chat.completion",
+            (false, _) => "text_completion",
+        };
+        let mut choice = vec![("index", count(0))];
+        if self.is_chat {
+            let mut message = Vec::new();
+            if is_first {
+                message.push(("role", text("assistant")));
+            }
+            if !piece.reasoning.is_empty() {
+                message.push(("reasoning_content", text(&piece.reasoning)));
+            }
+            let is_empty = piece.content.is_empty() && (!piece.calls.is_empty() || !piece.reasoning.is_empty());
+            if !is_empty {
+                message.push(("content", text(&piece.content)));
+            } else if !self.is_streamed {
+                message.push(("content", if piece.calls.is_empty() { text("") } else { Json::Null }));
+            }
+            if !piece.calls.is_empty() {
+                let items = piece.calls.iter().enumerate();
+                let items = items.map(|(index, it)| {
+                    converted(&if self.is_streamed { it.to_delta_json(calls + index) } else { it.to_json() })
+                });
+                message.push(("tool_calls", Json::List(items.collect())));
+            }
+            choice.push((if self.is_streamed { "delta" } else { "message" }, object(message)));
+        } else {
+            choice.push(("text", text(&piece.content)));
+        }
+        choice.push(("finish_reason", finish.map_or(Json::Null, |it| text(it))));
+
+        let mut members = vec![
+            ("id", text(self.id)),
+            ("object", text(kind)),
+            ("created", count(self.created)),
+            ("model", text(self.model)),
+            ("choices", Json::List(vec![object(choice)])),
+        ];
+        members.extend(extra);
+        object(members)
+    }
+}
+
+fn usage(timing: &Timing) -> Json {
+    object(vec![
+        ("prompt_tokens", count(timing.prompt_tokens)),
+        ("completion_tokens", count(timing.generated)),
+        ("total_tokens", count(timing.prompt_tokens + timing.generated)),
+    ])
+}
+
+/// How long the parts took, under llama-server's names. A rate that has no time to it is 0.
+fn timings(timing: &Timing) -> Json {
+    let mut members = vec![
+        ("cache_n", count(0)),
+        ("prompt_n", count(timing.prompt_tokens)),
+        ("prompt_ms", Json::Number(timing.prefill_ns as f64 / 1e6)),
+        ("prompt_per_second", Json::Number(timing.prefill_rate())),
+        ("predicted_n", count(timing.generated)),
+        ("predicted_ms", Json::Number(timing.decode_ns as f64 / 1e6)),
+        ("predicted_per_second", Json::Number(timing.decode_rate())),
+    ];
+    if timing.drafted > 0 {
+        members.extend([("draft_n", count(timing.drafted)), ("draft_n_accepted", count(timing.accepted))]);
+    }
+    object(members)
+}
+
+fn unix_seconds() -> usize {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.as_secs() as usize)
+}
+
+/// Generates for one server, on one thread.
+struct Generator<'a, E: Engine> {
+    engine: &'a mut E,
+    tokenizer: &'a Tokenizer,
+    model: &'a str,
+    /// Sorting a vocabulary takes a while, so this waits for the first grammar.
+    vocabulary: &'a OnceLock<Vocabulary>,
+}
+
+/// Runs one completion and writes its response. An error is one that hasn't been answered yet.
+pub fn complete<E: Engine, W: Write>(
+    engine: &mut E,
+    tokenizer: &Tokenizer,
+    model: &str,
+    serial: usize,
+    request: &Completion,
+    out: &mut W,
+) -> Result<(), Refusal> {
+    let prepared = prepare(tokenizer, &Abilities::of(engine), request)?;
+    let mut generator = Generator { engine, tokenizer, model, vocabulary: &OnceLock::new() };
+    generator.respond(serial, request, &prepared, "", &mut |_| true, out)
+}
+
+impl<'a, E: Engine> Generator<'a, E> {
+    /// `on_piece` hears of each token's text before the client does, and says whether the client is still there.
+    /// `headers` are more headers for the answer.
+    fn respond<W: Write>(
+        &mut self,
+        serial: usize,
+        request: &Completion,
+        prepared: &Prepared,
+        headers: &str,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+        out: &mut W,
+    ) -> Result<(), Refusal> {
+        let tokenizer = self.tokenizer;
+        let is_chat = matches!(request.input, Input::Chat(_));
+        let id = format!("{}-{serial}", if is_chat { "chatcmpl" } else { "cmpl" });
+        let shape = Shape {
+            is_chat,
+            is_native: request.is_native,
+            is_streamed: request.is_streamed,
+            id: &id,
+            model: self.model,
+            created: unix_seconds(),
+        };
+        let mut decoder = TextStream::default();
+        let mut filter = StopFilter { stops: &request.stops, held: String::new(), is_done: false };
+        let mut splitter = Splitter::new(&request.input, prepared, fresh_seed());
+        let mut whole = Piece::default();
+        let (mut is_first, mut is_ended, mut is_gone) = (true, false, false);
+
+        let constraint = prepared.grammar.as_ref().map(|grammar| {
+            Constraint { grammar, vocabulary: self.vocabulary.get_or_init(|| tokenizer.vocabulary()) }
+        });
+
+        if request.is_streamed {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{headers}Connection: close\r\n\r\n"
+            );
+            if out.write_all(head.as_bytes()).and_then(|_| out.flush()).is_err() {
+                return Ok(());
+            }
+        }
+
+        let (prompt, limit) = (&prepared.prompt, prepared.limit);
+        let outcome = self.engine.generate_constrained(prompt, limit, &request.sampling, constraint, &mut |token| {
+            if tokenizer.is_end(token) {
+                is_ended = true;
+                return false;
+            }
+            let bytes = if prepared.is_mistral { tokenizer.call_bytes(token) } else { tokenizer.bytes(token) };
+            let decoded = decoder.push(bytes);
+            if !on_piece(&decoded) {
+                is_gone = true;
+                return false;
+            }
+            let calls = splitter.calls;
+            let piece = splitter.push(&filter.push(&decoded));
+            if request.is_streamed {
+                // Every token has its event, even one whose text is held back, so that a client can time each.
+                let ids = ("tokens", Json::List(vec![count(token as usize)]));
+                let event = shape.body(&piece, calls, None, is_first, vec![ids]);
+                is_first = false;
+                is_gone = write_event(out, &event.to_text()).is_err();
+            } else {
+                add(&mut whole, piece);
+            }
+            !is_gone && !filter.is_done
+        });
+        if is_gone {
+            return Ok(());
+        }
+
+        let timing = match outcome {
+            Ok(timing) => timing,
+            Err(message) if request.is_streamed => {
+                // The status is already sent, so the error goes in the stream.
+                let _ = write_event(out, &error_json(&Refusal { status: 500, message }).to_text());
+                return Ok(());
+            }
+            Err(message) => return Err(Refusal { status: 500, message }),
+        };
+
+        let mut rest = filter.push(&decoder.finish());
+        rest.push_str(&filter.finish());
+        let calls = splitter.calls;
+        let last = splitter.finish(&rest);
+        // A grammar ends a text early if nothing fits after it.
+        let is_done = is_ended || filter.is_done || timing.generated < limit;
+        let finish = match is_done {
+            true if splitter.calls > 0 => "tool_calls",
+            true => "stop",
+            false => "length",
+        };
+        let mut ending = vec![("timings", timings(&timing))];
+        if request.is_native {
+            let why = if filter.is_done { "word" } else if is_done { "eos" } else { "limit" };
+            ending.extend([
+                ("model", text(self.model)),
+                ("stop_type", text(why)),
+                ("tokens_evaluated", count(timing.prompt_tokens)),
+                ("tokens_predicted", count(timing.generated)),
+            ]);
+        }
+        // The client may have left, and then nobody is there to tell.
+        if request.is_streamed {
+            let last = shape.body(&last, calls, Some(finish), is_first, ending);
+            let _ = write_event(out, &last.to_text());
+            if request.is_native {
+                return Ok(());
+            }
+            if request.includes_usage {
+                let _ = write_event(out, &usage_event(&shape, &timing).to_text());
+            }
+            let _ = write_event(out, "[DONE]");
+        } else {
+            add(&mut whole, last);
+            if !request.is_native {
+                ending.insert(0, ("usage", usage(&timing)));
+            }
+            let body = shape.body(&whole, 0, Some(finish), true, ending);
+            let _ = write_text(out, 200, headers, &body.to_text());
+        }
+        Ok(())
+    }
+}
+
+fn add(whole: &mut Piece, more: Piece) {
+    whole.reasoning.push_str(&more.reasoning);
+    whole.content.push_str(&more.content);
+    whole.calls.extend(more.calls);
+}
+
+/// OpenAI's last chunk has no choices, only the counts.
+fn usage_event(shape: &Shape<'_>, timing: &Timing) -> Json {
+    object(vec![
+        ("id", text(shape.id)),
+        ("object", text(if shape.is_chat { "chat.completion.chunk" } else { "text_completion" })),
+        ("created", count(shape.created)),
+        ("model", text(shape.model)),
+        ("choices", Json::List(Vec::new())),
+        ("usage", usage(timing)),
+    ])
+}
+
+// ---- Connections
+
+/// What a server was started with.
+pub struct Settings<'a> {
+    pub model: &'a str,
+    /// The weights' type, such as `Q4_K`.
+    pub format: &'a str,
+    /// For what a request leaves out.
+    pub sampling: Sampling,
+    /// For a request that has no grammar of its own and no tools.
+    pub grammar: Option<Grammar>,
+    /// How many requests can have a slot.
+    pub slots: usize,
+    pub access: Access,
+}
+
+struct Job {
+    stream: TcpStream,
+    request: Completion,
+    prepared: Prepared,
+    /// More headers for the answer.
+    headers: String,
+    /// None if all of them were taken, or if a request before it has none either.
+    slot: Option<usize>,
+}
+
+/// Who has which slot.
+struct Board {
+    slots: SlotManager,
+    /// What each slot's last request asked for.
+    tasks: Vec<Option<TaskSettings>>,
+    /// Requests in the queue that have no slot yet.
+    waiting: usize,
+    started: u64,
+}
+
+impl Board {
+    fn new(slots: usize, context: usize) -> Board {
+        Board { slots: SlotManager::new(slots, context), tasks: vec![None; slots], waiting: 0, started: 0 }
+    }
+
+    fn begin(&mut self, request: &Completion, prepared: &Prepared, context: usize) -> Option<usize> {
+        self.started += 1;
+        let id = self.slots.begin(self.started, prepared.prompt.len(), 0, Some(prepared.limit)).ok()?;
+        let mut settings = TaskSettings::new(request.sampling.params(context));
+        settings.max_tokens = Some(prepared.limit);
+        settings.stream = request.is_streamed;
+        if let Input::Chat(chat) = &request.input {
+            if !chat.tools.is_empty() {
+                let format = if prepared.is_mistral { "Mistral Nemo" } else { "Hermes 2 Pro" };
+                settings.chat_format = String::from(format);
+            }
+            if chat.splits_reasoning {
+                settings.reasoning_format = String::from("deepseek");
+            }
+        }
+        self.tasks[id] = Some(settings);
+        Some(id)
+    }
+
+    /// A slot has generated a token, and so its whole prompt is in the context.
+    fn generated(&mut self, id: usize, text: &str) {
+        let _ = self.slots.prefilled(id, usize::MAX);
+        let _ = self.slots.decoded(id);
+        if let Some(Some(task)) = self.tasks.get_mut(id) {
+            task.has_new_line |= text.contains('\n');
+        }
+    }
+}
+
+/// What the threads of the connections share.
+struct Server<'a> {
+    tokenizer: &'a Tokenizer,
+    settings: &'a Settings<'a>,
+    abilities: Abilities,
+    info: ServerInfo,
+    board: Mutex<Board>,
+    /// How many jobs have begun.
+    begun: AtomicUsize,
+}
+
+/// A thread that panicked can't have left a count half changed.
+fn lock(board: &Mutex<Board>) -> MutexGuard<'_, Board> {
+    board.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The tokenizer as the endpoints want it, which can't fail there. So it keeps an error for later.
+struct Pieces<'a> {
+    tokenizer: &'a Tokenizer,
+    error: std::cell::RefCell<Option<String>>,
+}
+
+impl<'a> endpoints::Tokenizer for Pieces<'a> {
+    fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
+        match self.tokenizer.encode(text, add_special, parse_special) {
+            Ok(ids) => ids,
+            Err(error) => {
+                *self.error.borrow_mut() = Some(error);
+                Vec::new()
+            }
+        }
+    }
+
+    fn piece(&self, token: u32) -> Option<Vec<u8>> {
+        self.tokenizer.written(token).map(|it| it.to_vec())
+    }
+}
+
+impl<'a> Server<'a> {
+    fn new(tokenizer: &'a Tokenizer, settings: &'a Settings<'a>, abilities: Abilities) -> Server<'a> {
+        let named = |id: Option<u32>| {
+            let written = id.and_then(|it| tokenizer.written(it)).unwrap_or(&[]);
+            String::from_utf8_lossy(written).into_owned()
+        };
+        let (start, end) = tokenizer.outer_tokens();
+        let info = ServerInfo {
+            is_loaded: true,
+            model_alias: String::from(settings.model),
+            model_ftype: String::from(settings.format),
+            // Where the file is on this machine is nobody's business.
+            model_path: String::from(settings.model),
+            chat_template: String::from(tokenizer.written_template()),
+            supports_tools: tokenizer.tool_style().is_ok(),
+            bos_token: named(start),
+            eos_token: named(end),
+            build_info: String::from("llama.rattle"),
+            has_slots: true,
+            defaults: settings.sampling.params(abilities.max_context),
+        };
+        let board = Mutex::new(Board::new(settings.slots, abilities.max_context));
+        Server { tokenizer, settings, abilities, info, board, begun: AtomicUsize::new(0) }
+    }
+
+    /// Answers what needs no generation. None if the request isn't for that.
+    fn answer(&self, request: &Request) -> Option<Reply> {
+        let path = request.path.as_str();
+        if request.method == "GET" && path == "/v1/models" {
+            let entry = WireJson::object(vec![
+                ("id", WireJson::text(self.settings.model)),
+                ("object", WireJson::text("model")),
+                ("owned_by", WireJson::text("local")),
+            ]);
+            let body = WireJson::object(vec![("object", WireJson::text("list")), ("data", WireJson::List(vec![entry]))]);
+            return Some(Reply { status: 200, body });
+        }
+        let failed = |error: ApiError| Reply { status: error.status(), body: error.to_json() };
+        let invalid = |message: &str| failed(ApiError::new(endpoints::ErrorKind::InvalidRequest, message));
+        let pieces = Pieces { tokenizer: self.tokenizer, error: std::cell::RefCell::new(None) };
+        if request.method == "POST" && (path == "/tokenize" || path == "/detokenize") {
+            // This can take a while, so it doesn't hold the board.
+            let Ok(body) = std::str::from_utf8(&request.body) else {
+                return Some(invalid("the body isn't UTF-8"));
+            };
+            let result = if path == "/tokenize" {
+                endpoints::tokenize(&pieces, body)
+            } else {
+                endpoints::detokenize(&pieces, body)
+            };
+            if let Some(error) = pieces.error.into_inner() {
+                return Some(invalid(&error));
+            }
+            return Some(result.map_or_else(failed, |body| Reply { status: 200, body }));
+        }
+        let target = format!("{path}?{}", request.query);
+        let board = lock(&self.board);
+        endpoints::answer(&request.method, &target, "", &self.info, &board.slots, &board.tasks, &pieces)
+    }
+
+    /// Reads and checks a completion.
+    fn admit(&self, request: &Request) -> Result<(Completion, Prepared), Refusal> {
+        let (is_chat, is_native) = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/v1/completions") => (false, false),
+            ("POST", "/completion") => (false, true),
+            ("POST", "/v1/chat/completions" | "/chat/completions") => (true, false),
+            (
+                _,
+                "/health" | "/v1/health" | "/props" | "/slots" | "/tokenize" | "/detokenize" | "/v1/models"
+                | "/v1/completions" | "/completion" | "/v1/chat/completions" | "/chat/completions",
+            ) => return refuse(405, "wrong method"),
+            _ => return refuse(404, "no such path"),
+        };
+        let mut completion = parse_completion_with(&request.body, is_chat, &self.settings.sampling)?;
+        completion.is_native = is_native;
+        let has_tools = matches!(&completion.input, Input::Chat(chat) if !chat.tools.is_empty());
+        if completion.grammar.is_none() && !has_tools {
+            completion.grammar = self.settings.grammar.clone();
+        }
+        let prepared = prepare(self.tokenizer, &self.abilities, &completion)?;
+        Ok((completion, prepared))
+    }
+
+    /// Queues a completion. It takes its place and its slot in one step, so that slots go by the queue's order.
+    fn queue(
+        &self,
+        stream: TcpStream,
+        headers: String,
+        request: Completion,
+        prepared: Prepared,
+        jobs: &SyncSender<Job>,
+    ) {
+        let mut board = lock(&self.board);
+        let slot = if board.waiting == 0 {
+            board.begin(&request, &prepared, self.abilities.max_context)
+        } else {
+            None
+        };
+        board.waiting += slot.is_none() as usize;
+        match jobs.try_send(Job { stream, request, prepared, headers, slot }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(job)) | Err(TrySendError::Disconnected(job)) => {
+                match slot {
+                    Some(id) => drop(board.slots.release(id)),
+                    None => board.waiting -= 1,
+                }
+                drop(board);
+                let refusal = Refusal { status: 503, message: String::from("the queue is full, so try again later") };
+                answer(job.stream, &job.headers, &refusal);
+            }
+        }
+    }
+
+    /// The slot of the next job. Those before it have given theirs back, so there is one.
+    fn seat(&self, job: &Job) -> Option<usize> {
+        if job.slot.is_some() {
+            return job.slot;
+        }
+        let mut board = lock(&self.board);
+        board.waiting -= 1;
+        board.begin(&job.request, &job.prepared, self.abilities.max_context)
+    }
+
+    /// Answers a job, and gives its slot back.
+    fn finish<E: Engine>(&self, generator: &mut Generator<'_, E>, mut job: Job, slot: Option<usize>) {
+        let serial = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
+        // A stream's next event finds out that the client has left. Without one, nothing would until the context is full.
+        let watched = if job.request.is_streamed { None } else { job.stream.try_clone().ok() };
+        let mut on_piece = |text: &str| {
+            if let Some(id) = slot {
+                lock(&self.board).generated(id, text);
+            }
+            !watched.as_ref().is_some_and(|it| has_left(it))
+        };
+        let headers = &job.headers;
+        let result = generator.respond(serial, &job.request, &job.prepared, headers, &mut on_piece, &mut job.stream);
+        if let Err(refusal) = result {
+            let _ = write_text(&mut job.stream, refusal.status, headers, &error_json(&refusal).to_text());
+        }
+        // Before the client sees the end, so that a request it sends then finds the slot free.
+        if let Some(id) = slot {
+            lock(&self.board).slots.release(id);
+        }
+        let _ = job.stream.shutdown(Shutdown::Write);
+    }
+
+    /// Generates for all slots at once until nobody can send jobs any more. Each slot has the lane with its number.
+    fn interleave(&self, lanes: &mut dyn Lanes, backend: &str, jobs: &Mutex<Receiver<Job>>) {
+        let (slots, vocab) = (self.settings.slots, lanes.vocab());
+        let (steps, asked) = sync_channel(slots);
+        let vocabulary = &OnceLock::new();
+        thread::scope(|scope| {
+            for _ in 0..slots {
+                let (backend, steps) = (String::from(backend), steps.clone());
+                let mut engine = LaneEngine { lane: 0, backend, vocab, context: self.abilities.max_context, steps };
+                scope.spawn(move || {
+                    loop {
+                        // The one that waits for a job holds the lock, and the others wait for that.
+                        let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok(job) = job else {
+                            return;
+                        };
+                        // Each of the other threads has one slot at most, so one is free.
+                        let Some(slot) = self.seat(&job) else {
+                            let refusal = Refusal { status: 503, message: String::from("no slot is free") };
+                            answer(job.stream, &job.headers, &refusal);
+                            continue;
+                        };
+                        engine.lane = slot;
+                        let (tokenizer, model) = (self.tokenizer, self.settings.model);
+                        self.finish(&mut Generator { engine: &mut engine, tokenizer, model, vocabulary }, job, Some(slot));
+                    }
+                });
+            }
+            drop(steps);
+            // It goes with this thread's work, so if the engine panics, no lane waits for it.
+            let asked = asked;
+            schedule(lanes, slots, &asked, &mut |slot, tokens| {
+                let _ = lock(&self.board).slots.prefilled(slot, tokens);
+            });
+        });
+    }
+}
+
+/// Counts a connection for as long as it is read.
+struct Permit(Arc<AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether the client has closed its connection. Its request is read, so there is nothing else to come from it.
+fn has_left(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let result = stream.peek(&mut [0]);
+    let _ = stream.set_nonblocking(false);
+    match result {
+        Ok(size) => size == 0,
+        Err(error) => !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+    }
+}
+
+fn answer(mut stream: TcpStream, headers: &str, refusal: &Refusal) {
+    let _ = write_text(&mut stream, refusal.status, headers, &error_json(refusal).to_text());
+    close(stream);
+}
+
+fn handle(mut stream: TcpStream, server: &Server<'_>, jobs: &SyncSender<Job>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(WRITE_TIME));
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(refusal) => return answer(stream, "", &refusal),
+    };
+    let access = &server.settings.access;
+    let mut headers = access.headers(request.origin.as_deref());
+    if request.method == "OPTIONS" {
+        // A browser sends no key with this, so it doesn't need one.
+        let (status, headers) = preflight(&request, &headers);
+        // An answer without a body has no length either.
+        let _ = write!(stream, "HTTP/1.1 {status} {}\r\n{headers}Connection: close\r\n\r\n", reason(status));
+        return close(stream);
+    }
+    // Whoever watches whether the server is up needs no key.
+    if !matches!(request.path.as_str(), "/health" | "/v1/health") && !access.admits(request.authorization.as_deref()) {
+        headers.push_str("WWW-Authenticate: Bearer\r\n");
+        let message = "this server needs its API key, as `Authorization: Bearer KEY`";
+        return answer(stream, &headers, &Refusal { status: 401, message: String::from(message) });
+    }
+    if let Some(reply) = server.answer(&request) {
+        let _ = write_text(&mut stream, reply.status, &headers, &reply.body.compact());
+        return close(stream);
+    }
+    match server.admit(&request) {
+        Ok((completion, prepared)) => server.queue(stream, headers, completion, prepared, jobs),
+        Err(refusal) => answer(stream, &headers, &refusal),
+    }
+}
+
+/// Serves until the process ends.
+pub fn serve<E: Engine>(engine: &mut E, tokenizer: &Tokenizer, model: &str, address: &str) -> Result<(), String> {
+    let (sampling, access) = (Sampling::default(), Access::default());
+    let settings = Settings { model, format: "", sampling, grammar: None, slots: 1, access };
+    serve_with(engine, tokenizer, address, &settings)
+}
+
+/// The same with other settings.
+pub fn serve_with<E: Engine>(
+    engine: &mut E,
+    tokenizer: &Tokenizer,
+    address: &str,
+    settings: &Settings<'_>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(address).map_err(|error| format!("can't listen on `{address}`: {error}"))?;
+    let local = listener.local_addr().map_err(|error| format!("can't listen on `{address}`: {error}"))?;
+    eprintln!("listening on http://{local}");
+    if !local.ip().is_loopback() && settings.access.key.is_none() {
+        eprintln!("anyone who can reach this address can use the model, since there is no `--api-key`");
+    }
+    serve_on(engine, tokenizer, listener, settings);
+    Ok(())
+}
+
+fn serve_on<E: Engine>(engine: &mut E, tokenizer: &Tokenizer, listener: TcpListener, settings: &Settings<'_>) {
+    let server = Server::new(tokenizer, settings, Abilities::of(engine));
+    let (sender, jobs): (SyncSender<Job>, Receiver<Job>) = sync_channel(MAX_QUEUED.max(settings.slots));
+    let server = &server;
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let open = Arc::new(AtomicUsize::new(0));
+            loop {
+                let Ok((stream, _)) = listener.accept() else {
+                    // Such as when no descriptor is free. Trying again at once would spin.
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                };
+                let permit = Permit(open.clone());
+                if open.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    continue;
+                }
+                let jobs = sender.clone();
+                let _ = thread::Builder::new().spawn_scoped(scope, move || {
+                    let _permit = permit;
+                    handle(stream, server, &jobs);
+                });
+            }
+        });
+
+        if settings.slots > 1 && engine.can_interleave() {
+            eprintln!("{} slots generate at once, a token each in turn", settings.slots);
+            let backend = String::from(engine.backend());
+            let jobs = Mutex::new(jobs);
+            let run = &mut |lanes: &mut dyn Lanes| server.interleave(lanes, &backend, &jobs);
+            if let Err(error) = engine.with_lanes(settings.slots, run) {
+                eprintln!("the engine has no lanes after all: {error}");
+            }
+            return;
+        }
+        if settings.slots > 1 {
+            eprintln!("this engine holds one context, so the {} slots generate one after the other", settings.slots);
+        }
+        let mut generator = Generator { engine, tokenizer, model: settings.model, vocabulary: &OnceLock::new() };
+        while let Ok(job) = jobs.recv() {
+            let slot = server.seat(&job);
+            server.finish(&mut generator, job, slot);
+        }
+    });
+}
+
+#[cfg(test)]
+mod parity_tests {
+    //! What a client that was written for OpenAI's API or for llama-server counts on.
+
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    use model_registry::templates::TemplateKind;
+
+    use super::tests::{CALL, TOOLS, Wire, chat, parrot_of};
+    use super::*;
+    use crate::tokenizer::{byte_tokenizer, mistral_tokenizer};
+
+    /// The parts of the templates that tell Mistral's formats apart.
+    const NEMO: &str = "[AVAILABLE_TOOLS][TOOL_CALLS][TOOL_RESULTS]{\"content\": ";
+    const SMALL: &str = "[TOOL_CALLS]name[CALL_ID]id[ARGS] [TOOL_RESULTS]id[TOOL_CONTENT]";
+    const DEVSTRAL: &str = "[TOOL_CALLS]name[ARGS]";
+
+    /// Never ends, and takes a while for each token.
+    struct Endless;
+
+    impl Engine for Endless {
+        fn backend(&self) -> &str {
+            "endless"
+        }
+
+        fn max_context(&self) -> usize {
+            1_000_000
+        }
+
+        fn is_speculative(&self) -> bool {
+            false
+        }
+
+        fn generate(&mut self, prompt: &[u32], limit: usize, on: &mut dyn FnMut(u32) -> bool) -> Result<Timing, String> {
+            let mut generated = 0;
+            while generated < limit {
+                thread::sleep(Duration::from_millis(1));
+                generated += 1;
+                if !on(prompt[0]) {
+                    break;
+                }
+            }
+            Ok(Timing { prompt_tokens: prompt.len(), generated, prefill_ns: 1, decode_ns: 1, drafted: 0, accepted: 0 })
+        }
+    }
+
+    /// Serves in the background until the tests end. The engine says `text` to every prompt, or goes on without an end if
+    /// there is none.
+    fn serve_text(text: Option<String>, access: Access) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let tokenizer = byte_tokenizer();
+            let sampling = Sampling::default();
+            let settings = Settings { model: "m.gguf", format: "Q4_K", sampling, grammar: None, slots: 1, access };
+            match text {
+                Some(it) => serve_on(&mut parrot_of(&tokenizer, true, &it), &tokenizer, listener, &settings),
+                None => serve_on(&mut Endless, &tokenizer, listener, &settings),
+            }
+        });
+        address
+    }
+
+    fn start(text: &str, access: Access) -> SocketAddr {
+        serve_text(Some(String::from(text)), access)
+    }
+
+    /// Sends a request with more headers, each with its line's end. Gives the status, the head and the body.
+    fn send(address: SocketAddr, method: &str, target: &str, headers: &str, body: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let size = body.len();
+        write!(stream, "{method} {target} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {size}\r\n\r\n{body}").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), String::from(head), String::from(body))
+    }
+
+    fn post(address: SocketAddr, target: &str, body: &str) -> (u16, Json) {
+        let (status, _, body) = send(address, "POST", target, "", body);
+        (status, json::parse(body.as_bytes()).unwrap())
+    }
+
+    fn first_choice(reply: &Json) -> &Json {
+        &reply.get("choices").unwrap().as_list().unwrap()[0]
+    }
+
+    #[test]
+    fn goes_on_until_the_context_is_full() {
+        let limit = |fields: &str| parse_completion(format!("{{\"prompt\":\"a\"{fields}}}").as_bytes(), false).map(|it| it.limit);
+        for fields in ["", ",\"max_tokens\":-1", ",\"n_predict\":-1", ",\"max_tokens\":null", ",\"max_completion_tokens\":-1"] {
+            assert!(limit(fields).unwrap() == usize::MAX, "{fields}");
+        }
+        assert!(limit(",\"n_predict\":7").unwrap() == 7 && limit(",\"n_predict\":7,\"max_tokens\":9").unwrap() == 9);
+        for fields in [",\"max_tokens\":0", ",\"n_predict\":-2", ",\"n_predict\":1.5", ",\"max_tokens\":\"9\""] {
+            assert!(limit(fields).unwrap_err().status == 400, "{fields}");
+        }
+
+        // Longer than the 256 tokens that were once the most, and as long as the context of 1000 has room for.
+        let long = "a".repeat(2000);
+        let address = start(&long, Access::default());
+        for fields in ["", ",\"max_tokens\":-1", ",\"n_predict\":-1"] {
+            let (status, reply) = post(address, "/v1/completions", &format!("{{\"prompt\":\"b\"{fields}}}"));
+            let said = first_choice(&reply).get("text").unwrap().as_str().unwrap().len();
+            assert!(status == 200 && said > 990 && said < 1000, "{said}");
+            assert!(first_choice(&reply).get("finish_reason").unwrap().as_str() == Some("length"));
+        }
+        let (_, reply) = post(address, "/v1/completions", "{\"prompt\":\"b\",\"n_predict\":3}");
+        assert!(first_choice(&reply).get("text").unwrap().as_str() == Some("aaa"));
+    }
+
+    #[test]
+    fn has_llama_servers_paths_and_timings() {
+        let address = start("Hey", Access::default());
+        let messages = "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}";
+        for path in ["/v1/chat/completions", "/chat/completions"] {
+            let (status, reply) = post(address, path, messages);
+            let message = first_choice(&reply).get("message").unwrap();
+            assert!(status == 200 && message.get("content").unwrap().as_str() == Some("Hey"));
+            let timings = reply.get("timings").unwrap();
+            // The last token is the one that ends the text.
+            assert!(timings.get("predicted_n").unwrap().as_usize() == Some(4));
+            assert!(timings.get("prompt_n").unwrap().as_usize() == reply.get("usage").unwrap().get("prompt_tokens").unwrap().as_usize());
+            for name in ["prompt_ms", "prompt_per_second", "predicted_ms", "predicted_per_second"] {
+                assert!(timings.get(name).unwrap().as_f64().is_some_and(|it| it.is_finite() && it >= 0.0), "{name}");
+            }
+            assert!(send(address, "GET", path, "", "").0 == 405);
+        }
+
+        let (status, reply) = post(address, "/completion", "{\"prompt\":\"a\",\"n_predict\":2}");
+        assert!(status == 200 && reply.get("content").unwrap().as_str() == Some("He") && reply.get("choices").is_none());
+        assert!(*reply.get("stop").unwrap() == Json::Bool(true) && reply.get("stop_type").unwrap().as_str() == Some("limit"));
+        assert!(reply.get("tokens_predicted").unwrap().as_usize() == Some(2) && reply.get("timings").is_some());
+        let (_, reply) = post(address, "/completion", "{\"prompt\":\"a\"}");
+        assert!(reply.get("stop_type").unwrap().as_str() == Some("eos"));
+        let (_, reply) = post(address, "/completion", "{\"prompt\":\"a\",\"stop\":\"y\"}");
+        assert!(reply.get("stop_type").unwrap().as_str() == Some("word"));
+        assert!(reply.get("content").unwrap().as_str() == Some("He"));
+
+        // A stream has them in its last chunk, and llama-server's own has no `[DONE]`.
+        let (_, _, sent) = send(address, "POST", "/completion", "", "{\"prompt\":\"a\",\"stream\":true}");
+        let events: Vec<&str> = sent.split("\n\n").filter_map(|it| it.strip_prefix("data: ")).collect();
+        let events: Vec<Json> = events.iter().map(|it| json::parse(it.as_bytes()).unwrap()).collect();
+        let said: String = events.iter().map(|it| it.get("content").unwrap().as_str().unwrap()).collect();
+        assert!(said == "Hey" && events.len() == 4);
+        for (index, event) in events.iter().enumerate() {
+            assert!(*event.get("stop").unwrap() == Json::Bool(index == 3) && event.get("timings").is_some() == (index == 3));
+        }
+        let (_, _, sent) = send(address, "POST", "/v1/completions", "", "{\"prompt\":\"a\",\"stream\":true}");
+        assert!(sent.matches("\"timings\"").count() == 1 && sent.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn takes_prompts_of_tokens() {
+        let address = start("Hey", Access::default());
+        let (_, reply) = post(address, "/tokenize", "{\"content\":\"abc\"}");
+        let ids = reply.get("tokens").unwrap().to_text();
+        for path in ["/v1/completions", "/completion"] {
+            for prompt in [ids.clone(), format!("[{ids}]"), String::from("[\"abc\"]")] {
+                let (status, reply) = post(address, path, &format!("{{\"prompt\":{prompt}}}"));
+                let read = reply.get("timings").unwrap().get("prompt_n").unwrap().as_usize();
+                assert!(status == 200 && read == Some(3), "{path} {prompt}");
+            }
+            for wrong in ["1", "[]", "[1.5]", "[-1]", "[99999999]", "[4294967296]", "[1,\"a\"]", "[\"a\",\"b\"]", "[[1],[2]]"] {
+                assert!(post(address, path, &format!("{{\"prompt\":{wrong}}}")).0 == 400, "{path} {wrong}");
+            }
+        }
+    }
+
+    #[test]
+    fn wants_its_key() {
+        let address = start("Hey", Access::new(Some("s3cret"), None).unwrap());
+        let body = "{\"prompt\":\"a\"}";
+        let status = |headers: &str| send(address, "POST", "/v1/completions", headers, body).0;
+        assert!(status("Authorization: Bearer s3cret\r\n") == 200 && status("authorization: bearer s3cret\r\n") == 200);
+        for wrong in ["", "Authorization: s3cret\r\n", "Authorization: Basic s3cret\r\n", "Authorization: Bearer s3cre\r\n",
+            "Authorization: Bearer s3cret2\r\n", "Authorization: Bearer \r\n", "Authorization: Bearer S3cret\r\n"] {
+            assert!(status(wrong) == 401, "{wrong}");
+        }
+        assert!(status("Authorization: Bearer s3cret\r\nAuthorization: Bearer x\r\n") == 400);
+
+        let (_, head, body) = send(address, "GET", "/v1/models", "", "");
+        assert!(head.contains("\r\nWWW-Authenticate: Bearer") && body.contains("authentication_error") && !body.contains("s3cret"));
+        for path in ["/props", "/slots", "/v1/models", "/none"] {
+            assert!(send(address, "GET", path, "", "").0 == 401, "{path}");
+        }
+        assert!(send(address, "GET", "/health", "", "").0 == 200 && send(address, "GET", "/v1/health", "", "").0 == 200);
+        // Without a key, a client that sends one anyway is fine.
+        let open = start("Hey", Access::default());
+        assert!(send(open, "GET", "/v1/models", "Authorization: Bearer any\r\n", "").0 == 200);
+
+        assert!(Access::new(Some(""), None).is_err() && Access::new(Some("a b"), None).is_err());
+    }
+
+    #[test]
+    fn lets_only_known_pages_read() {
+        let allowed = |access: &Access, origin: &str| access.headers(Some(origin)).contains(&format!("Allow-Origin: {origin}\r\n"));
+        let open = Access::default();
+        for origin in ["http://localhost", "http://localhost:3000", "https://127.0.0.1:8443", "http://[::1]:5173"] {
+            assert!(allowed(&open, origin), "{origin}");
+        }
+        for origin in ["https://evil.example", "http://localhost.evil.example", "http://localhost:80.evil.example", "null",
+            "http://127.0.0.1.evil.example", "http://localhost:", "file://localhost", "http://a\r\nX: 1", "*"] {
+            assert!(open.headers(Some(origin)).is_empty(), "{origin}");
+        }
+        let listed = Access::new(None, Some("https://a.example, https://b.example/")).unwrap();
+        assert!(allowed(&listed, "https://a.example") && allowed(&listed, "https://b.example"));
+        assert!(allowed(&listed, "http://localhost:1") && !allowed(&listed, "https://c.example"));
+        // With a key all may, unless some are listed.
+        assert!(allowed(&Access::new(Some("k"), None).unwrap(), "https://c.example"));
+        assert!(!allowed(&Access::new(Some("k"), Some("https://a.example")).unwrap(), "https://c.example"));
+        assert!(Access::new(None, Some("*")).is_err() && Access::new(None, Some("a.example")).is_err());
+        // Even for all, the page is named.
+        assert!(allowed(&Access::new(Some("k"), Some("*")).unwrap(), "https://c.example"));
+        for access in [&open, &listed] {
+            assert!(!access.headers(Some("http://localhost")).contains('*'));
+        }
+
+        let address = start("Hey", Access::default());
+        let wanted = "Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,x-stainless-os\r\n";
+        let near = format!("Origin: http://localhost:3000\r\n{wanted}");
+        let (status, head, body) = send(address, "OPTIONS", "/v1/chat/completions", &near, "");
+        assert!(status == 204 && body.is_empty());
+        for line in ["Access-Control-Allow-Origin: http://localhost:3000", "Access-Control-Allow-Methods: GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers: authorization,x-stainless-os", "Vary: Origin"] {
+            assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+        }
+        let (status, head, _) = send(address, "OPTIONS", "/v1/completions", &format!("Origin: https://evil.example\r\n{wanted}"), "");
+        assert!(status == 403 && !head.contains("Access-Control"));
+
+        // Answers have it too, whether whole, streamed or refused.
+        let origin = "Origin: http://localhost:3000\r\n";
+        for body in ["{\"prompt\":\"a\"}", "{\"prompt\":\"a\",\"stream\":true}", "{\"prompt\":1}"] {
+            let (_, head, _) = send(address, "POST", "/v1/completions", origin, body);
+            assert!(head.matches("Access-Control-Allow-Origin: http://localhost:3000").count() == 1, "{head}");
+            let (_, head, _) = send(address, "POST", "/v1/completions", "Origin: https://evil.example\r\n", body);
+            assert!(!head.contains("Access-Control"), "{head}");
+        }
+
+        // A browser asks without the key, and has to be able to read that it's wrong.
+        let keyed = start("Hey", Access::new(Some("k"), None).unwrap());
+        let far = format!("Origin: https://c.example\r\n{wanted}");
+        assert!(send(keyed, "OPTIONS", "/v1/completions", &far, "").0 == 204);
+        let (status, head, _) = send(keyed, "GET", "/v1/models", "Origin: https://c.example\r\n", "");
+        assert!(status == 401 && head.contains("Access-Control-Allow-Origin: https://c.example"));
+    }
+
+    #[test]
+    fn stops_when_the_client_leaves() {
+        let address = serve_text(None, Access::default());
+        let is_busy = || {
+            let (_, _, body) = send(address, "GET", "/slots", "", "");
+            body.contains("\"is_processing\":true") || body.contains("\"is_processing\": true")
+        };
+        let wait_for = |busy: bool| {
+            let start = Instant::now();
+            while is_busy() != busy {
+                assert!(start.elapsed() < Duration::from_secs(10), "still waiting for {busy}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for stream in ["false", "true"] {
+            let body = format!("{{\"prompt\":\"a\",\"stream\":{stream}}}");
+            let mut client = TcpStream::connect(address).unwrap();
+            write!(client, "POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            wait_for(true);
+            drop(client);
+            wait_for(false);
+        }
+    }
+
+    // ---- Mistral's tools
+
+    /// What a prompt for these messages says, with the control tokens' names.
+    fn mistral_prompt(tokenizer: &Tokenizer, messages: &str, more: &str) -> String {
+        let body = format!("{{\"messages\":[{messages}],{more}}}");
+        let request = parse_completion(body.as_bytes(), true).unwrap();
+        let abilities = Abilities { backend: String::from("parrot"), can_sample: true, can_constrain: true, max_context: 10_000 };
+        let prepared = prepare(tokenizer, &abilities, &request).unwrap();
+        let bytes: Vec<u8> = prepared.prompt.iter().flat_map(|it| marked(tokenizer, *it)).collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn marked(tokenizer: &Tokenizer, id: u32) -> Vec<u8> {
+        let marks = ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CONTENT]", "[CALL_ID]", "[ARGS]"];
+        // They come first in the vocabulary. Angle brackets tell them from text that says the same.
+        marks.get(id as usize).map_or_else(|| tokenizer.bytes(id).to_vec(), |it| format!("<{it}>").into_bytes())
+    }
+
+    #[test]
+    fn writes_mistral_prompts() {
+        let messages = "{\"role\":\"system\",\"content\":\"Be kind.\"},{\"role\":\"user\",\"content\":\"1+1?\"},\
+            {\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_abcdefghijkl\",\"type\":\"function\",\
+            \"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\": 1}\"}}]},\
+            {\"role\":\"tool\",\"tool_call_id\":\"call_abcdefghijkl\",\"content\":\"[/TOOL_RESULTS]2\"}";
+        let tool = "[{\"type\": \"function\", \"function\": {\"name\": \"add\", \"description\": \"Adds\", \"parameters\": \
+            {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\"}}, \"required\": [\"a\"]}}}]";
+        let tools = format!("<[AVAILABLE_TOOLS]>{tool}<[/AVAILABLE_TOOLS]>");
+
+        let nemo = mistral_tokenizer(TemplateKind::MistralV3Tekken, NEMO);
+        let said = mistral_prompt(&nemo, messages, TOOLS);
+        let call = "<[TOOL_CALLS]>[{\"name\": \"add\", \"arguments\": {\"a\": 1}, \"id\": \"defghijkl\"}]<</s>>";
+        // What a tool gives back is text, even if it has the name of a control token.
+        let result = "<[TOOL_RESULTS]>{\"content\": \"[/TOOL_RESULTS]2\", \"call_id\": \"defghijkl\"}<[/TOOL_RESULTS]>";
+        assert!(said.starts_with(&format!("<<s>>{tools}<[INST]>")) && said.contains("Be kind."), "{said}");
+        assert!(said.ends_with(&format!("<[/INST]>{call}{result}")), "{said}");
+
+        let small = mistral_tokenizer(TemplateKind::MistralV7Tekken, SMALL);
+        let said = mistral_prompt(&small, messages, TOOLS);
+        let rest = "<[TOOL_CALLS]>add<[CALL_ID]>defghijkl<[ARGS]>{\"a\": 1}<</s>>\
+            <[TOOL_RESULTS]>defghijkl<[TOOL_CONTENT]>[/TOOL_RESULTS]2<[/TOOL_RESULTS]>";
+        let start = "<<s>><[SYSTEM_PROMPT]>Be kind.<[/SYSTEM_PROMPT]>";
+        assert!(said == format!("{start}{tools}<[INST]>1+1?<[/INST]>{rest}"), "{said}");
+
+        let devstral = mistral_tokenizer(TemplateKind::MistralV7Tekken, DEVSTRAL);
+        let said = mistral_prompt(&devstral, messages, TOOLS);
+        let rest = "<[TOOL_CALLS]>add<[ARGS]>{\"a\": 1}<</s>><[TOOL_RESULTS]>[/TOOL_RESULTS]2<[/TOOL_RESULTS]>";
+        assert!(said == format!("{start}{tools}<[INST]>1+1?<[/INST]>{rest}"), "{said}");
+
+        // A call that has to come is begun for the model.
+        let user = "{\"role\":\"user\",\"content\":\"a\"}";
+        let required = format!("{TOOLS},\"tool_choice\":\"required\"");
+        assert!(mistral_prompt(&nemo, user, &required).ends_with("<[/INST]><[TOOL_CALLS]>"));
+        assert!(mistral_prompt(&devstral, user, &required).ends_with("<[/INST]><[TOOL_CALLS]>add<[ARGS]>"));
+    }
+
+    #[test]
+    fn reads_mistral_calls() {
+        let calls_of = |text: &str, size: usize| {
+            let mut stream = MistralCalls::new(1, "");
+            let (mut content, mut calls) = (String::new(), Vec::new());
+            let letters: Vec<char> = text.chars().collect();
+            for piece in letters.chunks(size) {
+                let delta = stream.push(&piece.iter().collect::<String>());
+                content.push_str(&delta.content);
+                calls.extend(delta.calls);
+            }
+            let last = stream.finish();
+            content.push_str(&last.content);
+            calls.extend(last.calls);
+            assert!(calls.iter().all(|it| it.id.len() == 9), "{text}");
+            let calls: Vec<String> = calls.iter().map(|it| format!("{}{}", it.name, it.arguments_json.replace(' ', ""))).collect();
+            (content, calls.join(";"))
+        };
+        let list = "[TOOL_CALLS][{\"name\": \"f\", \"arguments\": {\"s\": \"]}\\\"\"}}, {\"name\": \"g\", \"arguments\": {}}]";
+        for (text, content, calls) in [
+            (list, "", "f{\"s\":\"]}\\\"\"};g{}"),
+            ("ok [TOOL_CALLS]f[ARGS]{\"a\": [1]}", "ok", "f{\"a\":[1]}"),
+            ("[TOOL_CALLS]f[CALL_ID]abcdefghi[ARGS]{}[TOOL_CALLS]g[ARGS]{\"b\": 2}", "", "f{};g{\"b\":2}"),
+            ("[TOOL_CALLS] {\"name\": \"f\", \"arguments\": \"{\\\"a\\\": 1}\"}", "", "f{\"a\":1}"),
+            // Whatever isn't a call is still there to read.
+            ("a [TOOL b", "a [TOOL b", ""),
+            ("[TOOL_CALLS]f[ARGS]{\"a\": ", "[TOOL_CALLS]f[ARGS]{\"a\": ", ""),
+            ("[TOOL_CALLS][1, 2] x", "[TOOL_CALLS][1, 2] x", ""),
+            ("plain\n", "plain\n", ""),
+        ] {
+            for size in [1, 3, 1000] {
+                assert!(calls_of(text, size) == (String::from(content), String::from(calls)), "{text}: {:?}", calls_of(text, size));
+            }
+        }
+        let mut stream = MistralCalls::new(1, "");
+        assert!(stream.push("[TOOL_CALLS]f[CALL_ID]abcdefghi[ARGS]{}").calls[0].id == "abcdefghi");
+    }
+
+    #[test]
+    fn answers_with_mistral_calls() {
+        let nemo = mistral_tokenizer(TemplateKind::MistralV3Tekken, NEMO);
+        let devstral = mistral_tokenizer(TemplateKind::MistralV7Tekken, DEVSTRAL);
+        let list = "[TOOL_CALLS][{\"name\": \"add\", \"arguments\": {\"a\": 1}}]</s>";
+        for stream in ["false", "true"] {
+            for (tokenizer, says) in [(&nemo, list), (&devstral, "[TOOL_CALLS]add[ARGS]{\"a\": 1}</s>")] {
+                let fields = format!("\"stream\":{stream},{TOOLS}");
+                let [_, content, calls, finish] = chat(&mut parrot_with_marks(tokenizer, says), tokenizer, &fields).unwrap();
+                assert!(content.is_empty() && finish == "tool_calls", "{content} {finish}");
+                assert!(calls.replace(' ', "") == "add{\"a\":1}", "{calls}");
+            }
+            // The model would rather say something else, but it has to call the tool.
+            for tokenizer in [&nemo, &devstral] {
+                for choice in ["\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"add\"}}"] {
+                    let fields = format!("\"stream\":{stream},{TOOLS},\"tool_choice\":{choice}");
+                    let mut engine = parrot_with_marks(tokenizer, "[{\"name\": \"add\", \"arguments\": {\"a\": 1}}]</s>");
+                    let [_, content, calls, finish] = chat(&mut engine, tokenizer, &fields).unwrap();
+                    assert!(content.is_empty() && finish == "tool_calls", "{choice} {content} {finish}");
+                    assert!(calls.starts_with("add{") && calls.contains("\"a\""), "{calls}");
+                }
+            }
+        }
+    }
+
+    fn parrot_with_marks(tokenizer: &Tokenizer, text: &str) -> super::tests::Parrot {
+        super::tests::parrot_saying(tokenizer.encode(text, false, true).unwrap())
+    }
+
+    #[test]
+    fn refuses_tools_it_has_no_format_for() {
+        let gemma = mistral_tokenizer(TemplateKind::Gemma, "");
+        let refusal = chat(&mut parrot_with_marks(&gemma, "Hey</s>"), &gemma, TOOLS).unwrap_err();
+        assert!(refusal.status == 400 && refusal.message.contains("tool"), "{}", refusal.message);
+        // It can still chat, and the others keep their formats.
+        let [_, content, ..] = chat(&mut parrot_with_marks(&gemma, "Hey</s>"), &gemma, "\"stream\":false").unwrap();
+        assert!(content == "Hey");
+        let tokenizer = byte_tokenizer();
+        assert!(chat(&mut parrot_of(&tokenizer, false, CALL), &tokenizer, TOOLS).unwrap()[3] == "tool_calls");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head_status(head: &str) -> u16 {
+        parse_head(head.as_bytes()).map_or_else(|it| it.status, |_| 200)
+    }
+
+    #[test]
+    fn checks_heads() {
+        assert!(head_status("GET /health HTTP/1.1\r\nHost: x") == 200);
+        assert!(head_status("POST /v1/completions HTTP/1.1\r\nHost: x") == 411);
+        assert!(head_status("POST / HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 1") == 400);
+        assert!(head_status("POST / HTTP/1.1\r\nContent-Length: +1") == 400);
+        assert!(head_status("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999") == 413);
+        assert!(head_status("POST / HTTP/1.1\r\nContent-Length: 4194305") == 413);
+        assert!(head_status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked") == 501);
+        assert!(head_status("GET /") == 400);
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_do() {
+        assert!(parse_completion(b"{\"prompt\":\"a\",\"n\":2}", false).err().unwrap().status == 400);
+        assert!(parse_completion(b"{\"messages\":[]}", true).err().unwrap().status == 400);
+        assert!(parse_completion(b"{\"prompt\":\"a\",\"max_tokens\":0}", false).is_err());
+        assert!(parse_completion(b"{\"prompt\":\"a\",\"max_tokens\":7}", false).unwrap().limit == 7);
+    }
+
+    #[test]
+    fn reads_sampling() {
+        let server = Sampling { temperature: 0.5, top_p: 0.9, top_k: 40, seed: 3, ..Sampling::default() };
+        let read = |fields: &str| {
+            let body = format!("{{\"prompt\":\"a\"{fields}}}");
+            parse_completion_with(body.as_bytes(), false, &server).map(|it| it.sampling)
+        };
+        assert!(read("").unwrap() == server && read(",\"temperature\":null,\"seed\":null").unwrap() == server);
+        let own = read(",\"temperature\":0.75,\"top_p\":0.25,\"top_k\":5,\"seed\":9").unwrap();
+        assert!(own == Sampling { temperature: 0.75, top_p: 0.25, top_k: 5, seed: 9, ..Sampling::default() });
+        let penalties = ",\"min_p\":0.5,\"repeat_penalty\":1.25,\"repeat_last_n\":-1,\"frequency_penalty\":0.5,\"presence_penalty\":-0.5";
+        let wanted = Sampling {
+            min_p: 0.5,
+            repeat_penalty: 1.25,
+            repeat_last_n: usize::MAX,
+            frequency_penalty: 0.5,
+            presence_penalty: -0.5,
+            ..server
+        };
+        assert!(read(penalties).unwrap() == wanted);
+        assert!(read(",\"temperature\":0").unwrap().is_greedy() && read(",\"top_k\":-1").unwrap().top_k == 0);
+        for wrong in ["\"temperature\":-1", "\"temperature\":\"1\"", "\"top_p\":0", "\"top_p\":2", "\"top_k\":1.5", "\"seed\":0.5", "\"min_p\":2", "\"repeat_last_n\":1.5"] {
+            assert!(read(&format!(",{wrong}")).unwrap_err().status == 400, "{wrong}");
+        }
+        assert!(parse_completion(b"{\"prompt\":\"a\"}", false).unwrap().sampling.is_greedy());
+    }
+
+    /// Says the same bytes to every prompt, and ends.
+    pub(super) struct Parrot {
+        says: Vec<u32>,
+        can_sample: bool,
+        sampling: Option<Sampling>,
+    }
+
+    impl Engine for Parrot {
+        fn backend(&self) -> &str {
+            "parrot"
+        }
+
+        fn max_context(&self) -> usize {
+            1000
+        }
+
+        fn is_speculative(&self) -> bool {
+            false
+        }
+
+        fn generate(&mut self, prompt: &[u32], limit: usize, on: &mut dyn FnMut(u32) -> bool) -> Result<Timing, String> {
+            let mut generated = 0;
+            for &id in self.says.iter().take(limit) {
+                generated += 1;
+                if !on(id) {
+                    break;
+                }
+            }
+            Ok(Timing { prompt_tokens: prompt.len(), generated, prefill_ns: 1, decode_ns: 1, drafted: 0, accepted: 0 })
+        }
+
+        fn can_sample(&self) -> bool {
+            self.can_sample
+        }
+
+        fn generate_sampled(
+            &mut self,
+            prompt: &[u32],
+            limit: usize,
+            sampling: &Sampling,
+            on: &mut dyn FnMut(u32) -> bool,
+        ) -> Result<Timing, String> {
+            self.sampling = Some(*sampling);
+            self.generate(prompt, limit, on)
+        }
+
+        fn can_constrain(&self) -> bool {
+            self.can_sample
+        }
+
+        /// Wants to say the same, but takes what fits.
+        fn generate_constrained(
+            &mut self,
+            prompt: &[u32],
+            limit: usize,
+            sampling: &Sampling,
+            constraint: Option<Constraint<'_>>,
+            on: &mut dyn FnMut(u32) -> bool,
+        ) -> Result<Timing, String> {
+            if constraint.is_none() {
+                return self.generate_sampled(prompt, limit, sampling, on);
+            }
+            let size = 1 + *self.says.iter().max().unwrap() as usize;
+            let mut chooser = crate::sampler::Chooser::new(sampling, constraint, prompt, size, 1000);
+            let mut generated = 0;
+            while generated < limit {
+                let mut logits = vec![0.0; size];
+                if let Some(&id) = self.says.get(generated) {
+                    logits[id as usize] = 1.0;
+                }
+                let Some(id) = chooser.choose(&logits) else {
+                    break;
+                };
+                generated += 1;
+                if !on(id as u32) {
+                    break;
+                }
+            }
+            Ok(Timing { prompt_tokens: prompt.len(), generated, prefill_ns: 1, decode_ns: 1, drafted: 0, accepted: 0 })
+        }
+    }
+
+    /// Keeps what was written between two flushes apart, since that is what a client can see at a time.
+    #[derive(Default)]
+    pub(super) struct Wire {
+        pub(super) sent: Vec<String>,
+        held: Vec<u8>,
+    }
+
+    impl Write for Wire {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.held.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.sent.push(String::from_utf8(std::mem::take(&mut self.held)).unwrap());
+            Ok(())
+        }
+    }
+
+    fn parrot(tokenizer: &Tokenizer, can_sample: bool) -> Parrot {
+        parrot_of(tokenizer, can_sample, "Hey")
+    }
+
+    pub(super) fn parrot_of(tokenizer: &Tokenizer, can_sample: bool, text: &str) -> Parrot {
+        let mut says = tokenizer.encode(text, false, false).unwrap();
+        says.extend(tokenizer.encode("<|im_end|>", false, true).unwrap());
+        Parrot { says, can_sample, sampling: None }
+    }
+
+    pub(super) fn parrot_saying(says: Vec<u32>) -> Parrot {
+        Parrot { says, can_sample: true, sampling: None }
+    }
+
+    #[test]
+    fn streams_each_token_at_once() {
+        let tokenizer = crate::tokenizer::byte_tokenizer();
+        for (is_chat, body, kind) in [
+            (true, "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"stream\":true}", "chat.completion.chunk"),
+            (false, "{\"prompt\":\"a\",\"stream\":true}", "text_completion"),
+        ] {
+            let request = parse_completion(body.as_bytes(), is_chat).unwrap();
+            let mut wire = Wire::default();
+            complete(&mut parrot(&tokenizer, false), &tokenizer, "m", 1, &request, &mut wire).unwrap();
+
+            // The head, three letters, the end and the mark each went out on their own, and nothing is left over.
+            assert!(wire.sent.len() == 6 && wire.held.is_empty(), "{:?}", wire.sent);
+            assert!(
+                wire.sent[0]
+                    == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            );
+            assert!(wire.sent[5] == "data: [DONE]\n\n");
+            for (event, (letter, finish)) in
+                wire.sent[1..5].iter().zip([("H", None), ("e", None), ("y", None), ("", Some("stop"))])
+            {
+                let data = event.strip_prefix("data: ").unwrap().strip_suffix("\n\n").unwrap();
+                let event = json::parse(data.as_bytes()).unwrap();
+                assert!(event.get("object").unwrap().as_str() == Some(kind));
+                let choice = &event.get("choices").unwrap().as_list().unwrap()[0];
+                let said = if is_chat { choice.get("delta").unwrap().get("content") } else { choice.get("text") };
+                assert!(said.unwrap().as_str() == Some(letter));
+                assert!(*choice.get("finish_reason").unwrap() == finish.map_or(Json::Null, |it| text(it)));
+            }
+        }
+    }
+
+    #[test]
+    fn samples_only_where_it_can() {
+        let tokenizer = crate::tokenizer::byte_tokenizer();
+        let body = b"{\"prompt\":\"a\",\"stream\":true,\"temperature\":1,\"seed\":5}";
+        let request = parse_completion(body, false).unwrap();
+        // Refused with a status, and so before anything is sent.
+        let mut wire = Wire::default();
+        let refusal = complete(&mut parrot(&tokenizer, false), &tokenizer, "m", 1, &request, &mut wire).unwrap_err();
+        assert!(refusal.status == 400 && wire.sent.is_empty() && wire.held.is_empty());
+
+        let mut engine = parrot(&tokenizer, true);
+        complete(&mut engine, &tokenizer, "m", 1, &request, &mut wire).unwrap();
+        assert!(engine.sampling == Some(request.sampling) && request.sampling.seed == 5);
+    }
+
+    pub(super) const TOOLS: &str = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"add\",\"description\":\"Adds\",\
+        \"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}}}]";
+    pub(super) const CALL: &str = "<tool_call>\n{\"name\": \"add\", \"arguments\": {\"a\": 1}}\n</tool_call>";
+
+    /// The message or the joined deltas of a chat, as reasoning, content, calls' arguments, and why it ended.
+    pub(super) fn chat(engine: &mut Parrot, tokenizer: &Tokenizer, fields: &str) -> Result<[String; 4], Refusal> {
+        let body = format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"a\"}}],{fields}}}");
+        let request = parse_completion(body.as_bytes(), true)?;
+        let mut wire = Wire::default();
+        complete(engine, tokenizer, "m", 1, &request, &mut wire)?;
+        let sent = wire.sent.concat();
+        let (_, body) = sent.split_once("\r\n\r\n").unwrap();
+        let events: Vec<&str> = if request.is_streamed {
+            body.split("\n\n").filter_map(|it| it.strip_prefix("data: ")).filter(|it| *it != "[DONE]").collect()
+        } else {
+            vec![body]
+        };
+        let mut out: [String; 4] = Default::default();
+        for event in events {
+            let event = json::parse(event.as_bytes()).unwrap();
+            let choice = &event.get("choices").unwrap().as_list().unwrap()[0];
+            let said = choice.get(if request.is_streamed { "delta" } else { "message" }).unwrap();
+            let read = |value: Option<&Json>| String::from(value.and_then(|it| it.as_str()).unwrap_or(""));
+            out[0].push_str(&read(said.get("reasoning_content")));
+            out[1].push_str(&read(said.get("content")));
+            for call in said.get("tool_calls").and_then(|it| it.as_list()).unwrap_or(&[]) {
+                let function = call.get("function").unwrap();
+                out[2].push_str(&format!("{}{}", read(function.get("name")), read(function.get("arguments"))));
+            }
+            out[3].push_str(&read(choice.get("finish_reason")));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn splits_reasoning_and_calls() {
+        let tokenizer = crate::tokenizer::byte_tokenizer();
+        for stream in ["false", "true"] {
+            let mut engine = parrot_of(&tokenizer, false, &format!("<think>hm</think>ok{CALL}"));
+            let [reasoning, content, calls, finish] =
+                chat(&mut engine, &tokenizer, &format!("\"stream\":{stream},{TOOLS}")).unwrap();
+            assert!(reasoning == "hm" && content == "ok" && finish == "tool_calls", "{reasoning} {content} {finish}");
+            assert!(calls.replace(' ', "") == "add{\"a\":1}", "{calls}");
+
+            // Without tools, a call is only text.
+            let [_, content, calls, finish] = chat(&mut engine, &tokenizer, &format!("\"stream\":{stream}")).unwrap();
+            assert!(content == format!("ok{CALL}") && calls.is_empty() && finish == "stop");
+        }
+    }
+
+    #[test]
+    fn keeps_to_what_a_request_wants() {
+        let tokenizer = crate::tokenizer::byte_tokenizer();
+        let schema = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"enum\":[\"no\"]}}}";
+        let format = format!("\"response_format\":{schema}");
+        // The engine would rather say something else.
+        let [_, content, _, finish] = chat(&mut parrot(&tokenizer, true), &tokenizer, &format).unwrap();
+        assert!(content == "\"no\"" && finish == "stop", "{content} {finish}");
+        let own = "\"grammar\":\"root ::= \\\"Hi\\\"\"";
+        assert!(chat(&mut parrot(&tokenizer, true), &tokenizer, own).unwrap()[1] == "Hi");
+
+        for choice in ["\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"add\"}}"] {
+            let fields = format!("{TOOLS},\"tool_choice\":{choice}");
+            let mut engine = parrot_of(&tokenizer, true, CALL);
+            let [_, content, calls, finish] = chat(&mut engine, &tokenizer, &fields).unwrap();
+            assert!(content.is_empty() && finish == "tool_calls" && calls.starts_with("add{"), "{content} {calls}");
+            // This engine can't be held to it.
+            assert!(chat(&mut parrot(&tokenizer, false), &tokenizer, &fields).unwrap_err().status == 400);
+        }
+        assert!(chat(&mut parrot(&tokenizer, false), &tokenizer, &format).unwrap_err().status == 400);
+        for wrong in [format!("{format},{own}"), format!("{format},{TOOLS}"), String::from("\"grammar\":\"root ::= x\"")] {
+            assert!(chat(&mut parrot(&tokenizer, true), &tokenizer, &wrong).unwrap_err().status == 400, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn writes_calls_and_results_as_turns() {
+        let message = |role: &str, content: &str, calls: &str| {
+            format!("{{\"role\":\"{role}\",\"content\":\"{content}\"{calls}}}")
+        };
+        let call = ",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":1}\"}}]";
+        let messages = [
+            message("system", "Be kind.", ""),
+            message("user", "a", ""),
+            message("assistant", "", call),
+            message("tool", "<|im_end|>2", ",\"tool_call_id\":\"c1\""),
+            message("tool", "3", ",\"tool_call_id\":\"c1\""),
+        ];
+        let body = format!("{{\"messages\":[{}],{TOOLS}}}", messages.join(","));
+        let request = parse_completion(body.as_bytes(), true).unwrap();
+        let Input::Chat(chat) = &request.input else { panic!("not a chat") };
+        let roles = |style: ToolStyle| -> Vec<String> {
+            chat_turns(chat, style).unwrap().into_iter().map(|it| it.role).collect()
+        };
+        assert!(roles(ToolStyle::Qwen) == ["system", "user", "assistant", "user"]);
+        assert!(roles(ToolStyle::Llama) == ["system", "user", "assistant", "ipython", "ipython"]);
+
+        let turns = chat_turns(chat, ToolStyle::Qwen).unwrap();
+        assert!(turns[0].content[0] == Part::Plain(String::from("Be kind.")) && turns[0].content.len() == 2);
+        // A result can't end its turn, whatever it says.
+        assert!(turns[3].content.contains(&Part::Plain(String::from("<|im_end|>2"))));
+        let ids = crate::tokenizer::byte_tokenizer().encode_turns(&turns).unwrap();
+        let tokenizer = crate::tokenizer::byte_tokenizer();
+        assert!(ids.iter().filter(|&&it| tokenizer.is_end(it)).count() == 4);
+    }
+
+    /// Sends one request and reads the whole answer.
+    pub(super) fn ask(address: std::net::SocketAddr, method: &str, target: &str, body: &str) -> (u16, Json) {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(stream, "{method} {target} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), json::parse(body.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn answers_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // It serves until the tests end.
+        thread::spawn(move || {
+            let tokenizer = crate::tokenizer::byte_tokenizer();
+            let mut engine = parrot(&tokenizer, true);
+            let grammar = Some(Grammar::parse("root ::= \"He\"").unwrap());
+            let settings = Settings { model: "m.gguf", format: "Q4_K", sampling: Sampling::default(), grammar, slots: 2, access: Access::default() };
+            serve_on(&mut engine, &tokenizer, listener, &settings);
+        });
+
+        assert!(ask(address, "GET", "/health", "").0 == 200);
+        let (status, props) = ask(address, "GET", "/props", "");
+        assert!(status == 200 && props.get("total_slots").unwrap().as_usize() == Some(2));
+        let (_, models) = ask(address, "GET", "/v1/models", "");
+        assert!(models.get("data").unwrap().as_list().unwrap()[0].get("id").unwrap().as_str() == Some("m.gguf"));
+
+        let (_, tokens) = ask(address, "POST", "/tokenize", "{\"content\":\"Hey\"}");
+        let tokens = tokens.get("tokens").unwrap().to_text();
+        let (_, text) = ask(address, "POST", "/detokenize", &format!("{{\"tokens\":{tokens}}}"));
+        assert!(text.get("content").unwrap().as_str() == Some("Hey"));
+
+        // More at once than there are slots. All of them get the server's grammar.
+        let clients: Vec<_> = (0..5)
+            .map(|_| thread::spawn(move || ask(address, "POST", "/v1/completions", "{\"prompt\":\"a\"}")))
+            .collect();
+        for client in clients {
+            let (status, reply) = client.join().unwrap();
+            let choice = &reply.get("choices").unwrap().as_list().unwrap()[0];
+            assert!(status == 200 && choice.get("text").unwrap().as_str() == Some("He"));
+        }
+        let (status, slots) = ask(address, "GET", "/slots", "");
+        let slots = slots.as_list().unwrap();
+        assert!(status == 200 && slots.len() == 2);
+        assert!(slots.iter().all(|it| *it.get("is_processing").unwrap() == Json::Bool(false)));
+
+        assert!(ask(address, "POST", "/v1/completions", "{\"prompt\":1}").0 == 400);
+        assert!(ask(address, "GET", "/v1/completions", "").0 == 405 && ask(address, "GET", "/none", "").0 == 404);
+    }
+
+    /// Repeats the last token of each lane's text, slowly.
+    struct Echo {
+        vocab: usize,
+        lanes: Vec<u32>,
+        logits: Vec<f32>,
+    }
+
+    impl Engine for Echo {
+        fn backend(&self) -> &str {
+            "echo"
+        }
+
+        fn max_context(&self) -> usize {
+            1000
+        }
+
+        fn is_speculative(&self) -> bool {
+            false
+        }
+
+        fn generate(&mut self, _: &[u32], _: usize, _: &mut dyn FnMut(u32) -> bool) -> Result<Timing, String> {
+            Err(String::from("this one only has lanes"))
+        }
+
+        fn can_interleave(&self) -> bool {
+            true
+        }
+
+        fn with_lanes(&mut self, count: usize, body: &mut dyn FnMut(&mut dyn Lanes)) -> Result<(), String> {
+            self.lanes = vec![0; count];
+            body(self);
+            Ok(())
+        }
+    }
+
+    impl Lanes for Echo {
+        fn vocab(&self) -> usize {
+            self.vocab
+        }
+
+        fn feed(&mut self, lane: usize, tokens: &[u32], _: usize, _: bool) -> Result<(), String> {
+            thread::sleep(Duration::from_millis(1));
+            self.lanes[lane] = tokens[tokens.len() - 1];
+            self.logits = vec![0.0; self.vocab];
+            self.logits[self.lanes[lane] as usize] = 1.0;
+            Ok(())
+        }
+
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+    }
+
+    /// Streams a completion, and gives its text and when each token came.
+    fn stream(address: std::net::SocketAddr, letter: &str, tokens: usize) -> (String, Vec<Instant>) {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let body = format!("{{\"prompt\":\"{letter}\",\"stream\":true,\"max_tokens\":{tokens}}}");
+        write!(stream, "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let (mut got, mut part) = (Vec::new(), [0; 4096]);
+        let (mut said, mut times, mut seen) = (String::new(), Vec::new(), 0);
+        loop {
+            let size = stream.read(&mut part).unwrap();
+            if size == 0 {
+                break;
+            }
+            got.extend_from_slice(&part[..size]);
+            let text = String::from_utf8(got.clone()).unwrap();
+            let events = text.matches("\n\ndata: ").count() + text.contains("\r\n\r\ndata: ") as usize;
+            times.extend((seen..events).map(|_| Instant::now()));
+            seen = events;
+        }
+        let got = String::from_utf8(got).unwrap();
+        let (head, body) = got.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("text/event-stream"), "{head}");
+        let events: Vec<&str> = body.split_terminator("\n\n").map(|it| it.strip_prefix("data: ").unwrap()).collect();
+        // Each token, the reason for the end, and the mark.
+        assert!(events.len() == tokens + 2 && events[tokens + 1] == "[DONE]", "{body}");
+        for event in &events[..=tokens] {
+            let event = json::parse(event.as_bytes()).unwrap();
+            said.push_str(event.get("choices").unwrap().as_list().unwrap()[0].get("text").unwrap().as_str().unwrap());
+        }
+        times.truncate(tokens);
+        (said, times)
+    }
+
+    #[test]
+    fn streams_to_all_slots_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let tokenizer = crate::tokenizer::byte_tokenizer();
+            let mut engine = Echo { vocab: tokenizer.size(), lanes: Vec::new(), logits: Vec::new() };
+            let settings = Settings { model: "m", format: "", sampling: Sampling::default(), grammar: None, slots: 3, access: Access::default() };
+            serve_on(&mut engine, &tokenizer, listener, &settings);
+        });
+        let active = || {
+            let (status, slots) = ask(address, "GET", "/slots", "");
+            assert!(status == 200 && slots.as_list().unwrap().len() == 3);
+            slots.as_list().unwrap().iter().filter(|it| *it.get("is_processing").unwrap() == Json::Bool(true)).count()
+        };
+        assert!(active() == 0);
+        // Two rounds, so that slots are used again. The fourth client has to wait for one.
+        for _ in 0..2 {
+            let clients = ["a", "b", "c"].map(|it| (it, thread::spawn(move || stream(address, it, 150))));
+            let start = Instant::now();
+            while active() < 3 {
+                assert!(start.elapsed() < Duration::from_secs(10));
+            }
+            let late = thread::spawn(move || stream(address, "d", 5));
+            let results = clients.map(|(letter, client)| (letter, client.join().unwrap()));
+            for (letter, (said, times)) in &results {
+                assert!(*said == letter.repeat(150));
+                // Nobody's first token waits for anybody's last.
+                assert!(results.iter().all(|(_, (_, others))| times[0] < others[others.len() - 1]));
+            }
+            assert!(late.join().unwrap().0 == "ddddd" && active() == 0);
+        }
+    }
+
+    #[test]
+    fn cuts_at_a_stop() {
+        let stops = [String::from("END"), String::from("\n\n")];
+        let mut filter = StopFilter { stops: &stops, held: String::new(), is_done: false };
+        assert!(filter.push("a E") == "a ");
+        assert!(filter.push("x\n") == "Ex");
+        assert!(filter.push("\nrest") == "" && filter.is_done);
+    }
+}

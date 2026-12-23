@@ -1,0 +1,233 @@
+//! Splits a model's reasoning from its answer while the text streams in.
+//!
+//! The model writes `<think>...</think>` before its answer. A tag can be split
+//! between any number of tokens, so text that may be the start of a tag is held
+//! back until it is known.
+
+#![dialect(Rust)]
+
+/// What a model does with its reasoning.
+#[derive(Clone, Debug)]
+pub struct ThinkConfig {
+    pub open: String,
+    pub close: String,
+    /// The prompt already ends with the opening tag, as with DeepSeek R1.
+    pub starts_inside: bool,
+    /// The model may think again after it has started its answer. Otherwise
+    /// only a tag at the very start counts, so an answer can mention the tag.
+    pub is_interleaved: bool,
+}
+
+impl ThinkConfig {
+    /// The model writes both `<think>` and `</think>`.
+    pub fn new() -> ThinkConfig {
+        ThinkConfig {
+            open: String::from("<think>"),
+            close: String::from("</think>"),
+            starts_inside: false,
+            is_interleaved: false,
+        }
+    }
+
+    /// The prompt ends with `<think>`.
+    pub fn inside() -> ThinkConfig {
+        ThinkConfig { starts_inside: true, ..ThinkConfig::new() }
+    }
+}
+
+/// The new part of each text. Both are empty while a tag may be starting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThinkDelta {
+    pub reasoning_content: String,
+    pub content: String,
+}
+
+impl ThinkDelta {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning_content.is_empty() && self.content.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// Nothing but blanks so far, so the opening tag may come.
+    Start,
+    Reasoning,
+    Content,
+}
+
+pub struct ThinkStream {
+    config: ThinkConfig,
+    state: State,
+    /// Text that isn't given out yet.
+    held: String,
+    /// The start of a character whose other bytes haven't come yet.
+    bytes: Vec<u8>,
+    /// Blanks are left out just after a tag.
+    skips_blanks: bool,
+    has_reasoning: bool,
+}
+
+/// The length of the longest end of `text` that `tag` starts with. It is less
+/// than the whole tag.
+pub(crate) fn partial_tag(text: &str, tag: &str) -> usize {
+    let (text, tag) = (text.as_bytes(), tag.as_bytes());
+    let longest = text.len().min(tag.len().saturating_sub(1));
+    (1..=longest).rev().find(|n| text.ends_with(&tag[..*n])).unwrap_or(0)
+}
+
+impl ThinkStream {
+    /// An empty tag never matches.
+    pub fn new(config: ThinkConfig) -> ThinkStream {
+        ThinkStream {
+            config,
+            state: State::Start,
+            held: String::new(),
+            bytes: Vec::new(),
+            skips_blanks: true,
+            has_reasoning: false,
+        }
+    }
+
+    /// Whether the text is inside of the reasoning now.
+    pub fn is_thinking(&self) -> bool {
+        self.state == State::Reasoning || (self.state == State::Start && self.config.starts_inside)
+    }
+
+    /// Adds the bytes of a token, which may end in the middle of a character.
+    /// Bytes that aren't UTF-8 become U+FFFD.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> ThinkDelta {
+        self.bytes.extend_from_slice(bytes);
+        let mut text = String::new();
+        let mut start = 0usize;
+        while start < self.bytes.len() {
+            match std::str::from_utf8(&self.bytes[start..]) {
+                Ok(rest) => {
+                    text.push_str(rest);
+                    start = self.bytes.len();
+                }
+                Err(error) => {
+                    let end = start + error.valid_up_to();
+                    text.push_str(std::str::from_utf8(&self.bytes[start..end]).unwrap_or(""));
+                    start = end;
+                    let Some(length) = error.error_len() else {
+                        break;
+                    };
+                    text.push('\u{fffd}');
+                    start += length;
+                }
+            }
+        }
+        self.bytes.drain(..start);
+        self.push(&text)
+    }
+
+    /// Adds text, and gives what is certain now.
+    pub fn push(&mut self, text: &str) -> ThinkDelta {
+        self.held.push_str(text);
+        let mut delta = ThinkDelta::default();
+        while self.advance(&mut delta) {}
+        delta
+    }
+
+    /// Ends the text, and gives what was held back. A tag that was only begun
+    /// is ordinary text.
+    pub fn finish(&mut self) -> ThinkDelta {
+        let mut delta = ThinkDelta::default();
+        if !self.bytes.is_empty() {
+            self.bytes.clear();
+            delta = self.push("\u{fffd}");
+        }
+        let held = std::mem::take(&mut self.held);
+        if self.is_thinking() {
+            self.state = State::Reasoning;
+            self.reason(held.trim_end(), &mut delta);
+        } else {
+            delta.content.push_str(&held);
+        }
+        delta
+    }
+
+    fn reason(&mut self, text: &str, delta: &mut ThinkDelta) {
+        let text = if self.skips_blanks { text.trim_start() } else { text };
+        if text.is_empty() {
+            return;
+        }
+        // A later thought starts on its own line.
+        if self.skips_blanks && self.has_reasoning {
+            delta.reasoning_content.push('\n');
+        }
+        self.skips_blanks = false;
+        self.has_reasoning = true;
+        delta.reasoning_content.push_str(text);
+    }
+
+    fn enter(&mut self, state: State, length: usize) -> bool {
+        self.state = state;
+        self.skips_blanks = true;
+        self.held.drain(..length);
+        true
+    }
+
+    /// Handles the held text up to the next tag. False if more has to come.
+    fn advance(&mut self, delta: &mut ThinkDelta) -> bool {
+        match self.state {
+            State::Start => {
+                let text = self.held.trim_start();
+                let blanks = self.held.len() - text.len();
+                let open = self.config.open.as_str();
+                if !open.is_empty() && text.starts_with(open) {
+                    let length = blanks + open.len();
+                    return self.enter(State::Reasoning, length);
+                }
+                if open.starts_with(text) {
+                    return false;
+                }
+                self.state = if self.config.starts_inside { State::Reasoning } else { State::Content };
+                // An answer without reasoning keeps its blanks.
+                self.skips_blanks = self.config.starts_inside;
+                true
+            }
+            State::Reasoning => {
+                let close = self.config.close.clone();
+                let found = if close.is_empty() { None } else { self.held.find(close.as_str()) };
+                if let Some(at) = found {
+                    let text = String::from(self.held[..at].trim_end());
+                    self.reason(&text, delta);
+                    return self.enter(State::Content, at + close.len());
+                }
+                // Blanks before the tag are left out, so they wait too.
+                let known = self.held.len() - partial_tag(&self.held, &close);
+                let known = self.held[..known].trim_end().len();
+                let text: String = self.held.drain(..known).collect();
+                self.reason(&text, delta);
+                false
+            }
+            State::Content => {
+                if self.skips_blanks {
+                    let blanks = self.held.len() - self.held.trim_start().len();
+                    self.held.drain(..blanks);
+                    if self.held.is_empty() {
+                        return false;
+                    }
+                }
+                let open = self.config.open.clone();
+                let is_watching = self.config.is_interleaved && !open.is_empty();
+                if is_watching {
+                    if let Some(at) = self.held.find(open.as_str()) {
+                        delta.content.push_str(&self.held[..at]);
+                        return self.enter(State::Reasoning, at + open.len());
+                    }
+                }
+                let waiting = if is_watching { partial_tag(&self.held, &open) } else { 0 };
+                let known = self.held.len() - waiting;
+                if known > 0 {
+                    self.skips_blanks = false;
+                }
+                let text: String = self.held.drain(..known).collect();
+                delta.content.push_str(&text);
+                false
+            }
+        }
+    }
+}

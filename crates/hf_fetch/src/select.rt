@@ -1,0 +1,341 @@
+//! Which files of a repo to download.
+
+use crate::sanitize::{is_safe_path_segment, shard_index_valid};
+use crate::spec::HfSpec;
+
+/// A file as Hugging Face lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepoFile {
+    /// Relative to the repo, and not checked yet. `select_files` returns only paths of safe segments.
+    pub path: String,
+    pub size: u64,
+    /// The content's SHA-256 for a file in LFS, which any large file is, and otherwise its git hash.
+    pub etag: String,
+}
+
+/// What to look for if the user names no quant, best first.
+const DEFAULT_TAGS: [&str; 4] = ["Q4_K_M", "UD-Q4_K_XL", "Q4_K", "Q8_0"];
+/// GGUF files that aren't a model by themselves.
+const NOT_MODELS: [&str; 3] = ["mmproj", "imatrix", "mtp-"];
+
+/// Whether each part of a path between slashes is a safe segment.
+pub fn is_safe_relative_path(path: &str) -> bool {
+    path.split('/').all(|it| is_safe_path_segment(it.as_bytes()))
+}
+
+// ---- Shards
+
+/// Splits `NAME-00002-of-00003` into its name and `(2, 3)`.
+fn shard(stem: &str) -> Option<(&str, usize, usize)> {
+    let number = |digits: &str| {
+        let is_number = digits.len() == 5 && digits.bytes().all(|it| it.is_ascii_digit());
+        if is_number { digits.parse::<usize>().ok() } else { None }
+    };
+    let (rest, total) = stem.rsplit_once("-of-")?;
+    let (name, index) = rest.rsplit_once('-')?;
+    Some((name, number(index)?, number(total)?))
+}
+
+/// The files of one model. A model in one file has a `total` of 1.
+struct Group<'a> {
+    name: &'a str,
+    total: usize,
+    shards: Vec<(usize, &'a RepoFile)>,
+}
+
+impl Group<'_> {
+    /// The files in the order of their numbers, if each number is there once.
+    fn complete(mut self) -> Result<Vec<RepoFile>, String> {
+        self.shards.sort_by_key(|it| it.0);
+        for index in 1..=self.total {
+            let count = self.shards.iter().filter(|it| it.0 == index).count();
+            if count != 1 {
+                return Err(format!("`{}` has {count} files for shard {index} of {}", self.name, self.total));
+            }
+        }
+        Ok(self.shards.iter().map(|it| it.1.clone()).collect())
+    }
+}
+
+/// The models of a listing, sorted so that its order doesn't matter.
+fn groups(files: &[RepoFile]) -> Vec<Group<'_>> {
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for file in files {
+        let Some(stem) = file.path.strip_suffix(".gguf") else {
+            continue;
+        };
+        let base = stem.rsplit('/').next().unwrap_or(stem).to_ascii_lowercase();
+        if NOT_MODELS.iter().any(|it| base.contains(*it)) {
+            continue;
+        }
+        let (name, index, total) = shard(stem).unwrap_or((stem, 1, 1));
+        if !shard_index_valid(index, total) {
+            continue;
+        }
+        match groups.iter_mut().find(|it| it.name == name && it.total == total) {
+            Some(group) => group.shards.push((index, file)),
+            None => groups.push(Group { name, total, shards: vec![(index, file)] }),
+        }
+    }
+    groups.sort_by(|a, b| a.name.cmp(b.name).then(a.total.cmp(&b.total)));
+    groups
+}
+
+// ---- Quants
+
+/// How well a name fits a quant tag, if it does. A tag has to be a whole word, so `Q4_K` isn't in `Q4_K_M`, and
+/// `Q4_K_M` isn't in `IQ4_K_M`. Upper and lower case are the same.
+fn rank(name: &str, tag: &str) -> Option<usize> {
+    let (name, tag) = (name.to_ascii_lowercase(), tag.to_ascii_lowercase());
+    let mut best = None;
+    for (at, _) in name.match_indices(tag.as_str()) {
+        let (before, after) = (&name[..at], &name[at + tag.len()..]);
+        let starts = before.is_empty() || before.ends_with(|it: char| "-._/".contains(it));
+        let ends = after.is_empty() || after.starts_with(|it: char| "-./".contains(it));
+        if starts && ends {
+            // Unsloth's dynamic quants are other files than the plain ones, so those come first.
+            let rank = if before.ends_with("ud-") { 1 } else { 0 };
+            best = Some(best.unwrap_or(rank).min(rank));
+        }
+    }
+    best
+}
+
+/// The place of the first of the groups that fit a tag best.
+fn best_group(groups: &[Group<'_>], tag: &str) -> Option<usize> {
+    let ranked = groups.iter().enumerate().filter_map(|(at, it)| rank(it.name, tag).map(|rank| (rank, at)));
+    ranked.min().map(|it| it.1)
+}
+
+/// The model that a spec asks for: one file, or all shards in order. If the spec has no quant and the repo has none of
+/// the default ones, this is the first model by name, as llama.cpp also takes any.
+pub fn select_files(spec: &HfSpec, files: &[RepoFile]) -> Result<Vec<RepoFile>, String> {
+    let repo = format!("{}/{}", spec.owner, spec.repo);
+    let mut groups = groups(files);
+    if groups.is_empty() {
+        return Err(format!("`{repo}` has no GGUF model"));
+    }
+    let place = match &spec.quant_tag {
+        Some(tag) => best_group(&groups, tag).ok_or_else(|| {
+            let names: Vec<&str> = groups.iter().map(|it| it.name).collect();
+            format!("`{repo}` has no `{tag}` model, but has {names:?}")
+        })?,
+        None => DEFAULT_TAGS.iter().find_map(|tag| best_group(&groups, tag)).unwrap_or(0),
+    };
+    let chosen = groups.swap_remove(place).complete().map_err(|error| format!("`{repo}`: {error}"))?;
+    if let Some(file) = chosen.iter().find(|it| !is_safe_relative_path(&it.path)) {
+        return Err(format!("`{repo}` has a file with an unsafe name: {:?}", file.path));
+    }
+    Ok(chosen)
+}
+
+// ---- The listing
+
+/// Reads what `https://huggingface.co/api/models/<owner>/<repo>/tree/<revision>?recursive=true` gives. Folders are
+/// left out.
+pub fn parse_listing(text: &str) -> Result<Vec<RepoFile>, String> {
+    let bad = |what: &str| format!("the repo's listing is malformed: {what}");
+    let mut parser = Parser { bytes: text.as_bytes(), at: 0 };
+    let listing = parser.value(0).and_then(|it| parser.end().map(|_| it)).map_err(|error| bad(&error))?;
+    let Json::List(entries) = listing else {
+        return Err(bad("it isn't an array"));
+    };
+    let mut files = Vec::new();
+    for entry in &entries {
+        if entry.get("type").and_then(Json::text) == Some("directory") {
+            continue;
+        }
+        let path = entry.get("path").and_then(Json::text).ok_or_else(|| bad("a file has no path"))?;
+        let size = entry.get("size").and_then(Json::size).ok_or_else(|| bad("a file has no size"))?;
+        let lfs = entry.get("lfs").and_then(|it| it.get("oid"));
+        let etag = lfs.or_else(|| entry.get("oid")).and_then(Json::text).unwrap_or("");
+        files.push(RepoFile { path: String::from(path), size, etag: String::from(etag) });
+    }
+    Ok(files)
+}
+
+enum Json {
+    /// A null, a boolean or a number that isn't a size, none of which this crate reads.
+    Other,
+    Size(u64),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => members.iter().find(|it| it.0 == key).map(|it| &it.1),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    fn size(&self) -> Option<u64> {
+        match self {
+            Json::Size(size) => Some(*size),
+            _ => None,
+        }
+    }
+}
+
+/// The parser calls itself for each level, so a deeper value is refused before it can fill the stack.
+const DEEPEST: usize = 32;
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&mut self) -> Option<u8> {
+        while matches!(self.bytes.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+        self.bytes.get(self.at).copied()
+    }
+
+    fn end(&mut self) -> Result<(), String> {
+        match self.peek() {
+            None => Ok(()),
+            Some(_) => Err(format!("there is more after byte {}", self.at)),
+        }
+    }
+
+    fn eat(&mut self, wanted: u8) -> bool {
+        let found = self.peek() == Some(wanted);
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    fn expect(&mut self, wanted: u8) -> Result<(), String> {
+        if self.eat(wanted) { Ok(()) } else { Err(format!("`{}` is missing at byte {}", wanted as char, self.at)) }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > DEEPEST {
+            return Err(String::from("it is nested too deeply"));
+        }
+        match self.peek() {
+            Some(b'[') => {
+                self.at += 1;
+                let mut values = Vec::new();
+                if self.eat(b']') {
+                    return Ok(Json::List(values));
+                }
+                loop {
+                    values.push(self.value(depth + 1)?);
+                    if !self.eat(b',') {
+                        break;
+                    }
+                }
+                self.expect(b']')?;
+                Ok(Json::List(values))
+            }
+            Some(b'{') => {
+                self.at += 1;
+                let mut members = Vec::new();
+                if self.eat(b'}') {
+                    return Ok(Json::Object(members));
+                }
+                loop {
+                    self.expect(b'"')?;
+                    let key = self.string()?;
+                    self.expect(b':')?;
+                    members.push((key, self.value(depth + 1)?));
+                    if !self.eat(b',') {
+                        break;
+                    }
+                }
+                self.expect(b'}')?;
+                Ok(Json::Object(members))
+            }
+            Some(b'"') => {
+                self.at += 1;
+                Ok(Json::Text(self.string()?))
+            }
+            Some(_) => self.scalar(),
+            None => Err(String::from("it ends too early")),
+        }
+    }
+
+    fn scalar(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        while matches!(self.bytes.get(self.at), Some(b'0'..=b'9' | b'a'..=b'z' | b'E' | b'+' | b'-' | b'.')) {
+            self.at += 1;
+        }
+        let word = std::str::from_utf8(&self.bytes[start..self.at]).unwrap_or("");
+        if word == "null" || word == "true" || word == "false" {
+            return Ok(Json::Other);
+        }
+        if word.bytes().all(|it| it.is_ascii_digit()) {
+            if let Ok(size) = word.parse::<u64>() {
+                return Ok(Json::Size(size));
+            }
+        }
+        if word.parse::<f64>().is_ok() { Ok(Json::Other) } else { Err(format!("byte {start} starts no value")) }
+    }
+
+    /// The rest of a string whose opening quote has been read.
+    fn string(&mut self) -> Result<String, String> {
+        let mut out = Vec::new();
+        loop {
+            let byte = self.next()?;
+            match byte {
+                b'"' => break,
+                b'\\' => match self.next()? {
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'r' => out.push(b'\r'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'u' => {
+                        let mut buffer = [0; 4];
+                        out.extend_from_slice(self.escaped()?.encode_utf8(&mut buffer).as_bytes());
+                    }
+                    plain @ (b'"' | b'\\' | b'/') => out.push(plain),
+                    _ => return Err(format!("byte {} is a bad escape", self.at - 1)),
+                },
+                0..=31 => return Err(format!("byte {} is a control character", self.at - 1)),
+                _ => out.push(byte),
+            }
+        }
+        String::from_utf8(out).map_err(|_| String::from("a string isn't UTF-8"))
+    }
+
+    fn next(&mut self) -> Result<u8, String> {
+        let byte = self.bytes.get(self.at).copied().ok_or_else(|| String::from("a string has no end"))?;
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn unit(&mut self) -> Result<u32, String> {
+        let mut unit = 0;
+        for _ in 0..4 {
+            let digit = (self.next()? as char).to_digit(16).ok_or_else(|| String::from("a `\\u` has a bad digit"))?;
+            unit = unit * 16 + digit;
+        }
+        Ok(unit)
+    }
+
+    /// The character of a `\u`, which may be a pair of surrogates.
+    fn escaped(&mut self) -> Result<char, String> {
+        let mut code = self.unit()?;
+        if (0xd800..0xdc00).contains(&code) && self.next()? == b'\\' && self.next()? == b'u' {
+            let low = self.unit()?;
+            if (0xdc00..0xe000).contains(&low) {
+                code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00);
+            }
+        }
+        char::from_u32(code).ok_or_else(|| String::from("a `\\u` is half of a pair"))
+    }
+}

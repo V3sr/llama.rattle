@@ -1,0 +1,70 @@
+//! Continuous batching. A ticket cannot address a later occupant of the same slot.
+use crate::batch_slot_valid;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ticket {
+    pub slot: usize,
+    generation: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub ticket: Ticket,
+    pub position: usize,
+    pub kv_row: usize,
+}
+
+pub struct Scheduler {
+    limit: usize,
+    next: usize,
+    active: Vec<Option<(Ticket, usize)>>,
+}
+
+impl Scheduler {
+    pub fn new(np: usize, max_ctx: usize) -> Option<Self> {
+        if !batch_slot_valid(0, np, 0, max_ctx) { return None; }
+        np.checked_mul(max_ctx)?;
+        Some(Self { limit: max_ctx, next: 0, active: vec![None; np] })
+    }
+
+    pub fn admit(&mut self, cached: usize) -> Option<Ticket> {
+        let slot = self.active.iter().position(|x| x.is_none())?;
+        if !batch_slot_valid(slot, self.active.len(), cached, self.limit) { return None; }
+        self.next = self.next.checked_add(1)?;
+        let ticket = Ticket { slot, generation: self.next };
+        self.active[slot] = Some((ticket, cached));
+        Some(ticket)
+    }
+
+    /// Snapshot only. Commit a step after its KV write succeeds.
+    pub fn batch(&self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for &(ticket, position) in self.active.iter().flatten() {
+            if batch_slot_valid(ticket.slot, self.active.len(), position, self.limit) {
+                steps.push(Step { ticket, position, kv_row: ticket.slot * self.limit + position });
+            }
+        }
+        steps
+    }
+
+    pub fn commit(&mut self, step: Step) -> bool {
+        let i = step.ticket.slot;
+        if !batch_slot_valid(i, self.active.len(), step.position, self.limit)
+            || self.active[i] != Some((step.ticket, step.position))
+            || step.kv_row != i * self.limit + step.position {
+            return false;
+        }
+        self.active[i] = Some((step.ticket, step.position + 1));
+        true
+    }
+
+    pub fn release(&mut self, ticket: Ticket) -> bool {
+        if let Some(Some((current, _))) = self.active.get(ticket.slot) {
+            if *current == ticket {
+                self.active[ticket.slot] = None;
+                return true;
+            }
+        }
+        false
+    }
+}

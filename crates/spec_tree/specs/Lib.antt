@@ -1,0 +1,109 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_or, false, length, true, ℕ, ◌+◌, ◌-◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌^◌, ◌/◌
+from native.Bits use test_bit
+from native.List use get_elem?, get_or
+
+-- ---------------------------------------------------------------------------
+-- Trees
+-- ---------------------------------------------------------------------------
+
+-- A tree of 1 to 64 nodes in topological order: node 0 is the root, and each
+-- other node comes after its parent.
+abbrev pub valid_tree : List ℕ → ℕ → Type 0
+valid_tree parents n =
+  (1 ≤ n) × (n ≤ 64) × (n ≤ length parents) × (get_elem? parents 0 ≡ Some 0)
+  × ((i p : ℕ) → 0 < i → i < n → get_elem? parents i ≡ Some p → p < i)
+
+-- The node k steps above i. Above the root is the root.
+abbrev pub up : List ℕ → ℕ → ℕ → ℕ
+up parents zero i = i
+up parents (suc k) i = up parents k (get_or parents i 0)
+
+-- j is i, or is above it.
+abbrev pub ancestor : List ℕ → ℕ → ℕ → Type 0
+ancestor parents j i = (k : ℕ) × (up parents k i ≡ j)
+
+-- Each depth is one more than the parent's.
+abbrev pub depths_follow : List ℕ → List ℕ → ℕ → Type 0
+depths_follow parents depths n =
+  (get_elem? depths 0 ≡ Some 0)
+  × ((i p d : ℕ) → 0 < i → i < n → get_elem? parents i ≡ Some p → get_elem? depths p ≡ Some d →
+      get_elem? depths i ≡ Some (d + 1))
+
+-- Each mask is the parent's, and the node's own bit.
+abbrev pub masks_follow : List ℕ → List ℕ → ℕ → Type 0
+masks_follow parents masks n =
+  (get_elem? masks 0 ≡ Some 1)
+  × ((i p m : ℕ) → 0 < i → i < n → get_elem? parents i ≡ Some p → get_elem? masks p ≡ Some m →
+      get_elem? masks i ≡ Some (bit_or m (2 ^ i)))
+
+-- ---------------------------------------------------------------------------
+-- Paths
+-- ---------------------------------------------------------------------------
+
+-- len nodes that lead down from the root, one edge at a time.
+abbrev pub path_down : List ℕ → ℕ → List ℕ → ℕ → Type 0
+path_down parents n path len =
+  (1 ≤ len) × (len ≤ 64) × (get_elem? path 0 ≡ Some 0)
+  × ((k v : ℕ) → k < len → get_elem? path k ≡ Some v → (v < n) × (k ≤ v))
+  × ((k u v : ℕ) → k + 1 < len → get_elem? path k ≡ Some u → get_elem? path (k + 1) ≡ Some v →
+      (u < v) × (get_elem? parents v ≡ Some u))
+
+-- ---------------------------------------------------------------------------
+-- Heaps
+-- ---------------------------------------------------------------------------
+
+-- No key is larger than the one above it. A place past the end reads as 0,
+-- so it needs no case of its own.
+abbrev pub heap : List ℕ → Type 0
+heap keys = (i : ℕ) → get_or keys i 0 ≤ get_or keys ((i - 1) / 2) 0
+
+abbrev pub all_under : ℕ → List ℕ → Type 0
+all_under top keys = (i : ℕ) → get_or keys i 0 ≤ top
+
+-- A heap but for the key at `at`, which may be too large for its place.
+abbrev pub rising : List ℕ → ℕ → Type 0
+rising keys at =
+  ((i : ℕ) → i ≢ at → get_or keys i 0 ≤ get_or keys ((i - 1) / 2) 0)
+  × ((i : ℕ) → (i - 1) / 2 ≡ at → i ≢ at → get_or keys i 0 ≤ get_or keys ((at - 1) / 2) 0)
+
+-- A heap but for the key at `at`, which may be too small for its place.
+abbrev pub sinking : List ℕ → ℕ → Type 0
+sinking keys at =
+  ((i : ℕ) → (i - 1) / 2 ≢ at → get_or keys i 0 ≤ get_or keys ((i - 1) / 2) 0)
+  × ((i : ℕ) → 0 < at → (i - 1) / 2 ≡ at → get_or keys i 0 ≤ get_or keys ((at - 1) / 2) 0)
+
+-- No node survives more often than its parent, and the root always does.
+abbrev pub survival_falls : List ℕ → List ℕ → ℕ → Type 0
+survival_falls parents survival n =
+  (get_elem? survival 0 ≡ Some (2 ^ 30))
+  × ((i p a b : ℕ) → 0 < i → i < n → get_elem? parents i ≡ Some p → get_elem? survival i ≡ Some a →
+      get_elem? survival p ≡ Some b → a ≤ b)
+
+-- ---------------------------------------------------------------------------
+-- Verification
+-- ---------------------------------------------------------------------------
+
+-- No node before the n-th is a child of `parent` with this token.
+abbrev pub no_child : List ℕ → List ℕ → ℕ → ℕ → ℕ → Type 0
+no_child parents tokens parent token n =
+  (j : ℕ) → 0 < j → j < n → get_elem? parents j ≡ Some parent → get_elem? tokens j ≢ Some token
+
+-- Each node of the path has the token that the target chose after the one before.
+abbrev pub path_follows : List ℕ → List ℕ → List ℕ → ℕ → Type 0
+path_follows tokens target path len =
+  (k u v t : ℕ) → k + 1 < len → get_elem? path k ≡ Some u → get_elem? path (k + 1) ≡ Some v →
+    get_elem? target u ≡ Some t → get_elem? tokens v ≡ Some t
+
+-- The bonus is the target's choice after the last node, and no child has it,
+-- so no longer path follows the target.
+abbrev pub path_ends : List ℕ → List ℕ → List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+path_ends parents tokens target n path len bonus =
+  (u : ℕ) → get_elem? path (len - 1) ≡ Some u →
+    (get_elem? target u ≡ Some bonus) × no_child parents tokens u bonus n
+
+-- The sum of all weights.
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (weight ∷ rest) = weight + total rest

@@ -1,0 +1,465 @@
+//! Tools as OpenAI's API has them: writing them into the system prompt, and
+//! finding the calls in a model's text while it streams in.
+
+#![dialect(Rust)]
+
+use crate::json::Json;
+use crate::think::partial_tag;
+
+const OPEN: &str = "<tool_call>";
+const CLOSE: &str = "</tool_call>";
+const PYTHON_TAG: &str = "<|python_tag|>";
+
+/// A function that the model may call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool {
+    pub name: String,
+    pub description: Option<String>,
+    /// The JSON schema of its arguments.
+    pub parameters: Json,
+}
+
+/// Which tools the model has to call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+/// The prompt that a model was trained on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ToolStyle {
+    /// Qwen 2.5 and 3.
+    Qwen,
+    /// Hermes 2 Pro and 3.
+    Hermes,
+    /// Llama 3.1 and later, which write a call as bare JSON.
+    Llama,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// An object as compact JSON.
+    pub arguments_json: String,
+}
+
+/// Reads the `tools` of a request. Besides OpenAI's two forms this takes
+/// Anthropic's, which has `input_schema`.
+pub fn parse_tools(tools: &Json) -> Result<Vec<Tool>, String> {
+    if *tools == Json::Null {
+        return Ok(Vec::new());
+    }
+    let Some(items) = tools.as_list() else {
+        return Err(String::from("`tools` has to be a list"));
+    };
+    let mut result: Vec<Tool> = Vec::new();
+    for item in items {
+        let function = item.get("function").unwrap_or(item);
+        let Some(name) = function.get("name").and_then(|it| it.as_text()).filter(|it| !it.is_empty()) else {
+            return Err(String::from("a tool has no name"));
+        };
+        if result.iter().any(|it| it.name == name) {
+            return Err(format!("the tool `{name}` is given twice"));
+        }
+        let parameters = match function.get("parameters").or(function.get("input_schema")) {
+            None | Some(Json::Null) => {
+                Json::object(vec![("type", Json::text("object")), ("properties", Json::Object(Vec::new()))])
+            }
+            Some(schema) if schema.as_object().is_some() => schema.clone(),
+            Some(_) => return Err(format!("the parameters of the tool `{name}` aren't a schema")),
+        };
+        let description = function.get("description").and_then(|it| it.as_text()).map(|it| String::from(it));
+        result.push(Tool { name: String::from(name), description, parameters });
+    }
+    Ok(result)
+}
+
+/// Reads the `tool_choice` of a request, in OpenAI's or Anthropic's form.
+pub fn parse_tool_choice(choice: &Json) -> Result<ToolChoice, String> {
+    let kind = choice.as_text().or(choice.get("type").and_then(|it| it.as_text()));
+    match kind {
+        None if *choice == Json::Null => Ok(ToolChoice::Auto),
+        Some("auto") => Ok(ToolChoice::Auto),
+        Some("none") => Ok(ToolChoice::None),
+        Some("required" | "any") => Ok(ToolChoice::Required),
+        Some("function" | "tool") => {
+            let function = choice.get("function").unwrap_or(choice);
+            match function.get("name").and_then(|it| it.as_text()) {
+                Some(name) => Ok(ToolChoice::Function(String::from(name))),
+                None => Err(String::from("`tool_choice` has no name")),
+            }
+        }
+        _ => Err(String::from("`tool_choice` has an unknown type")),
+    }
+}
+
+impl Tool {
+    /// The tool as OpenAI's API has it.
+    pub fn to_json(&self) -> Json {
+        let mut function = vec![("name", Json::text(&self.name))];
+        if let Some(description) = &self.description {
+            function.push(("description", Json::text(description)));
+        }
+        function.push(("parameters", self.parameters.clone()));
+        Json::object(vec![("type", Json::text("function")), ("function", Json::object(function))])
+    }
+}
+
+/// The part of the system prompt that describes the tools. None if there are no
+/// tools or the model shouldn't call any.
+pub fn format_tools(tools: &[Tool], choice: &ToolChoice, style: ToolStyle) -> Result<Option<String>, String> {
+    if let ToolChoice::Function(name) = choice {
+        if !tools.iter().any(|it| it.name == *name) {
+            return Err(format!("`tool_choice` names the tool `{name}`, which isn't given"));
+        }
+    }
+    if *choice == ToolChoice::Required && tools.is_empty() {
+        return Err(String::from("`tool_choice` requires a call, but no tools are given"));
+    }
+    if tools.is_empty() || *choice == ToolChoice::None {
+        return Ok(None);
+    }
+    let lines: Vec<String> = tools.iter().map(|it| it.to_json().spaced()).collect();
+    let mut prompt = match style {
+        ToolStyle::Qwen => format!(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>",
+            lines.join("\n")
+        ),
+        ToolStyle::Hermes => format!(
+            "You are a function calling AI model. You are provided with function signatures within <tools></tools> XML tags. You may call one or more functions to assist with the user query. Don't make assumptions about what values to plug into functions. Here are the available tools: <tools> {} </tools> Use the following pydantic model json schema for each tool call you will make: {{\"properties\": {{\"name\": {{\"title\": \"Name\", \"type\": \"string\"}}, \"arguments\": {{\"title\": \"Arguments\", \"type\": \"object\"}}}}, \"required\": [\"name\", \"arguments\"], \"title\": \"FunctionCall\", \"type\": \"object\"}} For each function call return a json object with function name and arguments within <tool_call></tool_call> XML tags as follows:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-dict>}}\n</tool_call>",
+            lines.join("\n")
+        ),
+        ToolStyle::Llama => format!(
+            "You have access to the following functions. To call a function, please respond with JSON for a function call. Respond in the format {{\"name\": function name, \"parameters\": dictionary of argument name and its value}}. Do not use variables.\n\n{}",
+            lines.join("\n\n")
+        ),
+    };
+    match choice {
+        ToolChoice::Required => prompt.push_str("\n\nYou must call at least one function."),
+        ToolChoice::Function(name) => prompt.push_str(&format!("\n\nYou must call the function `{name}`.")),
+        ToolChoice::Auto | ToolChoice::None => {}
+    }
+    Ok(Some(prompt))
+}
+
+/// The result of a call, as the model reads it.
+pub fn format_tool_result(result: &str, style: ToolStyle) -> String {
+    match style {
+        ToolStyle::Qwen | ToolStyle::Hermes => format!("<tool_response>\n{result}\n</tool_response>"),
+        ToolStyle::Llama => String::from(result),
+    }
+}
+
+impl ToolCall {
+    /// The call as a message has it.
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("id", Json::text(&self.id)),
+            ("type", Json::text("function")),
+            (
+                "function",
+                Json::object(vec![("name", Json::text(&self.name)), ("arguments", Json::text(&self.arguments_json))]),
+            ),
+        ])
+    }
+
+    /// The call as a part of a stream has it, with its place among the calls.
+    pub fn to_delta_json(&self, index: usize) -> Json {
+        let mut members = vec![(String::from("index"), Json::Number(index.to_string()))];
+        if let Json::Object(rest) = self.to_json() {
+            members.extend(rest);
+        }
+        Json::Object(members)
+    }
+
+    /// The call as the model wrote it, for the next prompt.
+    pub fn to_prompt(&self, style: ToolStyle) -> String {
+        let arguments = Json::parse(&self.arguments_json).unwrap_or(Json::Object(Vec::new()));
+        let key = if style == ToolStyle::Llama { "parameters" } else { "arguments" };
+        let call = Json::object(vec![("name", Json::text(&self.name)), (key, arguments)]).spaced();
+        match style {
+            ToolStyle::Qwen | ToolStyle::Hermes => format!("{OPEN}\n{call}\n{CLOSE}"),
+            ToolStyle::Llama => call,
+        }
+    }
+}
+
+/// What new text has brought.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolDelta {
+    pub content: String,
+    pub calls: Vec<ToolCall>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// Only blanks so far, so a call may come without a tag.
+    Start,
+    Content,
+    /// After the opening tag.
+    Tagged,
+    /// Inside of JSON that may be a call without a tag.
+    Bare,
+    /// After a call that had a tag.
+    Called,
+}
+
+/// Finds the end of a list or an object, without reading a byte twice.
+#[derive(Clone, Copy, Default)]
+struct Scanner {
+    at: usize,
+    depth: usize,
+    in_string: bool,
+    is_escaped: bool,
+}
+
+impl Scanner {
+    /// Where the value ends, if it does. The brackets' kinds aren't compared,
+    /// which is left to the JSON parser.
+    fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        while self.at < bytes.len() {
+            let byte = bytes[self.at];
+            self.at += 1;
+            if self.in_string {
+                if self.is_escaped {
+                    self.is_escaped = false;
+                } else if byte == b'\\' {
+                    self.is_escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        return Some(self.at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// Takes the calls out of a stream of text. A call is given once it is whole.
+/// Whatever isn't a valid call stays in the content, so no text is lost.
+pub struct ToolCallStream {
+    names: Vec<String>,
+    seed: u64,
+    count: u64,
+    state: State,
+    held: String,
+    scanner: Scanner,
+}
+
+impl ToolCallStream {
+    /// JSON without a tag is a call only if it names one of these tools. The
+    /// ids of the calls follow from the seed, which should differ between
+    /// requests.
+    pub fn new(tools: &[Tool], seed: u64) -> ToolCallStream {
+        ToolCallStream {
+            names: tools.iter().map(|it| it.name.clone()).collect(),
+            seed,
+            count: 0,
+            state: State::Start,
+            held: String::new(),
+            scanner: Scanner::default(),
+        }
+    }
+
+    /// Whether any call has been found, so that the reason for the end is
+    /// `tool_calls`.
+    pub fn has_calls(&self) -> bool {
+        self.count > 0
+    }
+
+    pub fn push(&mut self, text: &str) -> ToolDelta {
+        self.held.push_str(text);
+        let mut delta = ToolDelta::default();
+        while self.advance(&mut delta) {}
+        delta
+    }
+
+    /// Ends the text. A call that isn't whole becomes content.
+    pub fn finish(&mut self) -> ToolDelta {
+        let mut delta = ToolDelta::default();
+        let held = std::mem::take(&mut self.held);
+        if self.state == State::Tagged {
+            delta.content.push_str(OPEN);
+        }
+        let is_only_blank = held.trim().is_empty();
+        if !(self.has_calls() && is_only_blank && self.state != State::Tagged) {
+            delta.content.push_str(&held);
+        }
+        self.state = State::Content;
+        delta
+    }
+
+    fn enter(&mut self, state: State, length: usize) -> bool {
+        self.state = state;
+        self.scanner = Scanner::default();
+        self.held.drain(..length);
+        true
+    }
+
+    /// Handles the held text up to the next change of state. False if more has
+    /// to come.
+    fn advance(&mut self, delta: &mut ToolDelta) -> bool {
+        let text = self.held.trim_start();
+        let blanks = self.held.len() - text.len();
+        match self.state {
+            State::Start => {
+                if text.starts_with(PYTHON_TAG) {
+                    return self.enter(State::Start, blanks + PYTHON_TAG.len());
+                }
+                // Llama separates calls by semicolons.
+                if self.count > 0 && text.starts_with(';') {
+                    return self.enter(State::Start, blanks + 1);
+                }
+                if text.starts_with(['{', '[']) {
+                    let length = if self.count > 0 { blanks } else { 0 };
+                    return self.enter(State::Bare, length);
+                }
+                if PYTHON_TAG.starts_with(text) {
+                    return false;
+                }
+                self.enter(State::Content, 0)
+            }
+            State::Content => {
+                if let Some(at) = self.held.find(OPEN) {
+                    delta.content.push_str(self.held[..at].trim_end());
+                    return self.enter(State::Tagged, at + OPEN.len());
+                }
+                // Blanks before a tag are left out, so they wait too.
+                let known = self.held.len() - partial_tag(&self.held, OPEN);
+                let known = self.held[..known].trim_end().len();
+                delta.content.push_str(&self.held[..known]);
+                self.held.drain(..known);
+                false
+            }
+            State::Tagged => {
+                if text.is_empty() {
+                    return false;
+                }
+                let is_json = text.starts_with(['{', '[']);
+                let end = if is_json { self.scanner.scan(self.held.as_bytes()) } else { None };
+                if is_json && end.is_none() {
+                    return false;
+                }
+                if let Some(end) = end {
+                    if let Some(calls) = self.read_calls(end, false) {
+                        delta.calls.extend(calls);
+                        return self.enter(State::Called, end);
+                    }
+                }
+                delta.content.push_str(OPEN);
+                self.enter(State::Content, 0)
+            }
+            State::Bare => {
+                let Some(end) = self.scanner.scan(self.held.as_bytes()) else {
+                    // An answer that is some other JSON doesn't wait for its end.
+                    return !may_be_call(text) && self.enter(State::Content, 0);
+                };
+                if let Some(calls) = self.read_calls(end, true) {
+                    delta.calls.extend(calls);
+                    return self.enter(State::Start, end);
+                }
+                self.enter(State::Content, 0)
+            }
+            State::Called => {
+                if text.starts_with(CLOSE) {
+                    return self.enter(State::Called, blanks + CLOSE.len());
+                }
+                if text.starts_with(OPEN) {
+                    return self.enter(State::Tagged, blanks + OPEN.len());
+                }
+                if CLOSE.starts_with(text) || OPEN.starts_with(text) {
+                    return false;
+                }
+                self.enter(State::Content, blanks)
+            }
+        }
+    }
+
+    /// Reads the held text up to `end` as one call or a list of them.
+    fn read_calls(&mut self, end: usize, is_bare: bool) -> Option<Vec<ToolCall>> {
+        let json = Json::parse_lenient(&self.held[..end]).ok()?;
+        let items = match &json {
+            Json::List(items) => items.as_slice(),
+            _ => std::slice::from_ref(&json),
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let mut found = Vec::new();
+        for item in items {
+            let (name, arguments_json) = read_call(item)?;
+            if is_bare && !self.names.contains(&name) {
+                return None;
+            }
+            found.push((name, arguments_json));
+        }
+        let mut calls = Vec::new();
+        for (name, arguments_json) in found {
+            calls.push(ToolCall { id: call_id(self.seed, self.count), name, arguments_json });
+            self.count += 1;
+        }
+        Some(calls)
+    }
+}
+
+/// Whether JSON whose end hasn't come can still be a call, by its first name.
+fn may_be_call(text: &str) -> bool {
+    let text = text.strip_prefix('[').unwrap_or(text).trim_start();
+    let Some(text) = text.strip_prefix('{') else {
+        return text.is_empty();
+    };
+    let text = text.trim_start();
+    ["\"name\"", "\"type\"", "\"id\"", "\"function\"", "\"arguments\"", "\"parameters\""]
+        .iter()
+        .any(|it| it.starts_with(text) || text.starts_with(*it))
+}
+
+/// The name and the arguments of a call.
+fn read_call(item: &Json) -> Option<(String, String)> {
+    let function = match item.get("function") {
+        Some(function) if function.as_object().is_some() => function,
+        _ => item,
+    };
+    let name = function.get("name")?.as_text().filter(|it| !it.is_empty())?;
+    let arguments = match function.get("arguments").or(function.get("parameters")) {
+        None | Some(Json::Null) => Json::Object(Vec::new()),
+        // Some models write the arguments as a string that holds JSON.
+        Some(Json::Text(text)) if text.trim().is_empty() => Json::Object(Vec::new()),
+        Some(Json::Text(text)) => Json::parse_lenient(text).ok()?,
+        Some(arguments) => arguments.clone(),
+    };
+    arguments.as_object()?;
+    Some((String::from(name), arguments.compact()))
+}
+
+/// `call_` and 24 letters and digits, by the SplitMix64 generator.
+fn call_id(seed: u64, index: u64) -> String {
+    const LETTERS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut id = String::from("call_");
+    let mix = |state: u64| {
+        let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    };
+    let mut state = mix(seed).wrapping_add(mix(index.wrapping_add(1)));
+    for _ in 0..24 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        id.push(LETTERS[(mix(state) % 62) as usize] as char);
+    }
+    id
+}

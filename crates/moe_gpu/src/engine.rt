@@ -1,0 +1,65 @@
+//! Routing presets only. Check checkpoint geometry before allocating or launching.
+//! Quantization can be overridden independently for repacked checkpoints.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Format { W4A8, Mxfp4 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Backbone { Attention, GatedAttention, MambaAttention }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Family {
+    Qwen3Moe, Qwen35A3B, Qwen36A3B, Qwen4A3B, NemoChonkNano95B,
+    Cascade3A3B, Mixtral8x7B, Mixtral8x22B, DeepSeekV3, DeepSeekV4,
+    GptOss20B, GptOss120B, Glm4Moe, Glm5Moe,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Activation { SwiGlu, ReluSquared, SoftCappedReluSquared }
+
+impl Activation {
+    pub fn needs_gate(self) -> bool { self == Self::SwiGlu }
+}
+
+#[derive(Clone, Copy)]
+pub struct Profile {
+    pub experts: usize,
+    pub top_k: usize,
+    pub shared: bool,
+    pub sigmoid: bool,
+    pub backbone: Backbone,
+    pub format: Format,
+    pub activation: Activation,
+}
+
+impl Family {
+    pub fn profile(self) -> Profile {
+        use Backbone::*;
+        use Family::*;
+        let (experts, top_k, shared, sigmoid, backbone, format) = match self {
+            Qwen3Moe | Cascade3A3B => (128, 8, false, false, Attention, Format::W4A8),
+            Qwen35A3B | Qwen36A3B => (128, 8, true, false, GatedAttention, Format::W4A8),
+            Qwen4A3B => (256, 8, true, false, GatedAttention, Format::W4A8),
+            NemoChonkNano95B => (512, 10, true, true, MambaAttention, Format::Mxfp4),
+            Mixtral8x7B | Mixtral8x22B => (8, 2, false, false, Attention, Format::W4A8),
+            DeepSeekV3 | DeepSeekV4 | Glm5Moe => (256, 8, true, true, Attention, Format::W4A8),
+            Glm4Moe => (160, 8, true, true, Attention, Format::W4A8),
+            GptOss20B => (32, 4, false, false, Attention, Format::Mxfp4),
+            GptOss120B => (128, 4, false, false, Attention, Format::Mxfp4),
+        };
+        // Weight format alone cannot select the projection layout. Cascade
+        // has only up/down and does not apply NemoChonk's tanh soft cap.
+        let activation = match self {
+            Cascade3A3B => Activation::ReluSquared,
+            NemoChonkNano95B => Activation::SoftCappedReluSquared,
+            _ => Activation::SwiGlu,
+        };
+        Profile { experts, top_k, shared, sigmoid, backbone, format, activation }
+    }
+}
+
+impl Profile {
+    pub fn accepts(&self, experts: usize, top_k: usize, shared: bool) -> bool {
+        experts <= 512 && top_k > 0 && top_k <= 10 && top_k <= experts
+            && self.experts == experts && self.top_k == top_k && self.shared == shared
+    }
+}

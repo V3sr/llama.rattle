@@ -1,0 +1,173 @@
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+
+use crate::lanes::{bytes, half, pairs, signed, small_floats, sums_eight, sums_four};
+
+/// A Q8_0 block: a half-precision scale and 32 signed bytes.
+pub const BLOCK: usize = 34;
+
+/// Matrices up to this size are likely to be in cache, where interleaved rows are fastest. Larger
+/// ones stream from memory, which prefers a single forward walk.
+pub const TILED_BYTES: usize = 8 << 20;
+
+/// Adds the block at `at`, times 32 widened activations, to a row's sums.
+#[inline(always)]
+#[total]
+fn step(row: &[u8], at: usize, lo: i16x16, hi: i16x16, scale: f32x8, lut: &[f32], acc: f32x8) -> f32x8
+    requires { at + 34 ≤ length row.now × length lut.now ≡ 65536 }
+{
+    let l = pairs(bytes(row, at + 2).cast_signed().cast::<i16>(), lo);
+    let h = pairs(bytes(row, at + 18).cast_signed().cast::<i16>(), hi);
+    (small_floats(l + h) * scale).mul_add(f32x8::splat(half(row, at, lut)), acc)
+}
+
+#[inline(always)]
+#[total]
+fn block(row: &[u8], x: &[i8], d: &[f32], i: usize, lut: &[f32], acc: f32x8) -> f32x8
+    requires sizes { specs.row_sizes 34 (length row.now) (length x.now) (length d.now) (length lut.now) }
+    requires inside { i < length d.now }
+{
+    let lo = signed(x, i * 32);
+    let hi = signed(x, i * 32 + 16);
+    step(row, i * 34, lo, hi, f32x8::splat(d[i]), lut, acc)
+}
+
+/// A Q8_0 row times Q8_0 activations: `x` has 32 bytes and `d` one scale for each block.
+#[inline(never)]
+#[total]
+pub fn dot_q8_0_q8_0_fast(row: &[u8], x: &[i8], d: &[f32], lut: &[f32]) -> f32
+    requires { specs.row_sizes 34 (length row.now) (length x.now) (length d.now) (length lut.now) }
+{
+    let n = d.len();
+    let zero = f32x8::splat(0.0);
+    let (mut a, mut b, mut c, mut e) = (zero, zero, zero, zero);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a = block(row, x, d, i, lut, a);
+        b = block(row, x, d, i + 1, lut, b);
+        c = block(row, x, d, i + 2, lut, c);
+        e = block(row, x, d, i + 3, lut, e);
+        i += 4;
+    }
+    while i < n {
+        a = block(row, x, d, i, lut, a);
+        i += 1;
+    }
+    let t = sums_four([a, b, c, e]);
+    t.reduce_sum()
+}
+
+/// Four rows of `stride` bytes at once, two blocks per turn.
+#[inline(never)]
+#[total]
+pub fn gemv_4row_q8_0(tile: &[u8], stride: usize, x: &[i8], d: &[f32], lut: &[f32]) -> f32x4
+    requires rows { length tile.now ≡ 4 * stride }
+    requires sizes { specs.row_sizes 34 stride (length x.now) (length d.now) (length lut.now) }
+{
+    let (r0, t) = tile.split_at(stride);
+    let (r1, t) = t.split_at(stride);
+    let (r2, r3) = t.split_at(stride);
+    let n = d.len();
+    let zero = f32x8::splat(0.0);
+    let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+    let (mut b0, mut b1, mut b2, mut b3) = (zero, zero, zero, zero);
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let (at, from) = (i * 34, i * 32);
+        let (lo, hi) = (signed(x, from), signed(x, from + 16));
+        let scale = f32x8::splat(d[i]);
+        a0 = step(r0, at, lo, hi, scale, lut, a0);
+        a1 = step(r1, at, lo, hi, scale, lut, a1);
+        a2 = step(r2, at, lo, hi, scale, lut, a2);
+        a3 = step(r3, at, lo, hi, scale, lut, a3);
+        let (lo, hi) = (signed(x, from + 32), signed(x, from + 48));
+        let scale = f32x8::splat(d[i + 1]);
+        b0 = step(r0, at + 34, lo, hi, scale, lut, b0);
+        b1 = step(r1, at + 34, lo, hi, scale, lut, b1);
+        b2 = step(r2, at + 34, lo, hi, scale, lut, b2);
+        b3 = step(r3, at + 34, lo, hi, scale, lut, b3);
+        i += 2;
+    }
+    if i < n {
+        a0 = block(r0, x, d, i, lut, a0);
+        a1 = block(r1, x, d, i, lut, a1);
+        a2 = block(r2, x, d, i, lut, a2);
+        a3 = block(r3, x, d, i, lut, a3);
+    }
+    sums_four([a0 + b0, a1 + b1, a2 + b2, a3 + b3])
+}
+
+/// Eight rows of `stride` bytes at once.
+#[inline(never)]
+#[total]
+pub fn gemv_8row_q8_0(tile: &[u8], stride: usize, x: &[i8], d: &[f32], lut: &[f32]) -> f32x8
+    requires rows { length tile.now ≡ 8 * stride }
+    requires sizes { specs.row_sizes 34 stride (length x.now) (length d.now) (length lut.now) }
+{
+    let (r0, t) = tile.split_at(stride);
+    let (r1, t) = t.split_at(stride);
+    let (r2, t) = t.split_at(stride);
+    let (r3, t) = t.split_at(stride);
+    let (r4, t) = t.split_at(stride);
+    let (r5, t) = t.split_at(stride);
+    let (r6, r7) = t.split_at(stride);
+    let n = d.len();
+    let zero = f32x8::splat(0.0);
+    let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+    let (mut a4, mut a5, mut a6, mut a7) = (zero, zero, zero, zero);
+    let mut i = 0usize;
+    while i < n {
+        let (at, from) = (i * 34, i * 32);
+        let (lo, hi) = (signed(x, from), signed(x, from + 16));
+        let scale = f32x8::splat(d[i]);
+        a0 = step(r0, at, lo, hi, scale, lut, a0);
+        a1 = step(r1, at, lo, hi, scale, lut, a1);
+        a2 = step(r2, at, lo, hi, scale, lut, a2);
+        a3 = step(r3, at, lo, hi, scale, lut, a3);
+        a4 = step(r4, at, lo, hi, scale, lut, a4);
+        a5 = step(r5, at, lo, hi, scale, lut, a5);
+        a6 = step(r6, at, lo, hi, scale, lut, a6);
+        a7 = step(r7, at, lo, hi, scale, lut, a7);
+        i += 1;
+    }
+    sums_eight([a0, a1, a2, a3], [a4, a5, a6, a7])
+}
+
+/// A whole Q8_0 matrix times a vector, on this thread. It panics if the sizes disagree.
+pub fn gemv_q8_0_fast(out: &mut [f32], w: &[u8], x: &[i8], d: &[f32], lut: &[f32]) {
+    driver::gemv(out, w, x, d, lut)
+}
+
+mod driver {
+    #![dialect(Rust)]
+    use super::{dot_q8_0_q8_0_fast, gemv_4row_q8_0, gemv_8row_q8_0, BLOCK, TILED_BYTES};
+
+    pub(super) fn gemv(out: &mut [f32], w: &[u8], x: &[i8], d: &[f32], lut: &[f32]) {
+        let stride = d.len() * BLOCK;
+        assert!(lut.len() == 65536 && x.len() == d.len() * 32 && w.len() == out.len() * stride);
+        if stride == 0 {
+            out.fill(0.0);
+            return;
+        }
+        let tiled = w.len() <= TILED_BYTES;
+        let (mut rows, mut done) = (w, 0);
+        while tiled && out.len() - done >= 8 {
+            let (tile, rest) = rows.split_at(8 * stride);
+            gemv_8row_q8_0(tile, stride, x, d, lut).copy_to_slice(&mut out[done..done + 8]);
+            rows = rest;
+            done += 8;
+        }
+        if tiled && out.len() - done >= 4 {
+            let (tile, rest) = rows.split_at(4 * stride);
+            gemv_4row_q8_0(tile, stride, x, d, lut).copy_to_slice(&mut out[done..done + 4]);
+            rows = rest;
+            done += 4;
+        }
+        while done < out.len() {
+            let (row, rest) = rows.split_at(stride);
+            out[done] = dot_q8_0_q8_0_fast(row, x, d, lut);
+            rows = rest;
+            done += 1;
+        }
+    }
+}

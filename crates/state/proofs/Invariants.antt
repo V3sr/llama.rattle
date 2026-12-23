@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.state.crate.given use agreeing_prefix-given, settle_round-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The loop `scan` of agreeing_prefix.
+-- 1: the count stays within cap, which with the exit test gives k ≡ cap.
+-- 2, 3: the two requires, so that each index is inside its slice.
+-- 4: the tokens before k agree, one by one.
+-- The measure is what is left to compare.
+abbrev pub agreeing_prefix {𝓁} : agreeing_prefix-given {𝓁, _}
+agreeing_prefix = record {
+  scan = λ now.
+    (now.k ≤ now.cap) ×
+    (now.cap ≤ length now.draft.now) ×
+    (now.cap ≤ length now.target_argmax.now) ×
+    ((j : ℕ) → j < now.k → get_elem? now.draft.now j ≡ get_elem? now.target_argmax.now j);
+  scan-measure = λ now. now.cap - now.k;
+}
+
+-- The loop `keep` of settle_round: the history is the old one and the picks
+-- kept so far, which are never more than the accepted ones and one.
+abbrev pub settle_round {𝓁} : settle_round-given {𝓁, _}
+settle_round = record {
+  keep = λ now.
+    (now.kept ≤ now.accepted + 1) ×
+    (now.kept ≤ length now.picks.now) ×
+    (now.history.old ≡ now.args.history.old ++ take now.kept now.picks.now);
+}

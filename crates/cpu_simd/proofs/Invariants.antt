@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.cpu_simd.crate.given use
+    q4_avx-dot_q4_0_q8_0_fast-given, q4k_avx-dot_q4_k_q8_k_fast-given,
+    q8_avx-dot_q8_0_q8_0_fast-given, q8_avx-gemv_4row_q8_0-given, q8_avx-gemv_8row_q8_0-given
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌
+
+abbrev pub q8_avx-dot_q8_0_q8_0_fast {𝓁} : q8_avx-dot_q8_0_q8_0_fast-given {𝓁, _}
+q8_avx-dot_q8_0_q8_0_fast = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-i-2 = λ now. now.i ≤ now.n;
+    loop-i-2-measure = λ now. now.n - now.i;
+}
+
+abbrev pub q8_avx-gemv_4row_q8_0 {𝓁} : q8_avx-gemv_4row_q8_0-given {𝓁, _}
+q8_avx-gemv_4row_q8_0 = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub q8_avx-gemv_8row_q8_0 {𝓁} : q8_avx-gemv_8row_q8_0-given {𝓁, _}
+q8_avx-gemv_8row_q8_0 = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub q4_avx-dot_q4_0_q8_0_fast {𝓁} : q4_avx-dot_q4_0_q8_0_fast-given {𝓁, _}
+q4_avx-dot_q4_0_q8_0_fast = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-i-2 = λ now. now.i ≤ now.n;
+    loop-i-2-measure = λ now. now.n - now.i;
+}
+
+abbrev pub q4k_avx-dot_q4_k_q8_k_fast {𝓁} : q4k_avx-dot_q4_k_q8_k_fast-given {𝓁, _}
+q4k_avx-dot_q4_k_q8_k_fast = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+}

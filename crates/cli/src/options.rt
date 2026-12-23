@@ -1,0 +1,96 @@
+//! Command line options.
+
+/// Flags that may have one of these values after them, as newer versions of llama.cpp want for its own.
+const SWITCHES: [&str; 3] = ["-fa", "--flash-attn", "--moe-cache-fit"];
+const SWITCH_VALUES: [&str; 5] = ["on", "off", "auto", "1", "0"];
+
+/// Options as `--name value`, with flags that take no value.
+pub struct Options {
+    values: Vec<(String, String)>,
+}
+
+impl Options {
+    /// `named` lists the options that take a value and `flags` those that don't, so a misspelling is an error.
+    pub fn parse(words: &[String], named: &[&str], flags: &[&str]) -> Result<Options, String> {
+        let mut values = Vec::new();
+        let mut at = 0;
+        while at < words.len() {
+            let word = words[at].as_str();
+            at += 1;
+            if flags.contains(&word) {
+                let value = words.get(at).filter(|it| SWITCHES.contains(&word) && SWITCH_VALUES.contains(&it.as_str()));
+                at += value.is_some() as usize;
+                values.push((String::from(word), value.cloned().unwrap_or_default()));
+            } else if named.contains(&word) {
+                let Some(value) = words.get(at) else {
+                    return Err(format!("`{word}` needs a value"));
+                };
+                values.push((String::from(word), value.clone()));
+                at += 1;
+            } else {
+                return Err(format!("unknown option `{word}`"));
+            }
+        }
+        Ok(Options { values })
+    }
+
+    /// The last value counts.
+    pub fn text(&self, name: &str) -> Option<&str> {
+        self.values.iter().rev().find(|it| it.0 == name).map(|it| it.1.as_str())
+    }
+
+    /// The last value that any of an option's names has.
+    pub fn any(&self, names: &[&str]) -> Option<&str> {
+        self.values.iter().rev().find(|it| names.contains(&it.0.as_str())).map(|it| it.1.as_str())
+    }
+
+    /// Reads such a value. `what` says what it has to be.
+    pub fn parsed<T: std::str::FromStr>(&self, names: &[&str], what: &str) -> Result<Option<T>, String> {
+        match self.any(names) {
+            Some(value) => match value.parse::<T>() {
+                Ok(it) => Ok(Some(it)),
+                Err(_) => Err(format!("`{}` isn't {what}: `{value}`", names[0])),
+            },
+            None => Ok(None),
+        }
+    }
+
+    pub fn required(&self, name: &str) -> Result<&str, String> {
+        self.text(name).ok_or_else(|| format!("`{name}` is required"))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.text(name).is_some()
+    }
+
+    pub fn number(&self, name: &str, default: usize) -> Result<usize, String> {
+        match self.text(name) {
+            Some(value) => value.parse::<usize>().map_err(|_| format!("`{name}` isn't a whole number: `{value}`")),
+            None => Ok(default),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_options() {
+        let words = ["--n", "3", "--json", "--n", "4"].map(|it| String::from(it));
+        let options = Options::parse(&words, &["--n"], &["--json"]).unwrap();
+        assert!(options.number("--n", 0) == Ok(4) && options.has("--json") && !options.has("--m"));
+        // Either name works, and the last one counts.
+        let aliased = Options::parse(&["-n", "1", "--n", "2"].map(|it| String::from(it)), &["-n", "--n"], &[]).unwrap();
+        assert!(aliased.any(&["-n", "--n"]) == Some("2") && aliased.any(&["-x"]).is_none());
+        assert!(aliased.parsed::<u16>(&["-n"], "a port") == Ok(Some(1)));
+        assert!(options.parsed::<u16>(&["--json"], "a port").is_err());
+        assert!(Options::parse(&words, &["--n"], &[]).is_err());
+        // Only such a flag takes a value, and only one that it knows.
+        let switches = ["-fa", "on", "-fa", "--json"].map(|it| String::from(it));
+        assert!(Options::parse(&switches[..2], &[], &["-fa"]).unwrap().text("-fa") == Some("on"));
+        assert!(Options::parse(&switches[2..], &[], &["-fa", "--json"]).unwrap().text("-fa") == Some(""));
+        assert!(Options::parse(&["--json", "on"].map(|it| String::from(it)), &[], &["--json"]).is_err());
+        assert!(Options::parse(&words[..1], &["--n"], &[]).is_err());
+    }
+}

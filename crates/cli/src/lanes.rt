@@ -1,0 +1,324 @@
+//! Several texts at once on one engine.
+//!
+//! An engine has one lane for each text, which is a context of its own over the same weights. Each text is generated on
+//! a thread of its own, which also chooses its tokens and writes them to its client. It asks for one step at a time,
+//! and one thread runs those steps, lane after lane. So every text moves on by a token before any moves on by two, and
+//! a slow client only holds up itself. A long prompt goes in parts, so it doesn't hold up the others either.
+
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+use repl_server::slots::next_turn;
+
+use crate::budget::next_part;
+use crate::engine::{self, Engine, Steps, Timing};
+use crate::sampler::{Chooser, Constraint, Sampling, argmax};
+
+/// How many tokens of a prompt run in one turn.
+pub const PART: usize = 32;
+
+/// Contexts that share a model's weights.
+pub trait Lanes {
+    fn vocab(&self) -> usize;
+
+    /// Runs some tokens in a lane from the position `start` on, whose earlier tokens the lane has. Position 0 starts a
+    /// new text. Afterwards `logits` has those of the last token, if `wants_logits`.
+    fn feed(&mut self, lane: usize, tokens: &[u32], start: usize, wants_logits: bool) -> Result<(), String>;
+
+    fn logits(&self) -> &[f32];
+}
+
+/// What a step gives back.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    Nothing,
+    Likeliest,
+    /// The likeliest token and all logits.
+    Logits,
+}
+
+type Reply = Result<(usize, Vec<f32>), String>;
+
+/// Some tokens for a lane. A lane has at most one of these at a time, since its thread waits for the reply.
+pub struct Step {
+    lane: usize,
+    tokens: Vec<u32>,
+    start: usize,
+    is_prompt: bool,
+    wanted: Wanted,
+    /// For the logits, so that they don't need new memory each time.
+    buffer: Vec<f32>,
+    reply: SyncSender<Reply>,
+}
+
+fn run(lanes: &mut dyn Lanes, step: &mut Step) -> Reply {
+    lanes.feed(step.lane, &step.tokens, step.start, step.wanted != Wanted::Nothing)?;
+    let mut buffer = std::mem::take(&mut step.buffer);
+    let mut best = 0;
+    if step.wanted != Wanted::Nothing {
+        if lanes.logits().is_empty() {
+            return Err(String::from("the engine gave no logits"));
+        }
+        best = argmax(lanes.logits());
+    }
+    if step.wanted == Wanted::Logits {
+        buffer.clear();
+        buffer.extend_from_slice(lanes.logits());
+    }
+    Ok((best, buffer))
+}
+
+/// Runs the steps of `count` lanes in turn until nobody can ask for more. `on_prompt` hears how many tokens of its
+/// prompt a lane has run.
+pub fn schedule(lanes: &mut dyn Lanes, count: usize, steps: &Receiver<Step>, on_prompt: &mut dyn FnMut(usize, usize)) {
+    let mut waiting: Vec<Option<Step>> = (0..count).map(|_| None).collect();
+    let mut waits = vec![false; count];
+    let mut last = count;
+    loop {
+        // Everyone who has asked by now takes part in the next turn.
+        loop {
+            let step = if waits.contains(&true) {
+                match steps.try_recv() {
+                    Ok(step) => step,
+                    Err(_) => break,
+                }
+            } else {
+                match steps.recv() {
+                    Ok(step) => step,
+                    Err(_) => return,
+                }
+            };
+            let lane = step.lane;
+            if lane >= count || waits[lane] {
+                let _ = step.reply.send(Err(format!("the lane {lane} isn't free")));
+                continue;
+            }
+            waiting[lane] = Some(step);
+            waits[lane] = true;
+        }
+
+        let Some(lane) = next_turn(&waits, last) else {
+            continue;
+        };
+        waits[lane] = false;
+        last = lane;
+        let Some(mut step) = waiting[lane].take() else {
+            continue;
+        };
+        let reply = run(lanes, &mut step);
+        if step.is_prompt && reply.is_ok() {
+            on_prompt(lane, step.tokens.len());
+        }
+        let _ = step.reply.send(reply);
+    }
+}
+
+/// One lane as an engine of its own, for the thread that generates in it.
+pub struct LaneEngine {
+    pub lane: usize,
+    pub backend: String,
+    pub vocab: usize,
+    pub context: usize,
+    pub steps: SyncSender<Step>,
+}
+
+struct LaneSteps<'a> {
+    engine: &'a LaneEngine,
+    needs_logits: bool,
+    logits: Vec<f32>,
+}
+
+impl LaneSteps<'_> {
+    fn ask(&mut self, tokens: &[u32], start: usize, is_prompt: bool, wanted: Wanted) -> Result<usize, String> {
+        let gone = || String::from("the engine has stopped");
+        // Its only sender goes with the step. So if that is dropped, this doesn't wait forever.
+        let (reply, answer) = sync_channel(1);
+        let buffer = std::mem::take(&mut self.logits);
+        let step = Step { lane: self.engine.lane, tokens: tokens.to_vec(), start, is_prompt, wanted, buffer, reply };
+        self.engine.steps.send(step).map_err(|_| gone())?;
+        let (best, logits) = answer.recv().map_err(|_| gone())??;
+        self.logits = logits;
+        Ok(best)
+    }
+}
+
+impl Steps for LaneSteps<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize, String> {
+        let (mut done, mut best) = (0, 0);
+        while done < tokens.len() {
+            let end = done + next_part(tokens.len(), done, PART);
+            let wanted = match end == tokens.len() {
+                false => Wanted::Nothing,
+                true if self.needs_logits => Wanted::Logits,
+                true => Wanted::Likeliest,
+            };
+            best = self.ask(&tokens[done..end], done, true, wanted)?;
+            done = end;
+        }
+        Ok(best)
+    }
+
+    fn next(&mut self, token: usize, position: usize, wants_logits: bool) -> Result<usize, String> {
+        let wanted = if wants_logits { Wanted::Logits } else { Wanted::Likeliest };
+        self.ask(&[token as u32], position, false, wanted)
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+}
+
+impl Engine for LaneEngine {
+    fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    fn max_context(&self) -> usize {
+        self.context
+    }
+
+    fn is_speculative(&self) -> bool {
+        false
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        self.generate_sampled(prompt, limit, &Sampling::default(), on_token)
+    }
+
+    fn can_sample(&self) -> bool {
+        true
+    }
+
+    fn generate_sampled(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        self.generate_constrained(prompt, limit, sampling, None, on_token)
+    }
+
+    fn can_constrain(&self) -> bool {
+        true
+    }
+
+    fn generate_constrained(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        constraint: Option<Constraint<'_>>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        engine::check(prompt, limit, sampling, self.vocab, self.context)?;
+        let needs_logits = !sampling.is_greedy() || constraint.is_some();
+        let chooser = needs_logits.then(|| Chooser::new(sampling, constraint, prompt, self.vocab, self.context));
+        let mut steps = LaneSteps { engine: self, needs_logits, logits: Vec::new() };
+        engine::generate(&mut steps, prompt, limit, chooser, on_token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    /// The next token is the sum of all before it, so a lane that saw another's tokens would say something else.
+    struct Sums {
+        held: Vec<Vec<u32>>,
+        logits: Vec<f32>,
+        order: Vec<usize>,
+    }
+
+    const VOCAB: usize = 97;
+
+    impl Lanes for Sums {
+        fn vocab(&self) -> usize {
+            VOCAB
+        }
+
+        fn feed(&mut self, lane: usize, tokens: &[u32], start: usize, wants_logits: bool) -> Result<(), String> {
+            assert!(!tokens.is_empty() && tokens.len() <= PART && start <= self.held[lane].len());
+            self.held[lane].truncate(start);
+            self.held[lane].extend_from_slice(tokens);
+            self.order.push(lane);
+            if wants_logits {
+                self.logits = vec![0.0; VOCAB];
+                self.logits[self.held[lane].iter().sum::<u32>() as usize % VOCAB] = 1.0;
+            }
+            Ok(())
+        }
+
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+    }
+
+    fn expected(prompt: &[u32], limit: usize) -> Vec<u32> {
+        let mut all = prompt.to_vec();
+        for _ in 0..limit {
+            all.push(all.iter().sum::<u32>() % VOCAB as u32);
+        }
+        all.split_off(prompt.len())
+    }
+
+    #[test]
+    fn lanes_keep_to_their_own_texts() {
+        let (steps, asked) = sync_channel(3);
+        let mut lanes = Sums { held: vec![Vec::new(); 3], logits: Vec::new(), order: Vec::new() };
+        let mut filled = [0; 3];
+        thread::scope(|scope| {
+            for lane in 0..3 {
+                let steps = steps.clone();
+                scope.spawn(move || {
+                    let mut engine = LaneEngine { lane, backend: String::from("sums"), vocab: VOCAB, context: 500, steps };
+                    // Twice, since a lane is used again.
+                    for round in 0..2 {
+                        let prompt: Vec<u32> = (0..70 + lane + round).map(|it| (it * (lane + 2)) as u32 % 97).collect();
+                        let mut said = Vec::new();
+                        let on = &mut |id| {
+                            said.push(id);
+                            true
+                        };
+                        // The second time through the logits, of which it may only take the likeliest.
+                        let sampling = Sampling { temperature: round as f32, top_k: 1, ..Sampling::default() };
+                        let timing = engine.generate_sampled(&prompt, 20, &sampling, on).unwrap();
+                        assert!(timing.generated == 20 && said == expected(&prompt, 20), "lane {lane}");
+                    }
+                    assert!(engine.generate(&[97], 1, &mut |_| true).is_err());
+                    assert!(engine.generate(&[1; 500], 1, &mut |_| true).is_err());
+                });
+            }
+            drop(steps);
+            schedule(&mut lanes, 3, &asked, &mut |lane, tokens| filled[lane] += tokens);
+        });
+        assert!(filled == [141, 143, 145]);
+        // Each prompt went in three parts, and then a step for each token but the first.
+        assert!((0..3).all(|lane| lanes.order.iter().filter(|&&it| it == lane).count() == 2 * (3 + 19)));
+    }
+
+    /// With all steps asked for beforehand, the order is exact.
+    #[test]
+    fn everyone_has_a_turn_before_anyone_has_two() {
+        let (steps, asked) = sync_channel(8);
+        let mut answers = Vec::new();
+        for lane in [2, 0, 1, 2, 7] {
+            let (reply, answer) = sync_channel(1);
+            let (tokens, buffer) = (vec![1], Vec::new());
+            steps.send(Step { lane, tokens, start: 0, is_prompt: false, wanted: Wanted::Nothing, buffer, reply }).unwrap();
+            answers.push(answer);
+        }
+        drop(steps);
+        let mut lanes = Sums { held: vec![Vec::new(); 3], logits: Vec::new(), order: Vec::new() };
+        schedule(&mut lanes, 3, &asked, &mut |_, _| {});
+        assert!(lanes.order == [0, 1, 2], "{:?}", lanes.order);
+        // A second step for a lane that already waits, and one for a lane that doesn't exist, are refused.
+        let is_fine: Vec<bool> = answers.iter().map(|it| it.recv().unwrap().is_ok()).collect();
+        assert!(is_fine == [true, true, true, false, false]);
+    }
+}

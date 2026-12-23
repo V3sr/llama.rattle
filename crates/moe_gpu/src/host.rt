@@ -1,0 +1,14 @@
+//! Verified sizes and safe orchestration. The application supplies the device driver.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod budget;
+pub mod cache;
+pub mod dma;
+pub mod engine;
+pub mod scheduler;
+pub mod vocab;
+pub use budget::{batch_slot_valid, moe_cache_fit_slots, slot_page_offset};
+
+#[cfg(test)]
+mod tests;

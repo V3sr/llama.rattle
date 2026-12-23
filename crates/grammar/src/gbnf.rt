@@ -1,0 +1,968 @@
+//! GBNF, the grammar format of `llama.cpp`: a parser, and a matcher that says
+//! which bytes and which tokens may come next.
+//!
+//! A grammar is compiled to a small program over UTF-8 bytes, so a character
+//! that is split between two tokens needs no special case. The matcher keeps
+//! every place that the text so far can lead to, each with its stack of return
+//! addresses, and remembers the sets that it has seen, so that a byte usually
+//! costs one table lookup.
+//!
+//! Every move goes through `mask::advance_grammar_step`, which is proved to
+//! bound the stack and to use up fuel. A place past those limits is given up,
+//! so a grammar can only get stricter by them, and `was_limited` says so.
+
+#![dialect(Rust)]
+
+use crate::mask::{self, StackStep};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The most rules that can be open at once, such as nested JSON lists.
+pub const MAX_STACK: usize = 256;
+/// The most steps that follow one byte.
+const MAX_STEPS: usize = 1 << 16;
+/// The most steps for one mask or one accepted token.
+const MAX_BUDGET: usize = 1 << 20;
+/// The most operations, and the most byte ranges, of a compiled grammar.
+const MAX_OPS: usize = 1 << 18;
+/// The deepest nesting of groups in a grammar's source.
+const MAX_NESTING: usize = 64;
+/// How many sets of places are remembered, and how much they may hold.
+const MAX_SETS: usize = 2048;
+const MAX_WEIGHT: usize = 1 << 21;
+
+// ---------------------------------------------------------------------------
+// Source
+// ---------------------------------------------------------------------------
+
+enum Node {
+    Text(Vec<u8>),
+    /// Sorted ranges of code points that don't touch.
+    Class(Vec<(u32, u32)>),
+    Rule(usize),
+    Sequence(Vec<Node>),
+    Choice(Vec<Node>),
+    Repeat(Box<Node>, usize, Option<usize>),
+}
+
+struct Parser {
+    source: Vec<char>,
+    at: usize,
+    names: BTreeMap<String, usize>,
+    rules: Vec<(String, Option<Node>)>,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+impl Parser {
+    fn fail<T>(&self, what: &str) -> Result<T, String> {
+        let line = 1 + self.source.iter().take(self.at).filter(|c| **c == '\n').count();
+        Err(format!("invalid grammar at line {line}: {what}"))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.source.get(self.at).copied()
+    }
+
+    fn accept(&mut self, c: char) -> bool {
+        let is_next = self.peek() == Some(c);
+        if is_next {
+            self.at += 1;
+        }
+        is_next
+    }
+
+    /// Passes blanks and comments, and also line ends if `lines`.
+    fn space(&mut self, lines: bool) {
+        while let Some(c) = self.peek() {
+            if c == '#' {
+                while self.peek().is_some_and(|c| c != '\n' && c != '\r') {
+                    self.at += 1;
+                }
+            } else if c == ' ' || c == '\t' || (lines && (c == '\n' || c == '\r')) {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn name(&mut self) -> Result<String, String> {
+        let start = self.at;
+        while self.peek().is_some_and(is_word) {
+            self.at += 1;
+        }
+        if self.at == start {
+            return self.fail("expected a rule's name");
+        }
+        Ok(self.source[start..self.at].iter().collect())
+    }
+
+    /// The number of a rule, which may be defined later.
+    fn rule(&mut self, name: String) -> usize {
+        if let Some(index) = self.names.get(&name) {
+            return *index;
+        }
+        let index = self.rules.len();
+        self.names.insert(name.clone(), index);
+        self.rules.push((name, None));
+        index
+    }
+
+    fn file(&mut self) -> Result<(), String> {
+        self.space(true);
+        while self.peek().is_some() {
+            let name = self.name()?;
+            let index = self.rule(name);
+            self.space(false);
+            if !(self.accept(':') && self.accept(':') && self.accept('=')) {
+                return self.fail("expected `::=`");
+            }
+            self.space(true);
+            let body = self.choice(false, 0)?;
+            if !matches!(self.peek(), None | Some('\n' | '\r')) {
+                return self.fail("expected the end of the rule");
+            }
+            if self.rules[index].1.is_some() {
+                return self.fail(&format!("`{}` is defined twice", self.rules[index].0));
+            }
+            self.rules[index].1 = Some(body);
+            self.space(true);
+        }
+        Ok(())
+    }
+
+    fn choice(&mut self, nested: bool, depth: usize) -> Result<Node, String> {
+        if depth > MAX_NESTING {
+            return self.fail("groups nest too deeply");
+        }
+        let mut options = vec![self.sequence(nested, depth)?];
+        while self.accept('|') {
+            self.space(true);
+            options.push(self.sequence(nested, depth)?);
+        }
+        Ok(Node::Choice(options))
+    }
+
+    fn sequence(&mut self, nested: bool, depth: usize) -> Result<Node, String> {
+        let mut items = Vec::new();
+        loop {
+            let item = match self.peek() {
+                Some('"') => self.literal()?,
+                Some('[') => self.class()?,
+                Some('.') => {
+                    self.at += 1;
+                    Node::Class(tidy(vec![(0, 0x10ffff)], false))
+                }
+                Some('(') => {
+                    self.at += 1;
+                    self.space(true);
+                    let inner = self.choice(true, depth + 1)?;
+                    if !self.accept(')') {
+                        return self.fail("expected `)`");
+                    }
+                    inner
+                }
+                Some(c) if is_word(c) => {
+                    let name = self.name()?;
+                    Node::Rule(self.rule(name))
+                }
+                _ => break,
+            };
+            self.space(nested);
+            let item = self.quantified(item, nested)?;
+            items.push(item);
+        }
+        Ok(Node::Sequence(items))
+    }
+
+    fn quantified(&mut self, item: Node, nested: bool) -> Result<Node, String> {
+        let (least, most) = match self.peek() {
+            Some('*') => (0, None),
+            Some('+') => (1, None),
+            Some('?') => (0, Some(1)),
+            Some('{') => {
+                self.at += 1;
+                self.space(nested);
+                let least = self.count()?;
+                self.space(nested);
+                let mut most = Some(least);
+                if self.accept(',') {
+                    self.space(nested);
+                    most = if self.peek() == Some('}') { None } else { Some(self.count()?) };
+                    self.space(nested);
+                }
+                if self.peek() != Some('}') {
+                    return self.fail("expected `}`");
+                }
+                (least, most)
+            }
+            _ => return Ok(item),
+        };
+        self.at += 1;
+        self.space(nested);
+        if most.is_some_and(|most| most < least) {
+            return self.fail("a repetition's limits are the wrong way round");
+        }
+        if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+            return self.fail("two quantifiers in a row, which need a group");
+        }
+        Ok(Node::Repeat(Box::new(item), least, most))
+    }
+
+    fn count(&mut self) -> Result<usize, String> {
+        let mut count = 0usize;
+        let start = self.at;
+        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
+            count = count * 10 + digit as usize;
+            if count > MAX_OPS {
+                return self.fail("a repetition is too long");
+            }
+            self.at += 1;
+        }
+        if self.at == start {
+            return self.fail("expected a number");
+        }
+        Ok(count)
+    }
+
+    fn literal(&mut self) -> Result<Node, String> {
+        self.at += 1;
+        let mut text = String::new();
+        while !self.accept('"') {
+            let code = self.character()?;
+            let Some(c) = char::from_u32(code) else {
+                return self.fail("an escape isn't a character");
+            };
+            text.push(c);
+        }
+        Ok(Node::Text(text.into_bytes()))
+    }
+
+    fn class(&mut self) -> Result<Node, String> {
+        self.at += 1;
+        let is_negated = self.accept('^');
+        let mut ranges = Vec::new();
+        while !self.accept(']') {
+            let low = self.character()?;
+            let mut high = low;
+            if self.peek() == Some('-') && self.source.get(self.at + 1) != Some(&']') {
+                self.at += 1;
+                high = self.character()?;
+            }
+            if high < low {
+                return self.fail("a range is the wrong way round");
+            }
+            ranges.push((low, high));
+        }
+        let ranges = tidy(ranges, is_negated);
+        if ranges.is_empty() {
+            return self.fail("a class has no characters");
+        }
+        Ok(Node::Class(ranges))
+    }
+
+    fn character(&mut self) -> Result<u32, String> {
+        let Some(c) = self.peek() else {
+            return self.fail("a literal or a class has no end");
+        };
+        self.at += 1;
+        if c != '\\' {
+            return Ok(c as u32);
+        }
+        let Some(c) = self.peek() else {
+            return self.fail("a literal or a class has no end");
+        };
+        self.at += 1;
+        match c {
+            'x' => self.hex(2),
+            'u' => self.hex(4),
+            'U' => self.hex(8),
+            'n' => Ok(10),
+            'r' => Ok(13),
+            't' => Ok(9),
+            c if c.is_ascii_punctuation() => Ok(c as u32),
+            _ => self.fail("an unknown escape"),
+        }
+    }
+
+    fn hex(&mut self, digits: usize) -> Result<u32, String> {
+        let mut code = 0u32;
+        for _ in 0..digits {
+            let Some(digit) = self.peek().and_then(|c| c.to_digit(16)) else {
+                return self.fail("expected a hex digit");
+            };
+            self.at += 1;
+            if code > 0x10ffff {
+                return self.fail("an escape isn't a character");
+            }
+            code = code * 16 + digit;
+        }
+        if code > 0x10ffff {
+            return self.fail("an escape isn't a character");
+        }
+        Ok(code)
+    }
+}
+
+/// Sorts and joins ranges, turns them around if `is_negated`, and leaves out
+/// the surrogates, which UTF-8 can't hold.
+fn tidy(mut ranges: Vec<(u32, u32)>, is_negated: bool) -> Vec<(u32, u32)> {
+    ranges.sort();
+    let mut joined: Vec<(u32, u32)> = Vec::new();
+    for (low, high) in ranges {
+        match joined.last_mut() {
+            Some(last) if low <= last.1 + 1 => last.1 = last.1.max(high),
+            _ => joined.push((low, high)),
+        }
+    }
+    if is_negated {
+        let mut rest = Vec::new();
+        let mut next = 0u32;
+        for (low, high) in joined {
+            if next < low {
+                rest.push((next, low - 1));
+            }
+            next = high + 1;
+        }
+        if next <= 0x10ffff {
+            rest.push((next, 0x10ffff));
+        }
+        joined = rest;
+    }
+    let mut result = Vec::new();
+    for (low, high) in joined {
+        if low < 0xd800 {
+            result.push((low, high.min(0xd7ff)));
+        }
+        if high > 0xdfff {
+            result.push((low.max(0xe000), high));
+        }
+    }
+    result
+}
+
+/// Splits a range of code points into sequences of byte ranges, such that a
+/// character is in the range if its bytes are in one of the sequences.
+fn byte_ranges(low: u32, high: u32, out: &mut Vec<Vec<(u8, u8)>>) {
+    let mut work = vec![(low, high)];
+    'next: while let Some((low, high)) = work.pop() {
+        for last in [0x7fu32, 0x7ff, 0xffff] {
+            if low <= last && last < high {
+                work.push((last + 1, high));
+                work.push((low, last));
+                continue 'next;
+            }
+        }
+        if high > 0x7f {
+            for i in 1..4 {
+                let tail = (1u32 << (6 * i)) - 1;
+                if low & !tail != high & !tail {
+                    if low & tail != 0 {
+                        work.push(((low | tail) + 1, high));
+                        work.push((low, low | tail));
+                        continue 'next;
+                    }
+                    if high & tail != tail {
+                        work.push((high & !tail, high));
+                        work.push((low, (high & !tail) - 1));
+                        continue 'next;
+                    }
+                }
+            }
+        }
+        out.push(utf8(low).into_iter().zip(utf8(high)).collect());
+    }
+}
+
+fn utf8(code: u32) -> Vec<u8> {
+    let mut text = String::new();
+    text.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+    text.into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Program
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Op {
+    /// Takes a byte that is in one of these edges, and goes where it says.
+    Match(u32, u32),
+    Jump(u32),
+    Split(u32, u32),
+    /// Enters a rule by its number. Only while compiling.
+    Rule(u32),
+    /// Enters the rule at the first address and comes back to the second.
+    Call(u32, u32),
+    Return,
+    /// The text may end here.
+    Accept,
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    low: u8,
+    high: u8,
+    to: u32,
+}
+
+/// A grammar that has been checked and compiled.
+#[derive(Clone)]
+pub struct Grammar {
+    ops: Vec<Op>,
+    edges: Vec<Edge>,
+}
+
+struct Compiler {
+    ops: Vec<Op>,
+    edges: Vec<Edge>,
+    visits: usize,
+}
+
+const TOO_LARGE: &str = "the grammar is too large";
+
+impl Compiler {
+    fn here(&self) -> u32 {
+        self.ops.len() as u32
+    }
+
+    fn emit(&mut self, op: Op) -> Result<usize, String> {
+        if self.ops.len() >= MAX_OPS || self.edges.len() >= MAX_OPS {
+            return Err(String::from(TOO_LARGE));
+        }
+        self.ops.push(op);
+        Ok(self.ops.len() - 1)
+    }
+
+    /// An operation that takes one byte and then goes to `to`.
+    fn emit_byte(&mut self, (low, high): (u8, u8), to: u32) -> Result<(), String> {
+        let first = self.edges.len() as u32;
+        self.edges.push(Edge { low, high, to });
+        self.emit(Op::Match(first, first + 1))?;
+        Ok(())
+    }
+
+    fn node(&mut self, node: &Node) -> Result<(), String> {
+        // Repeating nothing adds no operation, so visits are counted too.
+        self.visits += 1;
+        if self.visits > 4 * MAX_OPS {
+            return Err(String::from(TOO_LARGE));
+        }
+        match node {
+            Node::Text(bytes) => {
+                for byte in bytes {
+                    let next = self.here() + 1;
+                    self.emit_byte((*byte, *byte), next)?;
+                }
+            }
+            Node::Class(ranges) => self.class(ranges)?,
+            Node::Rule(index) => {
+                self.emit(Op::Rule(*index as u32))?;
+            }
+            Node::Sequence(items) => {
+                for item in items {
+                    self.node(item)?;
+                }
+            }
+            Node::Choice(options) => {
+                let mut ends = Vec::new();
+                for (index, option) in options.iter().enumerate() {
+                    if index + 1 == options.len() {
+                        self.node(option)?;
+                        break;
+                    }
+                    let split = self.emit(Op::Return)?;
+                    self.node(option)?;
+                    ends.push(self.emit(Op::Return)?);
+                    self.ops[split] = Op::Split(split as u32 + 1, self.here());
+                }
+                for end in ends {
+                    self.ops[end] = Op::Jump(self.here());
+                }
+            }
+            Node::Repeat(item, least, most) => {
+                for _ in 0..*least {
+                    self.node(item)?;
+                }
+                let mut splits = Vec::new();
+                match most {
+                    None => {
+                        let split = self.emit(Op::Return)?;
+                        splits.push(split);
+                        self.node(item)?;
+                        self.emit(Op::Jump(split as u32))?;
+                    }
+                    Some(most) => {
+                        for _ in *least..*most {
+                            splits.push(self.emit(Op::Return)?);
+                            self.node(item)?;
+                        }
+                    }
+                }
+                for split in splits {
+                    self.ops[split] = Op::Split(split as u32 + 1, self.here());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One operation for the first byte, then those for the bytes after it.
+    fn class(&mut self, ranges: &[(u32, u32)]) -> Result<(), String> {
+        let mut sequences = Vec::new();
+        for (low, high) in ranges {
+            byte_ranges(*low, *high, &mut sequences);
+        }
+        let first_edge = self.edges.len() as u32;
+        let mut tail = self.here() + 1;
+        let end = tail + sequences.iter().map(|it| it.len() as u32 - 1).sum::<u32>();
+        for sequence in &sequences {
+            let (low, high) = sequence[0];
+            let is_single = sequence.len() == 1;
+            self.edges.push(Edge { low, high, to: if is_single { end } else { tail } });
+            tail += sequence.len() as u32 - 1;
+        }
+        self.emit(Op::Match(first_edge, self.edges.len() as u32))?;
+        for sequence in &sequences {
+            for (index, range) in sequence.iter().enumerate().skip(1) {
+                let next = if index + 1 == sequence.len() { end } else { self.here() + 1 };
+                self.emit_byte(*range, next)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Grammar {
+    /// Parses and checks a grammar, which has to define `root`. Left recursion
+    /// is refused, as it is by `llama.cpp`.
+    pub fn parse(source: &str) -> Result<Grammar, String> {
+        let mut parser =
+            Parser { source: source.chars().collect(), at: 0, names: BTreeMap::new(), rules: Vec::new() };
+        parser.file()?;
+        let Some(root) = parser.names.get("root").copied() else {
+            return Err(String::from("the grammar has no rule `root`"));
+        };
+        let mut compiler = Compiler { ops: Vec::new(), edges: Vec::new(), visits: 0 };
+        compiler.emit(Op::Rule(root as u32))?;
+        compiler.emit(Op::Accept)?;
+        let mut starts = Vec::new();
+        // Which rule each operation belongs to. The first two are the root's caller.
+        let mut owners = vec![parser.rules.len(); 2];
+        for (index, (name, body)) in parser.rules.iter().enumerate() {
+            let Some(body) = body else {
+                return Err(format!("the grammar has no rule `{name}`"));
+            };
+            starts.push(compiler.here());
+            compiler.node(body)?;
+            compiler.emit(Op::Return)?;
+            owners.resize(compiler.ops.len(), index);
+        }
+        let Compiler { mut ops, edges, .. } = compiler;
+        if let Some(rule) = left_recursion(&ops, &starts, &owners) {
+            return Err(format!("the rule `{}` is left recursive", parser.rules[rule].0));
+        }
+        for at in 0..ops.len() {
+            if let Op::Rule(rule) = ops[at] {
+                let mut back = at + 1;
+                while let Op::Jump(to) = ops[back] {
+                    back = to as usize;
+                }
+                let start = starts[rule as usize];
+                // A call that ends its rule needs no return address, so a list
+                // that is written by right recursion can be of any length.
+                ops[at] = if let Op::Return = ops[back] { Op::Jump(start) } else { Op::Call(start, back as u32) };
+            }
+        }
+        Ok(Grammar { ops, edges })
+    }
+}
+
+/// A rule that can come back to itself before it takes a byte, if any.
+fn left_recursion(ops: &[Op], starts: &[u32], owners: &[usize]) -> Option<usize> {
+    let rules = starts.len();
+    let mut is_nullable = vec![false; rules];
+    // The operations to go on at once a rule turns out to match nothing.
+    let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); rules];
+    let mut calls: Vec<Vec<usize>> = vec![Vec::new(); rules];
+    let mut is_reached = vec![false; ops.len()];
+    let mut work: Vec<usize> = starts.iter().map(|it| *it as usize).collect();
+    while let Some(at) = work.pop() {
+        if is_reached[at] {
+            continue;
+        }
+        is_reached[at] = true;
+        match ops[at] {
+            Op::Jump(to) => work.push(to as usize),
+            Op::Split(a, b) => {
+                work.push(a as usize);
+                work.push(b as usize);
+            }
+            Op::Rule(rule) => {
+                calls[owners[at]].push(rule as usize);
+                if is_nullable[rule as usize] {
+                    work.push(at + 1);
+                } else {
+                    waiting[rule as usize].push(at + 1);
+                }
+            }
+            Op::Return => {
+                is_nullable[owners[at]] = true;
+                work.append(&mut waiting[owners[at]]);
+            }
+            Op::Match(..) | Op::Call(..) | Op::Accept => {}
+        }
+    }
+    // A depth first search, where a rule on the current path is open.
+    let mut is_open = vec![false; rules];
+    let mut is_done = vec![false; rules];
+    for start in 0..rules {
+        let mut path = vec![(start, 0usize)];
+        while let Some((rule, next)) = path.pop() {
+            if next == 0 {
+                if is_done[rule] {
+                    continue;
+                }
+                is_open[rule] = true;
+            }
+            match calls[rule].get(next) {
+                Some(callee) if is_open[*callee] => return Some(*callee),
+                Some(callee) => {
+                    path.push((rule, next + 1));
+                    path.push((*callee, 0));
+                }
+                None => {
+                    is_open[rule] = false;
+                    is_done[rule] = true;
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Vocabulary
+// ---------------------------------------------------------------------------
+
+/// The tokens of a model, sorted so that those with a common start are walked
+/// once.
+pub struct Vocabulary {
+    bytes: Vec<u8>,
+    /// Where each token starts in `bytes`, and then where the last one ends.
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    order: Vec<usize>,
+    /// How many bytes each token in `order` has in common with the last one.
+    shared: Vec<usize>,
+}
+
+impl Vocabulary {
+    /// `tokens` has each token's bytes. A control token has to be empty here,
+    /// or its name could be sampled inside a string. `ends` are the tokens
+    /// that end the text.
+    pub fn new(tokens: &[&[u8]], ends: &[usize]) -> Vocabulary {
+        let mut bytes = Vec::new();
+        let mut starts = vec![0usize];
+        for token in tokens {
+            bytes.extend_from_slice(token);
+            starts.push(bytes.len());
+        }
+        let mut order: Vec<usize> =
+            (0..tokens.len()).filter(|id| !tokens[*id].is_empty() && !ends.contains(id)).collect();
+        order.sort_by(|a, b| tokens[*a].cmp(tokens[*b]));
+        let mut shared = Vec::with_capacity(order.len());
+        let mut last: &[u8] = &[];
+        for id in &order {
+            let token = tokens[*id];
+            shared.push(token.iter().zip(last.iter()).take_while(|pair| pair.0 == pair.1).count());
+            last = token;
+        }
+        Vocabulary { bytes, starts, ends: ends.to_vec(), order, shared }
+    }
+
+    pub fn size(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// A token's bytes, which are empty if there is no such token.
+    pub fn bytes(&self, id: usize) -> &[u8] {
+        if !mask::is_valid_token_id(id, self.size()) {
+            return &[];
+        }
+        &self.bytes[self.starts[id]..self.starts[id + 1]]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matcher
+// ---------------------------------------------------------------------------
+
+/// A place in the program, and where to go on when each open rule ends.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    at: u32,
+    stack: Vec<u32>,
+}
+
+/// Follows a text through a grammar.
+pub struct Matcher {
+    grammar: Grammar,
+    /// Each set of places that has been seen. The first is empty, so it is
+    /// where a text goes that doesn't match.
+    sets: Vec<Vec<Place>>,
+    numbers: BTreeMap<Vec<Place>, u32>,
+    /// The set after each byte, in rows of 256.
+    next: Vec<u32>,
+    weight: usize,
+    current: u32,
+    budget: usize,
+    is_limited: bool,
+    allowed: Vec<bool>,
+}
+
+const DEAD: u32 = 0;
+const UNKNOWN: u32 = u32::MAX;
+
+/// The search for the places that can be reached without taking a byte.
+struct Search {
+    fuel: usize,
+    work: Vec<Place>,
+    is_limited: bool,
+}
+
+impl Search {
+    fn go(&mut self, mut place: Place, step: StackStep) {
+        match mask::advance_grammar_step(&mut place.stack, &mut self.fuel, step, MAX_STACK) {
+            Some(at) => {
+                place.at = at;
+                self.work.push(place);
+            }
+            None => self.is_limited = true,
+        }
+    }
+}
+
+impl Matcher {
+    pub fn new(grammar: &Grammar) -> Matcher {
+        let mut matcher = Matcher {
+            grammar: grammar.clone(),
+            sets: Vec::new(),
+            numbers: BTreeMap::new(),
+            next: Vec::new(),
+            weight: 0,
+            current: DEAD,
+            budget: MAX_BUDGET,
+            is_limited: false,
+            allowed: Vec::new(),
+        };
+        matcher.number(Vec::new());
+        let start = matcher.close(vec![Place { at: 0, stack: Vec::new() }]);
+        matcher.current = matcher.number(start);
+        matcher
+    }
+
+    /// Whether the text may end here.
+    pub fn is_complete(&self) -> bool {
+        self.places().iter().any(|it| matches!(self.grammar.ops[it.at as usize], Op::Accept))
+    }
+
+    /// Whether nothing may follow the text.
+    pub fn must_end(&self) -> bool {
+        self.places().iter().all(|it| matches!(self.grammar.ops[it.at as usize], Op::Accept))
+    }
+
+    /// Whether a limit has ever cut off a way to go on.
+    pub fn was_limited(&self) -> bool {
+        self.is_limited
+    }
+
+    /// The bytes that may come next.
+    pub fn allowed_bytes(&self) -> [bool; 256] {
+        let mut allowed = [false; 256];
+        for place in self.places() {
+            for edge in self.edges(place) {
+                for byte in edge.low..=edge.high {
+                    allowed[byte as usize] = true;
+                }
+            }
+        }
+        allowed
+    }
+
+    /// Goes past these bytes. False, with nothing changed, if they don't fit.
+    pub fn accept_bytes(&mut self, bytes: &[u8]) -> bool {
+        self.budget = MAX_BUDGET;
+        let mut path = vec![self.current, self.current];
+        for byte in bytes {
+            let next = self.step(&mut path, *byte);
+            if next == DEAD {
+                self.current = path[0];
+                return false;
+            }
+            path[1] = next;
+        }
+        self.current = path[1];
+        true
+    }
+
+    /// Whether these bytes fit, without going past them.
+    pub fn would_accept(&mut self, bytes: &[u8]) -> bool {
+        self.budget = MAX_BUDGET;
+        let mut path = vec![self.current, self.current];
+        for byte in bytes {
+            path[1] = self.step(&mut path, *byte);
+        }
+        self.current = path[0];
+        path[1] != DEAD
+    }
+
+    /// Goes past a token. A token that ends the text fits if the text may end.
+    pub fn accept_token(&mut self, vocabulary: &Vocabulary, id: usize) -> bool {
+        if vocabulary.ends.contains(&id) {
+            return self.is_complete();
+        }
+        let bytes = vocabulary.bytes(id);
+        !bytes.is_empty() && self.accept_bytes(bytes)
+    }
+
+    /// Says for each token whether it may come next, and counts those that may.
+    pub fn fill_mask(&mut self, vocabulary: &Vocabulary, allowed: &mut Vec<bool>) -> usize {
+        self.budget = MAX_BUDGET;
+        allowed.clear();
+        allowed.resize(vocabulary.size(), false);
+        // The sets after each byte of the last token that was walked, and the
+        // length of its shortest start that doesn't fit.
+        let mut path = vec![self.current];
+        let mut dead_length = usize::MAX;
+        for (id, shared) in vocabulary.order.iter().zip(vocabulary.shared.iter()) {
+            if *shared >= dead_length {
+                continue;
+            }
+            dead_length = usize::MAX;
+            path.truncate(*shared + 1);
+            for (index, byte) in vocabulary.bytes(*id).iter().enumerate().skip(*shared) {
+                let next = self.step(&mut path, *byte);
+                if next == DEAD {
+                    dead_length = index + 1;
+                    break;
+                }
+                path.push(next);
+            }
+            if dead_length == usize::MAX {
+                mask::allow_token(allowed, *id);
+            }
+        }
+        self.current = path[0];
+        if self.is_complete() {
+            for id in &vocabulary.ends {
+                mask::allow_token(allowed, *id);
+            }
+        }
+        mask::mask_allowed_count(allowed)
+    }
+
+    /// Masks the logits of the tokens that don't fit, and gives the first that
+    /// does. None if there is none, and then the logits are unchanged and the
+    /// text should end.
+    pub fn constrain(&mut self, vocabulary: &Vocabulary, logits: &mut [f32]) -> Option<usize> {
+        let mut allowed = std::mem::take(&mut self.allowed);
+        self.fill_mask(vocabulary, &mut allowed);
+        let first = mask::apply_allowed_mask(logits, &allowed);
+        self.allowed = allowed;
+        first
+    }
+
+    fn places(&self) -> &[Place] {
+        &self.sets[self.current as usize]
+    }
+
+    fn edges(&self, place: &Place) -> &[Edge] {
+        match self.grammar.ops[place.at as usize] {
+            Op::Match(first, end) => &self.grammar.edges[first as usize..end as usize],
+            _ => &[],
+        }
+    }
+
+    /// The set after the last one of `path` and a byte. It may forget sets, and
+    /// then gives those of `path` new numbers.
+    fn step(&mut self, path: &mut [u32], byte: u8) -> u32 {
+        if self.sets.len() >= MAX_SETS || self.weight >= MAX_WEIGHT {
+            self.forget(path);
+        }
+        let from = path[path.len() - 1] as usize;
+        let slot = from * 256 + byte as usize;
+        if self.next[slot] != UNKNOWN {
+            return self.next[slot];
+        }
+        let mut work = Vec::new();
+        for place in &self.sets[from] {
+            for edge in self.edges(place) {
+                if edge.low <= byte && byte <= edge.high {
+                    work.push(Place { at: edge.to, stack: place.stack.clone() });
+                }
+            }
+        }
+        let has_full_fuel = self.budget >= MAX_STEPS;
+        let set = self.close(work);
+        let to = self.number(set);
+        if has_full_fuel {
+            self.next[slot] = to;
+        }
+        to
+    }
+
+    fn close(&mut self, work: Vec<Place>) -> Vec<Place> {
+        let fuel = self.budget.min(MAX_STEPS);
+        let mut search = Search { fuel, work, is_limited: false };
+        let mut seen = BTreeSet::new();
+        let mut found = Vec::new();
+        while let Some(place) = search.work.pop() {
+            if !seen.insert(place.clone()) {
+                continue;
+            }
+            match self.grammar.ops[place.at as usize] {
+                Op::Match(..) | Op::Accept => found.push(place),
+                Op::Jump(to) => search.go(place, StackStep::Jump(to)),
+                Op::Split(a, b) => {
+                    search.go(place.clone(), StackStep::Jump(b));
+                    search.go(place, StackStep::Jump(a));
+                }
+                Op::Call(to, back) => search.go(place, StackStep::Call(to, back)),
+                Op::Return => search.go(place, StackStep::Return),
+                // None is left once a grammar is compiled.
+                Op::Rule(_) => {}
+            }
+        }
+        self.budget -= fuel - search.fuel;
+        self.is_limited |= search.is_limited;
+        found.sort();
+        found
+    }
+
+    fn number(&mut self, set: Vec<Place>) -> u32 {
+        if let Some(number) = self.numbers.get(&set) {
+            return *number;
+        }
+        let number = self.sets.len() as u32;
+        self.weight += set.iter().map(|it| it.stack.len() + 4).sum::<usize>();
+        self.sets.push(set.clone());
+        self.numbers.insert(set, number);
+        self.next.resize(self.sets.len() * 256, UNKNOWN);
+        number
+    }
+
+    fn forget(&mut self, path: &mut [u32]) {
+        let kept: Vec<Vec<Place>> = path.iter().map(|it| self.sets[*it as usize].clone()).collect();
+        self.sets.clear();
+        self.numbers.clear();
+        self.next.clear();
+        self.weight = 0;
+        self.number(Vec::new());
+        for (slot, set) in path.iter_mut().zip(kept) {
+            *slot = self.number(set);
+        }
+    }
+}

@@ -1,0 +1,99 @@
+//! Physical slots are stable. A cache hit can refer to an in-flight upload.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Policy { Lru, Lfu }
+
+#[derive(Clone, Copy)]
+struct Entry {
+    page: usize,
+    stamp: usize,
+    uses: usize,
+}
+
+pub struct Cache {
+    entries: Vec<Option<Entry>>,
+    clock: usize,
+    policy: Policy,
+}
+
+impl Cache {
+    pub fn new(slots: usize, policy: Policy) -> Option<Self> {
+        if slots == 0 { return None; }
+        Some(Self { entries: vec![None; slots], clock: 0, policy })
+    }
+
+    pub fn lookup(&self, page: usize) -> Option<usize> {
+        self.entries.iter().position(|v| matches!(v, Some(e) if e.page == page))
+    }
+
+    // Predictions do not count as demand. Prefer free and then unused slots.
+    // LFU resolves ties by recency, LRU ignores frequency.
+    pub(crate) fn place(&mut self, page: usize, demand: bool, protect: &[usize]) -> Option<(usize, bool)> {
+        let hit = self.lookup(page);
+        if let Some(i) = hit {
+            if !demand { return Some((i, true)); }
+        }
+        let slot = if let Some(i) = hit {
+            i
+        } else {
+            self.entries.iter().enumerate()
+                .filter(|(_, entry)| !matches!(entry, Some(e) if protect.contains(&e.page)))
+                .min_by_key(|(_, entry)| match entry {
+                    None => (0usize, 0usize, 0usize),
+                    Some(e) => (1, if self.policy == Policy::Lfu { e.uses } else { 0 }, e.stamp),
+                })?.0
+        };
+        let uses = if hit.is_some() { self.entries[slot].unwrap().uses } else { 0 };
+        self.clock = self.clock.saturating_add(1);
+        self.entries[slot] = Some(Entry {
+            page, stamp: self.clock, uses: uses.saturating_add(demand as usize),
+        });
+        Some((slot, hit.is_some()))
+    }
+}
+
+/// Whole pinned pages only. Explicit limits may lower the automatic budget.
+/// Read MemAvailable after allocating staging and the non-expert weights.
+pub fn host_slots(available: usize, remaining: usize, width: usize, mib: Option<usize>) -> usize {
+    let limit = mib.unwrap_or(15*1024).min(15*1024) << 20;
+    let budget = available.saturating_sub(5 << 30).min(limit);
+    if width == 0 { 0 } else { remaining.min(budget / width) }
+}
+
+/// Exclusive LRU victim cache. A hit always promotes the page to VRAM,
+/// so insertion time is also last use. One spare allows D2H before H2D
+/// on the same stream without clobbering the incoming page.
+pub struct Victims {
+    tags: Vec<Option<(usize,usize)>>,
+    clock: usize,
+}
+
+impl Victims {
+    pub fn new(count: usize) -> Self {
+        Self { tags: vec![None;count], clock: 0 }
+    }
+
+    fn lookup(&self, page: usize) -> Option<usize> {
+        if self.clock == 0 { return None; }
+        self.tags.iter().position(|t| matches!(t,Some((id,_)) if *id == page))
+    }
+
+    pub fn contains(&self, page: usize) -> bool { self.lookup(page).is_some() }
+
+    pub fn exchange(&mut self, page: usize, victim: Option<usize>) -> (Option<usize>,Option<usize>) {
+        if self.tags.len() < 2 { return (None,None); }
+        let src = self.lookup(page);
+        let dst = if let Some(id) = victim {
+            let slot = self.tags.iter().position(|t| t.is_none()).unwrap();
+            self.clock = self.clock.saturating_add(1);
+            self.tags[slot] = Some((id,self.clock));
+            Some(slot)
+        } else { None };
+        if let Some(i) = src {
+            self.tags[i] = None;
+        } else if dst.is_some() && self.tags.iter().all(|t| t.is_some()) {
+            let i = self.tags.iter().enumerate().min_by_key(|(_,t)| t.unwrap().1).unwrap().0;
+            self.tags[i] = None;
+        }
+        (src,dst)
+    }
+}

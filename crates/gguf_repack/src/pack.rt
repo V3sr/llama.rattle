@@ -1,0 +1,143 @@
+//! The engine's 4-bit weights: 16 levels for each 256 weights of a row, `(code + offset) * scale`.
+
+use crate::dequant::{GROUP, Kind, dequantize, f16_to_f32, f32_to_f16, half_at, q4k_parts};
+use crate::index::{pack_tile_index, tile_word};
+
+/// A group's codes, two to a byte and the even column in the low half.
+pub const GROUP_BYTES: usize = 128;
+pub const TILE_ROWS: usize = 8;
+pub const TILE_BYTES: usize = 1024;
+/// A scale and an offset for each row of a tile.
+pub const TILE_SO_BYTES: usize = 32;
+
+/// The largest finite binary16 number.
+const HALF_MAX: f32 = 65504.0;
+
+fn joined(scale: u16, offset: u16) -> u32 {
+    scale as u32 | ((offset as u32) << 16)
+}
+
+/// Finds a group's scale and offset, joined as the engine reads them, and writes its codes. None if a weight isn't
+/// finite, or too large for binary16.
+pub fn quantize_group(weights: &[f32; GROUP], codes: &mut [u8]) -> Option<u32> {
+    let (mut least, mut most) = (weights[0], weights[0]);
+    for &weight in weights {
+        if !weight.is_finite() {
+            return None;
+        }
+        least = least.min(weight);
+        most = most.max(weight);
+    }
+    let span = most - least;
+    if span <= 0.0 {
+        codes.fill(0);
+        let offset = f32_to_f16(least.max(-HALF_MAX).min(HALF_MAX));
+        return Some(joined(f32_to_f16(1.0), offset));
+    }
+
+    // The offset is `least / scale`, so a scale that is too small for `least` would overflow it.
+    let wanted = (span / 15.0).max(1.0 / 16777216.0).max(least.abs() / 60000.0);
+    let mut scale_bits = f32_to_f16(wanted);
+    if f16_to_f32(scale_bits) == 0.0 {
+        scale_bits = 0x0400;
+    }
+    let scale = f16_to_f32(scale_bits);
+    if !scale.is_finite() {
+        return None;
+    }
+    let offset_bits = f32_to_f16((least / scale).max(-HALF_MAX).min(HALF_MAX));
+    let offset = f16_to_f32(offset_bits);
+    for (pair, out) in weights.chunks_exact(2).zip(codes.iter_mut()) {
+        let code = |weight: f32| (weight / scale - offset).round_ties_even().max(0.0).min(15.0) as u8;
+        *out = code(pair[0]) | (code(pair[1]) << 4);
+    }
+    Some(joined(scale_bits, offset_bits))
+}
+
+/// Takes over a Q4_K block's codes as they are, if its 8 parts share one scale and one minimum. That is how a model
+/// that was trained for 256-weight groups is stored, and it saves such a model a second rounding.
+pub fn carry_q4k(block: &[u8], codes: &mut [u8]) -> Option<u32> {
+    let (scales, minimums) = q4k_parts(block);
+    if scales.iter().any(|&it| it != scales[0]) || minimums.iter().any(|&it| it != minimums[0]) {
+        return None;
+    }
+    let scale_bits = f32_to_f16(f16_to_f32(half_at(block, 0)) * scales[0] as f32);
+    let scale = f16_to_f32(scale_bits);
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    let offset = -(f16_to_f32(half_at(block, 2)) * minimums[0] as f32) / scale;
+    if !(offset.abs() <= HALF_MAX) {
+        return None;
+    }
+    // A run of 32 bytes has 32 weights in its low halves and the next 32 in its high ones.
+    for (run, out) in block[16..].chunks_exact(32).zip(codes.chunks_exact_mut(32)) {
+        let (low, high) = out.split_at_mut(16);
+        for ((pair, low), high) in run.chunks_exact(2).zip(low).zip(high) {
+            *low = (pair[0] & 15) | ((pair[1] & 15) << 4);
+            *high = (pair[0] >> 4) | (pair[1] & 0xf0);
+        }
+    }
+    Some(joined(scale_bits, f32_to_f16(offset)))
+}
+
+/// Packs a row: 128 bytes of codes and one scale and offset for each group.
+pub fn pack_row(kind: Kind, source: &[u8], codes: &mut [u8], so: &mut [u32]) -> Option<()> {
+    let mut weights = [0.0; GROUP];
+    let groups = source.chunks_exact(kind.bytes(GROUP)).zip(codes.chunks_exact_mut(GROUP_BYTES)).zip(so);
+    for ((source, codes), so) in groups {
+        let carried = if kind == Kind::Q4K { carry_q4k(source, codes) } else { None };
+        *so = match carried {
+            Some(it) => it,
+            None => {
+                dequantize(kind, source, &mut weights);
+                quantize_group(&weights, codes)?
+            }
+        };
+    }
+    Some(())
+}
+
+/// Packs a row whose weights are already numbers.
+pub fn pack_weights(weights: &[f32], codes: &mut [u8], so: &mut [u32]) -> Option<()> {
+    let mut group = [0.0; GROUP];
+    for ((weights, codes), so) in weights.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP_BYTES)).zip(so) {
+        group.copy_from_slice(weights);
+        *so = quantize_group(&group, codes)?;
+    }
+    Some(())
+}
+
+/// Orders packed rows as the engine's tiles. The rows have to be whole tiles, and every buffer has to fit them.
+///
+/// A warp has 4 lanes for each of 8 rows. A lane's word joins 4 weights in its low halves with the 4 that are 16
+/// columns on in its high ones, and the lane has such a word for each 32 columns.
+pub fn pack_tiles(codes: &[u8], so: &[u32], groups: usize, tiles: &mut [u8], tile_so: &mut [u8]) -> Option<()> {
+    let rows = so.len() / groups / TILE_ROWS;
+    for row in 0..rows {
+        for group in 0..groups {
+            let index = pack_tile_index(row, group, rows, groups)?;
+            let tile = &mut tiles[index * TILE_BYTES..][..TILE_BYTES];
+            let factors = &mut tile_so[index * TILE_SO_BYTES..][..TILE_SO_BYTES];
+            for line in 0..TILE_ROWS {
+                let source = (row * TILE_ROWS + line) * groups + group;
+                factors[line * 4..][..4].copy_from_slice(&so[source].to_le_bytes());
+                let codes = &codes[source * GROUP_BYTES..][..GROUP_BYTES];
+                for word in 0..8 {
+                    for step in 0..4 {
+                        let low = &codes[word * 16 + step * 2..][..2];
+                        let high = &codes[word * 16 + 8 + step * 2..][..2];
+                        let at = tile_word((line * 4 + step) as u8, word as u8) * 4;
+                        tile[at..at + 4].copy_from_slice(&[
+                            (low[0] & 15) | (high[0] << 4),
+                            (low[0] >> 4) | (high[0] & 0xf0),
+                            (low[1] & 15) | (high[1] << 4),
+                            (low[1] >> 4) | (high[1] & 0xf0),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}

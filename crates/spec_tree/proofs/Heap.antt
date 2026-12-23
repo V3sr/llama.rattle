@@ -1,0 +1,282 @@
+-- A binary max-heap in a list. get_or reads 0 past the end, which is under
+-- every key, so no lemma has a case for it.
+from Rattle.spec_tree.specs use all_under, heap, rising, sinking
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, swap_permutes, with_last
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, take, true, ℕ,
+    ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌*◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-eq_default, get_or-set-ne,
+    get_or-set_same, get_or-take, length-append, length-set, length-take, set
+use std.List.Perm
+from std.List use Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+same_place : (i k : ℕ) → (i ≡ k) ⊎ (i ≢ k)
+same_place i k =
+    let cases : (i < k) ⊎ (k ≤ i) = omega in
+    elim cases [
+        inl lt ↦ inr λ e. omega (e, lt)
+      | inr ge ↦
+          let more : (k < i) ⊎ (i ≤ k) = omega in
+          elim more [ inl gt ↦ inr λ e. omega (e, gt) | inr le ↦ inl (omega (ge, le)) ]
+    ]
+
+-- The key that an index read, as get_or has it.
+pub key_at : (keys : List ℕ) (i v : ℕ) → get_elem? keys i ≡ Some v → get_or keys i 0 ≡ v
+key_at keys i v is = grind (get_elem?-eq-get_or keys 0 (at_bound keys i is), is)
+
+-- What two keys that change places leave at each place.
+pub swapped : (keys : List ℕ) (a b x y : ℕ) → a ≢ b → a < length keys → b < length keys →
+    (get_or (set (set keys a y) b x) a 0 ≡ y) × (get_or (set (set keys a y) b x) b 0 ≡ x)
+    × ((i : ℕ) → i ≢ a → i ≢ b → get_or (set (set keys a y) b x) i 0 ≡ get_or keys i 0)
+swapped keys a b x y apart in_a in_b =
+    (get_or-set-ne (set keys a y) b a x 0 (λ e. apart (sym e)) ∙ get_or-set_same keys a y 0 in_a,
+     get_or-set_same (set keys a y) b x 0 (omega (length-set keys a y, in_b)),
+     λ i not_a not_b. get_or-set-ne (set keys a y) b i x 0 (λ e. not_b (sym e)) ∙ get_or-set-ne keys a i y 0 (λ e. not_a (sym e)))
+
+pub swap_under : (keys : List ℕ) (a b x y top : ℕ) → a ≢ b → a < length keys → b < length keys →
+    get_or keys a 0 ≡ x → get_or keys b 0 ≡ y → all_under top keys → all_under top (set (set keys a y) b x)
+swap_under keys a b x y top apart in_a in_b is_x is_y under i =
+    let new = swapped keys a b x y apart in_a in_b in
+    elim (same_place i a) [
+        inl at_a ↦ omega (ap (λ v. get_or (set (set keys a y) b x) v 0) at_a, new.0, is_y, under b)
+      | inr off_a ↦ elim (same_place i b) [
+            inl at_b ↦ omega (ap (λ v. get_or (set (set keys a y) b x) v 0) at_b, new.1, is_x, under a)
+          | inr off_b ↦ omega (new.2 i off_a off_b, under i)
+        ]
+    ]
+
+-- One step up. The key x at `at` is larger than y above it.
+pub rise_step : (keys : List ℕ) (at x y : ℕ) → 0 < at → at < length keys →
+    get_or keys at 0 ≡ x → get_or keys ((at - 1) / 2) 0 ≡ y → y < x → rising keys at →
+    rising (set (set keys at y) ((at - 1) / 2) x) ((at - 1) / 2)
+rise_step keys at x y positive inside is_x is_y larger old =
+    let up = (at - 1) / 2 in
+    let less : up < at = omega (positive) in
+    let new = swapped keys at up x y (λ e. omega (e, less)) inside (omega (less, inside)) in
+    let list = set (set keys at y) up x in
+    (λ i off.
+       elim (same_place i at) [
+           inl here ↦ omega (ap (λ v. get_or list v 0) here, ap (λ v. get_or list ((v - 1) / 2) 0) here, new.0, new.1, larger)
+         | inr off_at ↦
+             let mine : get_or list i 0 ≡ get_or keys i 0 = new.2 i off_at off in
+             elim (same_place ((i - 1) / 2) at) [
+                 inl child ↦ omega (mine, ap (λ v. get_or list v 0) child, new.0, old.1 i child off_at, is_y)
+               | inr other ↦ elim (same_place ((i - 1) / 2) up) [
+                     inl beside ↦ omega (mine, ap (λ v. get_or list v 0) beside, ap (λ v. get_or keys v 0) beside,
+                                         new.1, old.0 i off_at, is_y, larger)
+                   | inr apart ↦ omega (mine, new.2 ((i - 1) / 2) other apart, old.0 i off_at)
+                 ]
+             ]
+       ],
+     λ i beside off.
+       let above : (up ≡ 0) ⊎ (0 < up) = omega in
+       elim above [
+           inl root ↦
+             let top : get_or list ((up - 1) / 2) 0 ≡ x = ap (λ v. get_or list v 0) (omega (root)) ∙ new.1 in
+             elim (same_place i at) [
+                 inl here ↦ omega (ap (λ v. get_or list v 0) here, new.0, top, larger)
+               | inr off_at ↦ omega (new.2 i off_at off, old.0 i off_at, ap (λ v. get_or keys v 0) beside, is_y, top, larger)
+             ]
+         | inr deep ↦
+             let high : get_or list ((up - 1) / 2) 0 ≡ get_or keys ((up - 1) / 2) 0 =
+               new.2 ((up - 1) / 2) (λ e. omega (e, less, deep)) (λ e. omega (e, deep)) in
+             let order : y ≤ get_or keys ((up - 1) / 2) 0 = omega (old.0 up (λ e. omega (e, less)), is_y) in
+             elim (same_place i at) [
+                 inl here ↦ omega (ap (λ v. get_or list v 0) here, new.0, high, order)
+               | inr off_at ↦ omega (new.2 i off_at off, old.0 i off_at, ap (λ v. get_or keys v 0) beside, is_y, high, order)
+             ]
+       ])
+
+-- A key that is not larger than the one above it is in its place.
+pub rise_done : (keys : List ℕ) (at : ℕ) → get_or keys at 0 ≤ get_or keys ((at - 1) / 2) 0 → rising keys at → heap keys
+rise_done keys at small old i =
+    elim (same_place i at) [
+        inl here ↦ omega (ap (λ v. get_or keys v 0) here, ap (λ v. get_or keys ((v - 1) / 2) 0) here, small)
+      | inr off ↦ old.0 i off
+    ]
+
+pub rise_root : (keys : List ℕ) → rising keys 0 → heap keys
+rise_root keys old = rise_done keys 0 (omega (ap (λ v. get_or keys v 0) (zero_up 0 refl))) old
+  where
+    zero_up : (at : ℕ) → at ≡ 0 → (at - 1) / 2 ≡ at
+    zero_up at is = omega (is)
+
+-- One step down. The key x at `at` is less than y, the larger child's.
+pub sink_step : (keys : List ℕ) (at child x y : ℕ) → child < length keys → (child - 1) / 2 ≡ at → at < child →
+    get_or keys at 0 ≡ x → get_or keys child 0 ≡ y → x < y →
+    ((i : ℕ) → (i - 1) / 2 ≡ at → i ≢ at → get_or keys i 0 ≤ y) → sinking keys at →
+    sinking (set (set keys at y) child x) child
+sink_step keys at child x y inside above less is_x is_y smaller best old =
+    let new = swapped keys at child x y (λ e. omega (e, less)) (omega (less, inside)) inside in
+    let list = set (set keys at y) child x in
+    (λ i off.
+       elim (same_place i child) [
+           inl here ↦ omega (ap (λ v. get_or list v 0) here,
+                             ap (λ v. get_or list v 0) (ap (λ v. (v - 1) / 2) here ∙ above), new.0, new.1, smaller)
+         | inr off_child ↦ elim (same_place i at) [
+               inl here ↦
+                 let mine : get_or list i 0 ≡ y = ap (λ v. get_or list v 0) here ∙ new.0 in
+                 let root : (at ≡ 0) ⊎ (0 < at) = omega in
+                 elim root [
+                     inl zero_at ↦ omega (mine, ap (λ v. get_or list v 0) (root_up i at here zero_at), new.0)
+                   | inr deep ↦
+                       let p : (i - 1) / 2 ≡ (at - 1) / 2 = ap (λ v. (v - 1) / 2) here in
+                       omega (mine, ap (λ v. get_or list v 0) p,
+                              new.2 ((at - 1) / 2) (λ e. omega (e, deep)) (λ e. omega (e, deep, less)),
+                              old.1 child deep above, is_y)
+                 ]
+             | inr off_at ↦
+                 let mine : get_or list i 0 ≡ get_or keys i 0 = new.2 i off_at off_child in
+                 elim (same_place ((i - 1) / 2) at) [
+                     inl beside ↦ omega (mine, ap (λ v. get_or list v 0) beside, new.0, best i beside off_at)
+                   | inr other ↦ omega (mine, new.2 ((i - 1) / 2) other off, old.0 i other)
+                 ]
+           ]
+       ],
+     λ i deep under.
+       let off_child : i ≢ child = λ e. omega (e, under, deep) in
+       let off_at : i ≢ at = λ e. omega (e, under, less) in
+       omega (new.2 i off_at off_child, ap (λ v. get_or list v 0) above, new.0,
+              old.0 i (λ e. omega (e, under, less)), ap (λ v. get_or keys v 0) under, is_y))
+  where
+    root_up : (i at : ℕ) → i ≡ at → at ≡ 0 → (i - 1) / 2 ≡ at
+    root_up i at here is = omega (here, is)
+
+-- A key that is not less than its children is in its place.
+pub sink_done : (keys : List ℕ) (at : ℕ) →
+    ((i : ℕ) → (i - 1) / 2 ≡ at → i ≢ at → get_or keys i 0 ≤ get_or keys at 0) → sinking keys at → heap keys
+sink_done keys at best old i =
+    elim (same_place ((i - 1) / 2) at) [
+        inl child ↦ elim (same_place i at) [
+            inl here ↦ omega (ap (λ v. get_or keys v 0) here, ap (λ v. get_or keys v 0) child)
+          | inr off ↦ omega (best i child off, ap (λ v. get_or keys v 0) child)
+        ]
+      | inr other ↦ old.0 i other
+    ]
+
+-- Theorem heap_top: nothing in a heap is larger than its first key.
+top_by : (fuel : ℕ) (keys : List ℕ) (i : ℕ) → heap keys → i < fuel → get_or keys i 0 ≤ get_or keys 0 0
+top_by zero keys i order small = absurd (omega only small)
+top_by (suc fuel) keys zero order small = omega
+top_by (suc fuel) keys (suc i) order small =
+    let up = (suc i - 1) / 2 in
+    omega (order (suc i), top_by fuel keys up order (omega (small)))
+
+pub heap_top : (keys : List ℕ) → heap keys → all_under (get_or keys 0 0) keys
+heap_top keys order i = top_by (suc i) keys i order omega
+
+-- A new last key may only be too large for its place.
+pub push_rising : (keys : List ℕ) (key : ℕ) → heap keys → rising (keys ++ [ key ]) (length (keys ++ [ key ]) - 1)
+push_rising keys key order =
+    let n = length keys in
+    let at_end : length (keys ++ [ key ]) - 1 ≡ n = omega (length-append keys [ key ]) in
+    let front : (i : ℕ) → i < n → get_or (keys ++ [ key ]) i 0 ≡ get_or keys i 0 =
+      λ i early. get_or-append keys [ key ] 0 i early in
+    let past : (i : ℕ) → n < i → get_or (keys ++ [ key ]) i 0 ≡ 0 =
+      λ i late. get_or-eq_default (keys ++ [ key ]) 0 (omega (length-append keys [ key ], late)) in
+    (λ i off.
+       let cases : (i < n) ⊎ (n ≤ i) = omega in
+       elim cases [
+           inl early ↦ omega (front i early, front ((i - 1) / 2) (omega (early)), order i)
+         | inr late ↦
+             let more : n < i = bigger i n late (λ e. off (e ∙ sym at_end)) in
+             omega (past i more)
+       ],
+     λ i child off.
+       omega (past i (omega (at_end, child, bigger_child i (length (keys ++ [ key ]) - 1) child off))))
+  where
+    bigger : (i n : ℕ) → n ≤ i → i ≢ n → n < i
+    bigger i n late off =
+        let cases : (n < i) ⊎ (i ≡ n) = omega in
+        elim cases [ inl more ↦ more | inr same ↦ absurd (off same) ]
+    bigger_child : (i at : ℕ) → (i - 1) / 2 ≡ at → i ≢ at → at < i
+    bigger_child i at child off =
+        let cases : (at < i) ⊎ (i ≡ at) = omega in
+        elim cases [ inl more ↦ more | inr same ↦ absurd (off same) ]
+
+pub push_under : (keys : List ℕ) (key top : ℕ) → all_under top keys → key ≤ top → all_under top (keys ++ [ key ])
+push_under keys key top under small i =
+    let n = length keys in
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+        inl early ↦ omega (get_or-append keys [ key ] 0 i early, under i)
+      | inr late ↦ omega (get_or-append_right keys [ key ] 0 i late, single (i - n))
+    ]
+  where
+    single : (j : ℕ) → get_or [ key ] j 0 ≤ top
+    single zero = small
+    single (suc j) = omega
+
+-- The last key takes the first one's place, and may be too small for it.
+pub cut_same : (keys : List ℕ) (n i : ℕ) → (get_or (take n keys) i 0 ≡ get_or keys i 0) ⊎ (get_or (take n keys) i 0 ≡ 0)
+cut_same keys n i =
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+        inl early ↦ inl (get_or-take n keys i 0 early)
+      | inr late ↦ inr (get_or-eq_default (take n keys) 0 (omega (length-take n keys, late)))
+    ]
+
+past_cut : (keys : List ℕ) (n last i : ℕ) → n ≤ i → get_or (take n (set keys 0 last)) i 0 ≡ 0
+past_cut keys n last i late = get_or-eq_default (take n (set keys 0 last)) 0 (omega (length-take n (set keys 0 last), late))
+
+pub pop_sinking : (keys : List ℕ) (n last : ℕ) → 0 < length keys → heap keys → n + 1 ≡ length keys →
+    sinking (take n (set keys 0 last)) 0
+pop_sinking keys n last some order size =
+    let list = set keys 0 last in
+    (λ i off.
+       let away : i ≢ 0 = λ e. off (omega (e)) in
+       let up : (i - 1) / 2 ≢ 0 = off in
+       let cases : (i < n) ⊎ (n ≤ i) = omega in
+       elim cases [
+           inl early ↦
+             omega (get_or-take n list i 0 early, get_or-take n list ((i - 1) / 2) 0 (omega (early)),
+                    get_or-set-ne keys 0 i last 0 (λ e. away (sym e)),
+                    get_or-set-ne keys 0 ((i - 1) / 2) last 0 (λ e. up (sym e)), order i)
+         | inr late ↦ omega (past_cut keys n last i late)
+       ],
+     λ i never _. absurd (omega only never))
+
+pub pop_under : (keys : List ℕ) (n last top : ℕ) → last ≤ top → 0 < length keys → all_under top keys →
+    all_under top (take n (set keys 0 last))
+pop_under keys n last top small some under i =
+    let list = set keys 0 last in
+    let whole : get_or list i 0 ≤ top =
+      elim (same_place i 0) [
+          inl first ↦ omega (ap (λ v. get_or list v 0) first, get_or-set_same keys 0 last 0 some, small)
+        | inr off ↦ omega (get_or-set-ne keys 0 i last 0 (λ e. off (sym e)), under i)
+      ] in
+    elim (cut_same list n i) [ inl same ↦ omega (same, whole) | inr none ↦ omega (none) ]
+
+last_first : (list : List ℕ) (x : ℕ) → Perm (list ++ [ x ]) (x ∷ list)
+last_first [] _ = Perm.rfl
+last_first (y ∷ rest) x = Perm.trans (Perm.cons y (last_first rest x)) (Perm.swap x y rest)
+
+pub pop_perm : (keys : List ℕ) (n top last : ℕ) → get_elem? keys 0 ≡ Some top → get_elem? keys n ≡ Some last →
+    n + 1 ≡ length keys → Perm (top ∷ take n (set keys 0 last)) keys
+pop_perm [] n top last first end size = absurd (omega only size)
+pop_perm (x ∷ xs) zero top last first end size = short xs (omega (size)) (grind (first))
+  where
+    short : (rest : List ℕ) → length rest ≡ 0 → x ≡ top → Perm (top ∷ []) (x ∷ rest)
+    short [] _ same = subst (λ t. Perm (t ∷ []) (x ∷ [])) same Perm.rfl
+    short (_ ∷ _) never _ = absurd (omega only never)
+pop_perm (x ∷ xs) (suc n) top last first end size =
+    let tail : xs ≡ take n xs ++ [ last ] = with_last xs n (omega (size)) (grind (end)) in
+    let front : x ≡ top = grind (first) in
+    subst (λ t. Perm (t ∷ last ∷ take n xs) (x ∷ xs)) front
+      (Perm.cons x (subst (Perm (last ∷ take n xs)) (sym tail) (Perm.symm (last_first (take n xs) last))))
+
+-- The larger of two children is as large as any child.
+pub best_child : (keys : List ℕ) (at child other : ℕ) →
+    ((child ≡ 2 * at + 1) × (other ≡ 2 * at + 2)) ⊎ ((child ≡ 2 * at + 2) × (other ≡ 2 * at + 1)) →
+    get_or keys other 0 ≤ get_or keys child 0 →
+    (i : ℕ) → (i - 1) / 2 ≡ at → i ≢ at → get_or keys i 0 ≤ get_or keys child 0
+best_child keys at child other way larger i under off =
+    let sides : (i ≡ child) ⊎ ((i ≡ other) ⊎ (i ≡ at)) = omega (under, way) in
+    elim sides [
+        inl same ↦ omega (ap (λ v. get_or keys v 0) same)
+      | inr (inl same) ↦ omega (ap (λ v. get_or keys v 0) same, larger)
+      | inr (inr same) ↦ absurd (off same)
+    ]

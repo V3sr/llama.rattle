@@ -1,0 +1,1254 @@
+{
+  "target": "sm_80",
+  "address_bits": 64,
+  "modules": {
+    "sm86_moe_w4a8.ptx": {
+      "moe_resume": [
+        {
+          "name": "reset",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 0
+        }
+      ],
+      "moe_update_page": [
+        {
+          "name": "table",
+          "type": "unsigned long long*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "page",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 8
+        },
+        {
+          "name": "address",
+          "type": "unsigned long long",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "old",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        }
+      ],
+      "moe_argmax_f32": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "partial",
+          "type": "Best*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "reply",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "width",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "final_pass",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        }
+      ],
+      "moe_topk_route_f32": [
+        {
+          "name": "logits",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "ids",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "weights",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "experts",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "sigmoid",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "bias",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "scale",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 48
+        }
+      ],
+      "moe_expert_w4a8_gemv": [
+        {
+          "name": "slot_ptrs",
+          "type": "const W4* const*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "ids",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "x",
+          "type": "const A8*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "h",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "f",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "experts",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        }
+      ],
+      "moe_superbatch_gemm": [
+        {
+          "name": "page",
+          "type": "const W4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "routes",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "x",
+          "type": "const A8*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "h",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "f",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        }
+      ],
+      "moe_expert_mxfp4_gemv": [
+        {
+          "name": "slot_ptrs",
+          "type": "const unsigned char* const*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "ids",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "cols",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "experts",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "routes",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "down",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "probe",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 68
+        }
+      ],
+      "moe_weighted_scatter_add": [
+        {
+          "name": "hidden",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "routed",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "weights",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "shared",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "h",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        }
+      ],
+      "moe_bind": [
+        {
+          "name": "table",
+          "type": "unsigned long long*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "routes",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "id",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "page",
+          "type": "const void*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "packed",
+          "type": "unsigned long long",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        }
+      ],
+      "moe_dense": [
+        {
+          "name": "matrix",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "y",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "cols",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "mode",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "other",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "kind",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "tile",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "moe_norm": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "norm",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "y",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "cols",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "groups",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        }
+      ],
+      "moe_pack_a8": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "a",
+          "type": "A8*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        }
+      ],
+      "moe_hc": [
+        {
+          "name": "streams",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "x",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "mix",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        }
+      ],
+      "moe_conv": [
+        {
+          "name": "q",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "k",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "v",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "hist",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "positions",
+          "type": "const unsigned short*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "moe_delta": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "alpha",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "beta",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "a",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "dt",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "state",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "gate",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "positions",
+          "type": "const unsigned short*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "moe_attention": [
+        {
+          "name": "q",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "k",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "v",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "history",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "y",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "positions",
+          "type": "const unsigned short*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "capacity",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        }
+      ]
+    }
+  },
+  "sha256": "0732d7d58592f33ceaa822f1e8f6cfaa91c2068425057650cdab953632f3e965",
+  "resources": {
+    "sm_80": {
+      "moe_argmax_f32": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_attention": {
+        "registers": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_bind": {
+        "registers": 9,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_conv": {
+        "registers": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_delta": {
+        "registers": 30,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_dense": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_mxfp4_gemv": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_w4a8_gemv": {
+        "registers": 39,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_hc": {
+        "registers": 20,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_norm": {
+        "registers": 29,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_pack_a8": {
+        "registers": 16,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_resume": {
+        "registers": 8,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_superbatch_gemm": {
+        "registers": 64,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_topk_route_f32": {
+        "registers": 29,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_update_page": {
+        "registers": 10,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_weighted_scatter_add": {
+        "registers": 32,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      }
+    },
+    "sm_86": {
+      "moe_argmax_f32": {
+        "registers": 17,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_attention": {
+        "registers": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_bind": {
+        "registers": 9,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_conv": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_delta": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_dense": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_mxfp4_gemv": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_w4a8_gemv": {
+        "registers": 39,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_hc": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_norm": {
+        "registers": 39,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_pack_a8": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_resume": {
+        "registers": 8,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_superbatch_gemm": {
+        "registers": 64,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_topk_route_f32": {
+        "registers": 30,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_update_page": {
+        "registers": 10,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_weighted_scatter_add": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      }
+    },
+    "sm_89": {
+      "moe_argmax_f32": {
+        "registers": 17,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_attention": {
+        "registers": 26,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_bind": {
+        "registers": 9,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_conv": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_delta": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_dense": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_mxfp4_gemv": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_w4a8_gemv": {
+        "registers": 39,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_hc": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_norm": {
+        "registers": 39,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_pack_a8": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_resume": {
+        "registers": 8,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_superbatch_gemm": {
+        "registers": 64,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_topk_route_f32": {
+        "registers": 30,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_update_page": {
+        "registers": 10,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_weighted_scatter_add": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      }
+    },
+    "sm_90": {
+      "moe_argmax_f32": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_attention": {
+        "registers": 27,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_bind": {
+        "registers": 12,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_conv": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_delta": {
+        "registers": 29,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_dense": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_mxfp4_gemv": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_w4a8_gemv": {
+        "registers": 32,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_hc": {
+        "registers": 21,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_norm": {
+        "registers": 30,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_pack_a8": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_resume": {
+        "registers": 8,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_superbatch_gemm": {
+        "registers": 64,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_topk_route_f32": {
+        "registers": 31,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_update_page": {
+        "registers": 12,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_weighted_scatter_add": {
+        "registers": 32,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      }
+    },
+    "sm_120": {
+      "moe_argmax_f32": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_attention": {
+        "registers": 27,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_bind": {
+        "registers": 12,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_conv": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_delta": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_dense": {
+        "registers": 48,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_mxfp4_gemv": {
+        "registers": 36,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_expert_w4a8_gemv": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_hc": {
+        "registers": 22,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_norm": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_pack_a8": {
+        "registers": 18,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_resume": {
+        "registers": 8,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_superbatch_gemm": {
+        "registers": 62,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_topk_route_f32": {
+        "registers": 33,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_update_page": {
+        "registers": 12,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      },
+      "moe_weighted_scatter_add": {
+        "registers": 40,
+        "stack_bytes": 0,
+        "spill_stores": 0,
+        "spill_loads": 0
+      }
+    }
+  }
+}

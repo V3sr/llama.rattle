@@ -1,0 +1,940 @@
+//! Fail-closed PTX 9.0 lexer & parser for `crates/ptx_verify`.
+//! Rejects any construct outside the audited 53-mnemonic PTX 9.0 subset.
+//! Zero `unsafe`, zero FFI, zero axioms.
+
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Structured verification errors (fail-closed: any error rejects the module/kernel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    InvalidUtf8,
+    BadHeader(String),
+    MalformedSyntax(String),
+    DisallowedOpcode(String),
+    DisallowedSpecialReg(String),
+    PredicatedMemoryOrBarrier(String),
+    IndirectOrUnresolvedBranch(String),
+    DisallowedCall(String),
+    RecursiveCall(String),
+    MissingCertificate(String),
+    ParamCountMismatch { kernel: String, ptx: usize, cert: usize },
+    DivergentBarrier { kernel: String, bar_pc: usize, branch_pc: usize, pred: String },
+    WriteToReadOnlyParam { kernel: String, pc: usize, param_idx: usize },
+    WriteToConstSymbol { kernel: String, pc: usize, sym: String },
+    MisalignedAccess { kernel: String, pc: usize, imm: i64, width: u64 },
+    SharedOutOfBounds { kernel: String, pc: usize, sym: String, offset: i64, width: u64, size: u64 },
+    SharedDataRace { kernel: String, st_pc: usize, ld_pc: usize },
+    CpAsyncProtocolViolation { kernel: String, detail: String },
+    DisallowedAtomic { kernel: String, pc: usize, opcode: String },
+    LaunchResidualViolation { kernel: String, detail: String },
+}
+
+/// A parsed `.param` declaration in a kernel signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxParam {
+    pub ptx_type: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// A parsed `.shared`, `.local`, `.global`, or `.const` memory symbol declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxMemDecl {
+    pub space: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub is_const: bool,
+}
+
+/// A parsed instruction or label inside a PTX `.entry` kernel body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtxStmt {
+    Label(String),
+    Instr(PtxInstr),
+}
+
+/// A single PTX instruction with optional guard predicate and raw operands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxInstr {
+    pub pred: Option<String>,
+    pub pred_neg: bool,
+    pub opcode: String,
+    pub base_op: String,
+    pub operands: String,
+    pub scope_id: usize,
+}
+
+/// A parsed `.entry` kernel from a PTX 9.0 module.
+#[derive(Clone, Debug)]
+pub struct PtxKernel {
+    pub name: String,
+    pub params: Vec<PtxParam>,
+    pub maxntid_x: Option<u64>,
+    pub shared_decls: BTreeMap<String, u64>,
+    pub local_decls: BTreeMap<String, u64>,
+    pub total_static_smem: u64,
+    pub uses_extern_smem: bool,
+    pub stmts: Vec<PtxStmt>,
+}
+
+/// A parsed PTX 9.0 module.
+#[derive(Clone, Debug)]
+pub struct PtxModule {
+    pub version: String,
+    pub target: String,
+    pub address_size: u64,
+    pub has_extern_smem: bool,
+    pub global_decls: BTreeMap<String, PtxMemDecl>,
+    pub funcs: BTreeSet<String>,
+    pub kernels: Vec<PtxKernel>,
+}
+
+/// Exact 53-mnemonic PTX 9.0 opcode whitelist audited across all production modules.
+pub fn is_allowed_base_opcode(base: &str) -> bool {
+    matches!(
+        base,
+        "abs"
+            | "add"
+            | "addc"
+            | "and"
+            | "atom"
+            | "bar"
+            | "bfi"
+            | "bfind"
+            | "bra"
+            | "brev"
+            | "call"
+            | "clz"
+            | "copysign"
+            | "cos"
+            | "cp"
+            | "cvt"
+            | "cvta"
+            | "div"
+            | "dp4a"
+            | "ex2"
+            | "fma"
+            | "ld"
+            | "ldmatrix"
+            | "lg2"
+            | "mad"
+            | "madc"
+            | "max"
+            | "min"
+            | "mma"
+            | "mov"
+            | "mul"
+            | "neg"
+            | "not"
+            | "or"
+            | "popc"
+            | "prmt"
+            | "rcp"
+            | "redux"
+            | "rem"
+            | "ret"
+            | "rsqrt"
+            | "selp"
+            | "setp"
+            | "shfl"
+            | "shl"
+            | "shr"
+            | "sin"
+            | "st"
+            | "sub"
+            | "subc"
+            | "tanh"
+            | "vote"
+            | "xor"
+    )
+}
+
+/// Exact 6-register special-register whitelist.
+pub fn is_allowed_special_reg(reg: &str) -> bool {
+    matches!(
+        reg,
+        "%tid.x" | "%ntid.x" | "%ctaid.x" | "%ctaid.y" | "%nctaid.x" | "%nctaid.y"
+    )
+}
+
+fn is_special_reg_name(reg: &str) -> bool {
+    reg.starts_with("%tid")
+        || reg.starts_with("%ntid")
+        || reg.starts_with("%ctaid")
+        || reg.starts_with("%nctaid")
+        || reg.starts_with("%laneid")
+        || reg.starts_with("%warpid")
+        || reg.starts_with("%nwarpid")
+        || reg.starts_with("%smid")
+        || reg.starts_with("%nsmid")
+        || reg.starts_with("%gridid")
+        || reg.starts_with("%clock")
+        || reg.starts_with("%globaltimer")
+        || reg.starts_with("%pm")
+        || reg.starts_with("%envreg")
+        || reg.starts_with("%total_smem_size")
+        || reg.starts_with("%dynamic_smem_size")
+}
+
+/// Element byte width for a PTX type token (e.g. `.b8` -> 1, `.f32` -> 4, `.u64` -> 8).
+pub fn ptx_type_bytes(ty: &str) -> u64 {
+    let t = ty.trim_start_matches('.');
+    match t {
+        "b8" | "u8" | "s8" | "pred" => 1,
+        "b16" | "u16" | "s16" | "f16" | "bf16" => 2,
+        "b32" | "u32" | "s32" | "f32" | "tf32" => 4,
+        "b64" | "u64" | "s64" | "f64" => 8,
+        "b128" | "v4" => 16,
+        _ => 4,
+    }
+}
+
+/// Byte width of a PTX memory instruction (`ld`, `st`, `atom`, `ldmatrix`, `cp.async`).
+pub fn memory_op_width(opcode: &str, operands: &str) -> u64 {
+    if opcode.starts_with("ldmatrix") {
+        return 16;
+    }
+    if opcode.starts_with("cp.async.ca") || opcode.starts_with("cp.async.cg") {
+        let parts: Vec<&str> = operands.split(',').collect();
+        if let Some(sz_str) = parts.get(2) {
+            if let Ok(sz) = sz_str.trim().parse::<u64>() {
+                return sz;
+            }
+        }
+        return 16;
+    }
+    let mut elem: u64 = 4;
+    let mut vec_mult: u64 = 1;
+    for tok in opcode.split('.') {
+        match tok {
+            "v2" => vec_mult = 2,
+            "v4" => vec_mult = 4,
+            "b8" | "u8" | "s8" => elem = 1,
+            "b16" | "u16" | "s16" | "f16" | "bf16" => elem = 2,
+            "b32" | "u32" | "s32" | "f32" => elem = 4,
+            "b64" | "u64" | "s64" | "f64" => elem = 8,
+            _ => {}
+        }
+    }
+    elem * vec_mult
+}
+
+/// Strips `//` line comments and `/* ... */` block comments from PTX text.
+fn strip_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i: usize = 0;
+    let mut in_str = false;
+    while i < n {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < n {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < n {
+                i += 2;
+            } else {
+                i = n;
+            }
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+/// Parses a `.shared`/`.local`/`.global`/`.const` declaration into `PtxMemDecl`.
+fn parse_mem_decl(stmt: &str) -> Option<PtxMemDecl> {
+    let s = stmt.trim().trim_end_matches(';').trim();
+    let lhs = match s.find('=') {
+        Some(eq) => s[..eq].trim(),
+        None => s,
+    };
+    let tokens: Vec<&str> = lhs.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut idx: usize = 0;
+    if tokens.get(idx) == Some(&".extern") || tokens.get(idx) == Some(&".visible") {
+        idx += 1;
+    }
+    let space = (*tokens.get(idx)?).to_string();
+    if space != ".shared" && space != ".local" && space != ".global" && space != ".const" {
+        return None;
+    }
+    idx += 1;
+    let mut elem_bytes: u64 = 4;
+    let mut name_tok: Option<&str> = None;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == ".align" {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('.') {
+            elem_bytes = ptx_type_bytes(tok);
+            idx += 1;
+            continue;
+        }
+        name_tok = Some(tok);
+        break;
+    }
+    let raw_name = name_tok?;
+    let (name, count) = match raw_name.find('[') {
+        Some(lb) => {
+            let nm = &raw_name[..lb];
+            let rest = &raw_name[lb + 1..];
+            let rb = rest.find(']').unwrap_or(rest.len());
+            let inner = rest[..rb].trim();
+            let cnt = if inner.is_empty() {
+                0
+            } else {
+                inner.parse::<u64>().unwrap_or(0)
+            };
+            (nm.to_string(), cnt)
+        }
+        None => (raw_name.to_string(), 1),
+    };
+    let total_bytes = elem_bytes.checked_mul(count).unwrap_or(0);
+    Some(PtxMemDecl {
+        is_const: space == ".const",
+        space,
+        name,
+        total_bytes,
+    })
+}
+
+/// Parses `.param` list inside `(...)`.
+fn parse_param_list(raw: &str) -> Result<Vec<PtxParam>, VerifyError> {
+    let mut params = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(params);
+    }
+    for part in trimmed.split(',') {
+        let toks: Vec<&str> = part.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        if toks[0] != ".param" {
+            return Err(VerifyError::MalformedSyntax(format!(
+                "expected .param, found `{}`",
+                toks[0]
+            )));
+        }
+        let mut idx: usize = 1;
+        let mut ty = String::from(".b32");
+        let mut name = String::new();
+        while idx < toks.len() {
+            let t = toks[idx];
+            if t == ".align" {
+                idx += 2;
+                continue;
+            }
+            if t.starts_with('.') {
+                ty = t.to_string();
+                idx += 1;
+                continue;
+            }
+            name = t.split('[').next().unwrap_or(t).to_string();
+            break;
+        }
+        if name.is_empty() {
+            return Err(VerifyError::MalformedSyntax(format!(
+                "missing param name in `{}`",
+                part.trim()
+            )));
+        }
+        let bytes = ptx_type_bytes(&ty);
+        params.push(PtxParam { ptx_type: ty, name, bytes });
+    }
+    Ok(params)
+}
+
+/// Finds matching `}` for an opening `{` at `open_idx`.
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut depth: usize = 1;
+    let mut i = open_idx + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds matching `)` for an opening `(` at `open_idx`.
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth: usize = 1;
+    let mut i = open_idx + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts all `%reg` tokens from an operand string and enforces the special-register whitelist.
+pub fn extract_regs_checked(operands: &str) -> Result<Vec<String>, VerifyError> {
+    let mut regs = Vec::new();
+    let bytes = operands.as_bytes();
+    let n = bytes.len();
+    let mut i: usize = 0;
+    while i < n {
+        if bytes[i] == b'%' {
+            let start = i;
+            i += 1;
+            while i < n {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let reg = &operands[start..i];
+            if is_special_reg_name(reg) && !is_allowed_special_reg(reg) {
+                return Err(VerifyError::DisallowedSpecialReg(reg.to_string()));
+            }
+            regs.push(reg.to_string());
+        } else {
+            i += 1;
+        }
+    }
+    Ok(regs)
+}
+
+/// Parses a single kernel body `{ ... }` into statements, shared/local declarations,
+/// and enforces strict fail-closed opcode, predicate, and special-register rules.
+fn parse_kernel_body(
+    kernel_name: &str,
+    body: &str,
+    known_funcs: &BTreeSet<String>,
+) -> Result<(Vec<PtxStmt>, BTreeMap<String, u64>, BTreeMap<String, u64>, u64), VerifyError> {
+    let mut stmts = Vec::new();
+    let mut shared_decls: BTreeMap<String, u64> = BTreeMap::new();
+    let mut local_decls: BTreeMap<String, u64> = BTreeMap::new();
+    let mut total_static_smem: u64 = 0;
+
+    let mut scope_stack: Vec<usize> = vec![0];
+    let mut next_scope: usize = 1;
+
+    let bytes = body.as_bytes();
+    let n = bytes.len();
+    let mut i: usize = 0;
+    let mut cur = String::new();
+    let mut paren_depth: usize = 0;
+    let mut brace_in_init = false;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'(' {
+            paren_depth += 1;
+            cur.push('(');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if paren_depth > 0 {
+                paren_depth -= 1;
+            }
+            cur.push(')');
+            i += 1;
+            continue;
+        }
+        if b == b'{' && paren_depth == 0 {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                cur.push('{');
+                brace_in_init = true;
+            } else {
+                let id = next_scope;
+                next_scope += 1;
+                scope_stack.push(id);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'}' && paren_depth == 0 {
+            if brace_in_init {
+                cur.push('}');
+                brace_in_init = false;
+            } else if !cur.trim().is_empty() {
+                cur.push('}');
+            } else if scope_stack.len() > 1 {
+                scope_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if b == b':' && paren_depth == 0 && !brace_in_init {
+            let candidate = cur.trim();
+            if !candidate.is_empty()
+                && !candidate.contains(char::is_whitespace)
+                && !candidate.starts_with('.')
+                && !candidate.starts_with('@')
+            {
+                stmts.push(PtxStmt::Label(candidate.to_string()));
+                cur.clear();
+                i += 1;
+                continue;
+            }
+        }
+        if b == b';' && paren_depth == 0 {
+            let raw_stmt = cur.trim().to_string();
+            cur.clear();
+            brace_in_init = false;
+            if !raw_stmt.is_empty() {
+                let scope_id = *scope_stack.last().unwrap_or(&0);
+                process_body_stmt(
+                    kernel_name,
+                    &raw_stmt,
+                    scope_id,
+                    known_funcs,
+                    &mut stmts,
+                    &mut shared_decls,
+                    &mut local_decls,
+                    &mut total_static_smem,
+                )?;
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(b as char);
+        i += 1;
+    }
+
+    Ok((stmts, shared_decls, local_decls, total_static_smem))
+}
+
+fn process_body_stmt(
+    kernel_name: &str,
+    raw: &str,
+    scope_id: usize,
+    known_funcs: &BTreeSet<String>,
+    stmts: &mut Vec<PtxStmt>,
+    shared_decls: &mut BTreeMap<String, u64>,
+    local_decls: &mut BTreeMap<String, u64>,
+    total_static_smem: &mut u64,
+) -> Result<(), VerifyError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(());
+    }
+    if s.starts_with('.') {
+        if s.starts_with(".shared") || s.starts_with(".extern .shared") {
+            if let Some(decl) = parse_mem_decl(s) {
+                if decl.total_bytes > 0 {
+                    *total_static_smem = total_static_smem.saturating_add(decl.total_bytes);
+                }
+                shared_decls.insert(decl.name, decl.total_bytes);
+            }
+        } else if s.starts_with(".local") {
+            if let Some(decl) = parse_mem_decl(s) {
+                local_decls.insert(decl.name, decl.total_bytes);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut pred: Option<String> = None;
+    let mut pred_neg = false;
+    let rest = if s.starts_with('@') {
+        let mut split = s.splitn(2, char::is_whitespace);
+        let ptok = split.next().unwrap_or("");
+        let after = split.next().unwrap_or("").trim();
+        let pname = &ptok[1..];
+        if let Some(stripped) = pname.strip_prefix('!') {
+            pred_neg = true;
+            pred = Some(stripped.to_string());
+        } else {
+            pred = Some(pname.to_string());
+        }
+        after
+    } else {
+        s
+    };
+
+    if rest.is_empty() {
+        return Err(VerifyError::MalformedSyntax(format!(
+            "empty instruction after predicate in `{kernel_name}`"
+        )));
+    }
+
+    let mut split = rest.splitn(2, char::is_whitespace);
+    let opcode = split.next().unwrap_or("").trim().to_string();
+    let operands = split.next().unwrap_or("").trim().to_string();
+    let base_op = opcode.split('.').next().unwrap_or("").to_string();
+
+    if !is_allowed_base_opcode(&base_op) {
+        return Err(VerifyError::DisallowedOpcode(format!(
+            "{kernel_name}: `{opcode}`"
+        )));
+    }
+
+    if pred.is_some()
+        && matches!(
+            base_op.as_str(),
+            "ld" | "st" | "atom" | "cp" | "ldmatrix" | "bar"
+        )
+    {
+        return Err(VerifyError::PredicatedMemoryOrBarrier(format!(
+            "{kernel_name}: predicated `{opcode}`"
+        )));
+    }
+
+    let _ = extract_regs_checked(&operands)?;
+
+    if base_op == "bra" {
+        let tgt = operands.trim();
+        if tgt.is_empty() || tgt.starts_with('%') || tgt.contains(',') {
+            return Err(VerifyError::IndirectOrUnresolvedBranch(format!(
+                "{kernel_name}: `{opcode} {operands}`"
+            )));
+        }
+    }
+
+    if base_op == "call" {
+        let callee = extract_call_target(&operands).ok_or_else(|| {
+            VerifyError::DisallowedCall(format!("{kernel_name}: `{opcode} {operands}`"))
+        })?;
+        if callee.starts_with('%') || !known_funcs.contains(&callee) {
+            return Err(VerifyError::DisallowedCall(format!(
+                "{kernel_name}: call to unknown or indirect `{callee}`"
+            )));
+        }
+    }
+
+    stmts.push(PtxStmt::Instr(PtxInstr {
+        pred,
+        pred_neg,
+        opcode,
+        base_op,
+        operands,
+        scope_id,
+    }));
+    Ok(())
+}
+
+fn extract_call_target(operands: &str) -> Option<String> {
+    let s = operands.trim();
+    let after_ret = if s.starts_with('(') {
+        let close = find_matching_paren(s, 0)?;
+        let rest = s[close + 1..].trim();
+        rest.strip_prefix(',').unwrap_or(rest).trim()
+    } else {
+        s
+    };
+    let callee = after_ret.split(',').next()?.trim();
+    if callee.is_empty() {
+        return None;
+    }
+    Some(callee.to_string())
+}
+
+fn check_func_non_recursive(
+    func_name: &str,
+    body: &str,
+    known_funcs: &BTreeSet<String>,
+) -> Result<(), VerifyError> {
+    for line in body.lines() {
+        let s = line.trim();
+        if s.starts_with("call") {
+            let rest = s.splitn(2, char::is_whitespace).nth(1).unwrap_or("");
+            if let Some(callee) = extract_call_target(rest) {
+                if callee == func_name || callee.starts_with('%') || !known_funcs.contains(&callee) {
+                    return Err(VerifyError::RecursiveCall(format!(
+                        "func `{func_name}` calls `{callee}`"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses raw PTX module bytes (fail-closed on any unsupported header, opcode, or syntax).
+pub fn parse_ptx_module(raw: &[u8]) -> Result<PtxModule, VerifyError> {
+    let trimmed_bytes = match raw.last() {
+        Some(&0) => &raw[..raw.len() - 1],
+        _ => raw,
+    };
+    let text = std::str::from_utf8(trimmed_bytes).map_err(|_| VerifyError::InvalidUtf8)?;
+    let clean = strip_comments(text);
+
+    let mut version = String::new();
+    let mut target = String::new();
+    let mut address_size: u64 = 0;
+    let mut has_extern_smem = false;
+    let mut global_decls: BTreeMap<String, PtxMemDecl> = BTreeMap::new();
+    let mut funcs: BTreeSet<String> = BTreeSet::new();
+    let mut func_bodies: Vec<(String, String)> = Vec::new();
+    let mut raw_entries: Vec<(String, Vec<PtxParam>, Option<u64>, String)> = Vec::new();
+
+    let n = clean.len();
+    let bytes = clean.as_bytes();
+    let mut pos: usize = 0;
+
+    while pos < n {
+        while pos < n && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        let rest = &clean[pos..];
+
+        if rest.starts_with(".version") {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            version = rest[8..end].trim().to_string();
+            pos += end;
+            continue;
+        }
+        if rest.starts_with(".target") {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            target = rest[7..end].trim().to_string();
+            pos += end;
+            continue;
+        }
+        if rest.starts_with(".address_size") {
+            let end = rest.find('\n').unwrap_or(rest.len());
+            let sz_str = rest[13..end].trim();
+            address_size = sz_str.parse::<u64>().unwrap_or(0);
+            pos += end;
+            continue;
+        }
+
+        if let Some(after_entry) = strip_entry_prefix(rest) {
+            let offset_in_rest = rest.len() - after_entry.len();
+            let entry_abs = pos + offset_in_rest;
+            let open_paren = clean[entry_abs..]
+                .find('(')
+                .ok_or_else(|| VerifyError::MalformedSyntax("missing `(` in .entry".to_string()))?
+                + entry_abs;
+            let kernel_name = clean[entry_abs..open_paren].trim().to_string();
+            let close_paren = find_matching_paren(&clean, open_paren).ok_or_else(|| {
+                VerifyError::MalformedSyntax(format!("unmatched `(` in .entry `{kernel_name}`"))
+            })?;
+            let params = parse_param_list(&clean[open_paren + 1..close_paren])?;
+
+            let open_brace = clean[close_paren + 1..]
+                .find('{')
+                .ok_or_else(|| {
+                    VerifyError::MalformedSyntax(format!("missing `{{` in .entry `{kernel_name}`"))
+                })?
+                + close_paren
+                + 1;
+            let dir_str = clean[close_paren + 1..open_brace].trim();
+            let maxntid_x = parse_maxntid_x(dir_str);
+
+            let close_brace = find_matching_brace(&clean, open_brace).ok_or_else(|| {
+                VerifyError::MalformedSyntax(format!("unmatched `{{` in .entry `{kernel_name}`"))
+            })?;
+            let body = clean[open_brace + 1..close_brace].to_string();
+            raw_entries.push((kernel_name, params, maxntid_x, body));
+            pos = close_brace + 1;
+            continue;
+        }
+
+        if let Some(after_func) = strip_func_prefix(rest) {
+            let offset_in_rest = rest.len() - after_func.len();
+            let mut fpos = pos + offset_in_rest;
+            let frest = clean[fpos..].trim_start();
+            fpos = clean.len() - frest.len();
+            if clean.as_bytes().get(fpos) == Some(&b'(') {
+                if let Some(cp) = find_matching_paren(&clean, fpos) {
+                    fpos = cp + 1;
+                }
+            }
+            let open_p = clean[fpos..]
+                .find('(')
+                .ok_or_else(|| VerifyError::MalformedSyntax("missing `(` in .func".to_string()))?
+                + fpos;
+            let fname = clean[fpos..open_p].trim().to_string();
+            let close_p = find_matching_paren(&clean, open_p).ok_or_else(|| {
+                VerifyError::MalformedSyntax(format!("unmatched `(` in .func `{fname}`"))
+            })?;
+            funcs.insert(fname.clone());
+            let tail = &clean[close_p + 1..];
+            let next_semi = tail.find(';');
+            let next_brace = tail.find('{');
+            match (next_semi, next_brace) {
+                (Some(si), Some(bi)) if si < bi => {
+                    pos = close_p + 1 + si + 1;
+                }
+                (Some(si), None) => {
+                    pos = close_p + 1 + si + 1;
+                }
+                (_, Some(bi)) => {
+                    let ob = close_p + 1 + bi;
+                    let cb = find_matching_brace(&clean, ob).ok_or_else(|| {
+                        VerifyError::MalformedSyntax(format!("unmatched `{{` in .func `{fname}`"))
+                    })?;
+                    func_bodies.push((fname, clean[ob + 1..cb].to_string()));
+                    pos = cb + 1;
+                }
+                (None, None) => {
+                    pos = n;
+                }
+            }
+            continue;
+        }
+
+        if let Some(semi) = rest.find(';') {
+            let decl_str = rest[..semi].trim();
+            if decl_str.starts_with(".extern") && decl_str.contains(".shared") {
+                has_extern_smem = true;
+            }
+            if let Some(decl) = parse_mem_decl(decl_str) {
+                global_decls.insert(decl.name.clone(), decl);
+            }
+            pos += semi + 1;
+        } else {
+            break;
+        }
+    }
+
+    if version != "9.0" {
+        return Err(VerifyError::BadHeader(format!(
+            "expected `.version 9.0`, found `{version}`"
+        )));
+    }
+    if target != "sm_80" {
+        return Err(VerifyError::BadHeader(format!(
+            "expected `.target sm_80`, found `{target}`"
+        )));
+    }
+    if address_size != 64 {
+        return Err(VerifyError::BadHeader(format!(
+            "expected `.address_size 64`, found `{address_size}`"
+        )));
+    }
+
+    for (fname, fbody) in &func_bodies {
+        check_func_non_recursive(fname, fbody, &funcs)?;
+    }
+
+    let mut kernels = Vec::with_capacity(raw_entries.len());
+    for (kname, params, maxntid_x, body) in raw_entries {
+        let (stmts, shared_decls, local_decls, total_static_smem) =
+            parse_kernel_body(&kname, &body, &funcs)?;
+        kernels.push(PtxKernel {
+            name: kname,
+            params,
+            maxntid_x,
+            shared_decls,
+            local_decls,
+            total_static_smem,
+            uses_extern_smem: has_extern_smem,
+            stmts,
+        });
+    }
+
+    Ok(PtxModule {
+        version,
+        target,
+        address_size,
+        has_extern_smem,
+        global_decls,
+        funcs,
+        kernels,
+    })
+}
+
+fn strip_entry_prefix(rest: &str) -> Option<&str> {
+    if let Some(after) = rest.strip_prefix(".visible") {
+        let a = after.trim_start();
+        if let Some(after_e) = a.strip_prefix(".entry") {
+            if after_e.starts_with(char::is_whitespace) {
+                return Some(after_e.trim_start());
+            }
+        }
+    }
+    if let Some(after_e) = rest.strip_prefix(".entry") {
+        if after_e.starts_with(char::is_whitespace) {
+            return Some(after_e.trim_start());
+        }
+    }
+    None
+}
+
+fn strip_func_prefix(rest: &str) -> Option<&str> {
+    if let Some(after) = rest.strip_prefix(".visible") {
+        let a = after.trim_start();
+        if let Some(after_f) = a.strip_prefix(".func") {
+            if after_f.starts_with(char::is_whitespace) || after_f.starts_with('(') {
+                return Some(after_f.trim_start());
+            }
+        }
+    }
+    if let Some(after_f) = rest.strip_prefix(".func") {
+        if after_f.starts_with(char::is_whitespace) || after_f.starts_with('(') {
+            return Some(after_f.trim_start());
+        }
+    }
+    None
+}
+
+fn parse_maxntid_x(dir_str: &str) -> Option<u64> {
+    let idx = dir_str.find(".maxntid")?;
+    let after = dir_str[idx + 8..].trim();
+    let first = after.split(|c: char| c == ',' || c.is_whitespace()).next()?;
+    first.parse::<u64>().ok()
+}

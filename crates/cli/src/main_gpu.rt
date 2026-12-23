@@ -1,0 +1,703 @@
+//! The command line of the CUDA engine.
+//!
+//! It hands the containers and the trusted PTX modules to `cuda_ptx`, which checks them against the models that it is
+//! built for. What the driver and those modules do is assumed, and not proved: see docs/PROOFS.md.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::io::Read;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use cli_core::commands::{self, Setup};
+use cli_core::engine::{Engine, Timing};
+use cli_core::hub;
+use cli_core::json;
+use cli_core::ngl::{self, Place, Request};
+use cli_core::options::Options;
+use cli_core::sampler::{Chooser, Constraint, Sampling};
+use cli_core::shards::GgufShardSet;
+use cuda_ptx::suffix_anchor::SuffixAnchor;
+use cuda_ptx::{Images, KvQuant, Package, Status, dense_gpu, hybrid_gpu, qwen_hybrid_gpu};
+use format::{W4A8Kind, parse_w4a8_header};
+use gguf_repack::{Container, Model, load_or_repack_cached, placeholder_draft};
+
+const DEFAULT_CONTEXT: usize = 4096;
+/// The most that a graph's fixed positions allow.
+const MAX_CONTEXT: usize = 1 << 20;
+/// Tokens that one speculative step proposes, after the one it starts from.
+const DRAFTED: usize = 15;
+const BLOCK: usize = 16;
+const HYBRID_VOCAB: usize = 202048;
+const QWEN_HYBRID_VOCAB: usize = 248320;
+/// More threads than this get in each other's way in the page cache, so they repack a file more slowly.
+const MOST_THREADS: usize = 8;
+
+const USAGE: &str = "\
+usage: llama-rattle-gpu [COMMAND] -m MODEL [-d DRAFT] [OPTIONS]
+
+MODEL and DRAFT are GGUF files, or W4A8 containers: GLIM4002 with GLIM4D02 for a dense model, GLIM4001 with
+GLIM4D01 for a sliding-window hybrid, or GLIM4003 for a Gated DeltaNet hybrid. A GGUF file is repacked once,
+into $XDG_CACHE_HOME/llama.rattle or ~/.cache/llama.rattle. Without a COMMAND it's `run`.
+
+    -m, --model FILE    the model
+    -hf, --hf-repo OWNER/REPO[:QUANT]
+                        a model that scripts/llama-rattle-hf.sh has downloaded, instead of a FILE
+    -d, --draft, -md, --model-draft FILE
+                        its DFlash draft
+    --vocab FILE.gguf   the tokenizer, from another GGUF file of the same model. A container has none, so without this
+                        there are only token ids.
+    --ptx DIR           the PTX modules folder (ptx)
+    --device N          (0)
+    -c, --ctx, --ctx-size N
+                        tokens that the context holds (4096)
+    --kv-quant fp16|q8|q4
+                        KV cache precision for long context (fp16)
+    --suffix-anchor     enable W64 suffix-anchor speculative decoding
+    --spec-tree         enable entropy-adaptive speculative tree + W64 suffix anchor
+    --host-cache-mib N  MoE pinned host-RAM Tier-2 cache budget in MiB (default: auto up to 15 GiB)
+    --disk-stream       MoE disk-streaming mode (0 MiB pinned host cache)
+    --warmup            MoE warmup pass before timed replay
+    --version, -V       print version and exit
+    -t, --threads N     threads that repack a GGUF file (one for each core, up to 8)
+";
+
+fn driver_error(what: &str, code: i32) -> String {
+    match code {
+        -7 => format!("{what}: a container is malformed, or isn't the kind that this model needs"),
+        -5 => format!("{what}: the containers describe a model that the engine can't run"),
+        222 => format!(
+            "{what}: NVIDIA driver is too old for the PTX 9.0 kernels (CUDA error 222); update to driver 580 or newer, or use llama-rattle-cpu"
+        ),
+        code if code > 0 => format!("{what}: CUDA's driver answered {code}"),
+        code => format!("{what}: the engine refused, with code {code}"),
+    }
+}
+
+// ---- Loading
+
+/// How many tokens a dense target knows.
+fn dense_vocabulary(target: &[u8], data_offset: u64) -> Result<usize, String> {
+    let meta = json::parse(target.get(16..data_offset as usize).unwrap_or(&[]))?;
+    let size = meta.get("vocab_size").and_then(|it| it.as_usize());
+    size.ok_or_else(|| String::from("the target has no valid `vocab_size`"))
+}
+
+fn parse_kv_quant(options: &Options) -> Result<KvQuant, String> {
+    if let Some(q) = options.text("--kv-quant") {
+        return match q {
+            "fp16" => Ok(KvQuant::Fp16),
+            "q8" => Ok(KvQuant::Q8),
+            "q4" => Ok(KvQuant::Q4_1),
+            _ => Err(format!("`--kv-quant` has to be fp16, q8 or q4, and not `{q}`")),
+        };
+    }
+    if let Some(ctk) = options.any(&["--cache-type-k", "-ctk"]) {
+        return match ctk {
+            "q8_0" => Ok(KvQuant::Q8),
+            "q4_1" | "q4_0" => Ok(KvQuant::Q4_1),
+            _ => Ok(KvQuant::Fp16),
+        };
+    }
+    Ok(KvQuant::Fp16)
+}
+
+struct Modules {
+    imma: Vec<u8>,
+    dense: Vec<u8>,
+    fused: Vec<u8>,
+    draft: Vec<u8>,
+    hybrid_gdn: Option<Vec<u8>>,
+}
+
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("can't read `{path}`: {error}"))
+}
+
+impl Modules {
+    fn read(folder: &str, need_gdn: bool) -> Result<Modules, String> {
+        let hybrid_gdn = if need_gdn {
+            Some(read(&format!("{folder}/sm86_hybrid_gdn.ptx"))?)
+        } else {
+            None
+        };
+        Ok(Modules {
+            imma: read(&format!("{folder}/sm86_w4a8_imma.ptx"))?,
+            dense: read(&format!("{folder}/sm86_dense_gqa.ptx"))?,
+            fused: read(&format!("{folder}/sm86_glimmer_fused.ptx"))?,
+            draft: read(&format!("{folder}/sm86_dflash2.ptx"))?,
+            hybrid_gdn,
+        })
+    }
+
+    fn images(&self) -> Images<'_> {
+        Images { imma: &self.imma, dense: &self.dense, fused: &self.fused, draft: &self.draft }
+    }
+}
+
+fn is_gguf(path: &str) -> Result<bool, String> {
+    let mut magic = Vec::new();
+    let file = std::fs::File::open(path).map_err(|error| format!("can't read `{path}`: {error}"))?;
+    file.take(4).read_to_end(&mut magic).map_err(|error| format!("can't read `{path}`: {error}"))?;
+    Ok(magic == b"GGUF")
+}
+
+/// How many experts a GGUF file's model mixes. None for any other model, and for a container.
+fn detect_moe_gguf(path: &str) -> Result<Option<usize>, String> {
+    if !is_gguf(path)? {
+        return Ok(None);
+    }
+    let set = GgufShardSet::open(path)?;
+    Ok(ngl::experts_of(&set.head, &set.gguf))
+}
+
+/// How many layers a container's model has.
+fn container_layers(target: &[u8]) -> Option<usize> {
+    let end = parse_w4a8_header(target, target.len() as u64)?.data_offset as usize;
+    let meta = json::parse(target.get(16..end)?).ok()?;
+    // Dense and hybrid containers have different names for it.
+    ["num_hidden_layers", "num_layers"].iter().find_map(|key| meta.get(key).and_then(|it| it.as_usize()))
+}
+
+/// Opens a container, or makes one out of a GGUF file, which is then returned as well.
+fn load(path: &str, threads: usize) -> Result<(Container, Option<Model>), String> {
+    if !is_gguf(path)? {
+        return Ok((Container::open(path)?, None));
+    }
+    let model = Model::open(path)?;
+    let container = load_or_repack_cached(&model, threads)?;
+    Ok((container, Some(model)))
+}
+
+struct Settings {
+    device: i32,
+    context: usize,
+    has_draft: bool,
+    kv_quant: KvQuant,
+    suffix_anchor: bool,
+    spec_tree: bool,
+}
+
+enum GpuInner {
+    Standard(cuda_ptx::Engine),
+    QwenHybrid(qwen_hybrid_gpu::Hybrid),
+}
+
+impl GpuInner {
+    fn close(self) -> Status<()> {
+        match self {
+            GpuInner::Standard(e) => e.close(),
+            GpuInner::QwenHybrid(h) => h.close(),
+        }
+    }
+}
+
+fn is_glim4003(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[..8] == b"GLIM4003"
+}
+
+fn open(target: &[u8], draft: &[u8], modules: &Modules, settings: &Settings) -> Result<GpuEngine, String> {
+    let capacity = settings.context as u32;
+    if is_glim4003(target) {
+        let gdn = modules.hybrid_gdn.as_deref().ok_or_else(|| String::from("missing `sm86_hybrid_gdn.ptx`"))?;
+        let target_package = Package { bytes: target };
+        let has_draft = settings.has_draft && !draft.is_empty();
+        // SAFETY: the modules are the ones that ship with this program, which docs/PROOFS.md lists as trusted.
+        let hybrid = if has_draft {
+            unsafe {
+                qwen_hybrid_gpu::open_with_draft(
+                    settings.device,
+                    modules.images(),
+                    gdn,
+                    target_package,
+                    Package { bytes: draft },
+                    capacity,
+                )
+            }
+        } else {
+            unsafe { qwen_hybrid_gpu::open(settings.device, modules.images(), gdn, target_package, capacity) }
+        }
+        .map_err(|code| driver_error("loading", code))?;
+        return Ok(GpuEngine {
+            inner: GpuInner::QwenHybrid(hybrid),
+            vocab: QWEN_HYBRID_VOCAB,
+            backend: "cuda-hybrid-gdn",
+            context: settings.context,
+            has_draft,
+            suffix_anchor: false,
+            spec_tree: false,
+        });
+    }
+
+    let header = parse_w4a8_header(target, target.len() as u64);
+    let draft_header = parse_w4a8_header(draft, draft.len() as u64);
+    let (Some(header), Some(draft_header)) = (header, draft_header) else {
+        return Err(String::from("the model or its draft is neither a GGUF file nor a W4A8 container"));
+    };
+    let (target_package, draft_package) = (Package { bytes: target }, Package { bytes: draft });
+
+    let (engine, vocab, backend): (Status<cuda_ptx::Engine>, usize, &'static str) = match (header.kind, draft_header.kind) {
+        (W4A8Kind::TargetHybrid, W4A8Kind::DraftHybrid) => {
+            // SAFETY: the modules are the ones that ship with this program, which docs/PROOFS.md lists as trusted.
+            let engine = unsafe {
+                hybrid_gpu::open_with_kv(
+                    settings.device,
+                    modules.images(),
+                    target_package,
+                    draft_package,
+                    capacity,
+                    settings.kv_quant,
+                )
+            };
+            (engine, HYBRID_VOCAB, "cuda-hybrid")
+        }
+        (W4A8Kind::TargetDense, W4A8Kind::DraftDense) => {
+            let vocab = dense_vocabulary(target, header.data_offset)?;
+            // SAFETY: as above.
+            let engine = unsafe {
+                dense_gpu::open_with_kv(
+                    settings.device,
+                    modules.images(),
+                    target_package,
+                    draft_package,
+                    capacity,
+                    settings.kv_quant,
+                )
+            };
+            (engine, vocab, "cuda-dense")
+        }
+        _ => return Err(String::from("the model and its draft have to be a target and a draft of the same kind")),
+    };
+    let engine = engine.map_err(|code| driver_error("loading", code))?;
+    Ok(GpuEngine {
+        inner: GpuInner::Standard(engine),
+        vocab,
+        backend,
+        context: settings.context,
+        has_draft: settings.has_draft,
+        suffix_anchor: settings.suffix_anchor,
+        spec_tree: settings.spec_tree,
+    })
+}
+
+// ---- Generating
+
+struct GpuEngine {
+    inner: GpuInner,
+    vocab: usize,
+    backend: &'static str,
+    context: usize,
+    /// Without one the engine holds an empty draft, which is never asked for tokens.
+    has_draft: bool,
+    suffix_anchor: bool,
+    spec_tree: bool,
+}
+
+impl Engine for GpuEngine {
+    fn backend(&self) -> &str {
+        self.backend
+    }
+
+    fn max_context(&self) -> usize {
+        self.context
+    }
+
+    fn is_speculative(&self) -> bool {
+        (self.has_draft || self.suffix_anchor || self.spec_tree) && self.context >= BLOCK
+    }
+
+    fn can_sample(&self) -> bool {
+        matches!(self.inner, GpuInner::Standard(_))
+    }
+
+    fn can_constrain(&self) -> bool {
+        matches!(self.inner, GpuInner::Standard(_))
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        self.generate_constrained(prompt, limit, &Sampling::default(), None, on_token)
+    }
+
+    fn generate_sampled(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        self.generate_constrained(prompt, limit, sampling, None, on_token)
+    }
+
+    fn generate_constrained(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        constraint: Option<Constraint<'_>>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        sampling.check()?;
+        let room = self.context.checked_sub(prompt.len());
+        if prompt.is_empty() || limit == 0 || room.is_none_or(|it| it < limit) {
+            return Err(format!("{} and {limit} tokens don't fit in the context", prompt.len()));
+        }
+        if let Some(id) = prompt.iter().find(|&&it| it as usize >= self.vocab) {
+            return Err(format!("the model has no token {id}"));
+        }
+
+        let needs_logits = !sampling.is_greedy() || constraint.is_some();
+
+        match &mut self.inner {
+            GpuInner::QwenHybrid(hybrid) => {
+                if needs_logits {
+                    return Err(String::from(
+                        "the `cuda-hybrid-gdn` engine returns token ids only; use greedy decoding",
+                    ));
+                }
+                let start = Instant::now();
+                hybrid.reset().map_err(|code| driver_error("reset", code))?;
+                let mut anchor = 0;
+                for &tok in prompt {
+                    anchor = hybrid.step(tok).map_err(|code| driver_error("the prompt", code))?;
+                }
+                let first = start.elapsed();
+                let (mut last, mut generated, mut drafted, mut accepted) = (first, 1, 0, 0);
+                let mut goes_on = on_token(anchor);
+                while goes_on && generated < limit {
+                    let left = limit - generated;
+                    if self.has_draft {
+                        let ask = left.min(16);
+                        let reply = hybrid.step_dflash(anchor, ask).map_err(|code| driver_error("generating", code))?;
+                        last = start.elapsed();
+                        let count = (reply.count as usize).min(left);
+                        if count == 0 {
+                            return Err(String::from("the engine returned no token"));
+                        }
+                        if ask > 1 {
+                            drafted += ask.min(8) - 1;
+                            accepted += count - 1;
+                        }
+                        for &id in &reply.tokens[..count] {
+                            generated += 1;
+                            anchor = id;
+                            goes_on = on_token(id);
+                            if !goes_on {
+                                break;
+                            }
+                        }
+                    } else {
+                        anchor = hybrid.step(anchor).map_err(|code| driver_error("generating", code))?;
+                        last = start.elapsed();
+                        generated += 1;
+                        goes_on = on_token(anchor);
+                    }
+                }
+                Ok(Timing {
+                    prompt_tokens: prompt.len(),
+                    generated,
+                    prefill_ns: first.as_nanos() as u64,
+                    decode_ns: (last - first).as_nanos() as u64,
+                    drafted,
+                    accepted,
+                })
+            }
+            GpuInner::Standard(engine) => {
+                let mut chooser = if needs_logits {
+                    Some(Chooser::new(sampling, constraint, prompt, self.vocab, self.context))
+                } else {
+                    None
+                };
+
+                let start = Instant::now();
+                engine.reset();
+                let mut anchor = engine.prefill_tokens(prompt).map_err(|code| driver_error("the prompt", code))?;
+                let mut is_stuck = false;
+                if let Some(it) = &mut chooser {
+                    let logits = engine.logits_host().map_err(|code| driver_error("logits", code))?;
+                    match it.choose(&logits) {
+                        Some(tok) => anchor = tok as u32,
+                        None => is_stuck = true,
+                    }
+                }
+                let first = start.elapsed();
+
+                if let Some(it) = &mut chooser {
+                    let (mut last, mut generated) = (first, !is_stuck as usize);
+                    while !is_stuck && on_token(anchor) && generated < limit {
+                        let _ = engine.prefill(anchor).map_err(|code| driver_error("generating", code))?;
+                        let logits = engine.logits_host().map_err(|code| driver_error("logits", code))?;
+                        let Some(tok) = it.choose(&logits) else {
+                            break;
+                        };
+                        anchor = tok as u32;
+                        generated += 1;
+                        last = start.elapsed();
+                    }
+                    return Ok(Timing {
+                        prompt_tokens: prompt.len(),
+                        generated,
+                        prefill_ns: first.as_nanos() as u64,
+                        decode_ns: (last - first).as_nanos() as u64,
+                        drafted: 0,
+                        accepted: 0,
+                    });
+                }
+
+                // Greedy fast paths: spec-tree, W64 suffix anchor, DFlash-2 block-16, or 1-tok graph.
+                let mut history = if self.suffix_anchor || self.spec_tree {
+                    let mut h = SuffixAnchor::default();
+                    for &tok in prompt {
+                        h.push(tok);
+                    }
+                    h.push(anchor);
+                    Some(h)
+                } else {
+                    None
+                };
+
+                let (mut last, mut generated, mut drafted, mut accepted) = (first, 1, 0, 0);
+                let mut goes_on = on_token(anchor);
+                while goes_on && generated < limit {
+                    let left = limit - generated;
+                    if let Some(h) = &mut history {
+                        let reply = if self.spec_tree {
+                            engine.step_spec_tree(h, left)
+                        } else {
+                            engine.step_suffix_anchor(h, left)
+                        }
+                        .map_err(|code| driver_error("speculative tree", code))?;
+                        last = start.elapsed();
+                        let count = (reply.count as usize).min(left);
+                        if count == 0 {
+                            return Err(String::from("the engine returned no token"));
+                        }
+                        let proposed = reply.nodes.saturating_sub(1);
+                        drafted += proposed;
+                        accepted += (count - 1).min(proposed);
+                        for &id in &reply.tokens[..count] {
+                            h.push(id);
+                            generated += 1;
+                            anchor = id;
+                            goes_on = on_token(id);
+                            if !goes_on {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let is_block = self.has_draft && self.context - engine.committed() >= BLOCK;
+                    let ask = if is_block { BLOCK } else { 1 };
+                    let reply = engine.step(anchor, ask).map_err(|code| driver_error("generating", code))?;
+                    last = start.elapsed();
+                    let count = (reply.count as usize).min(left);
+                    if count == 0 {
+                        return Err(String::from("the engine returned no token"));
+                    }
+                    if is_block {
+                        drafted += DRAFTED;
+                        accepted += count - 1;
+                    }
+                    for &id in &reply.tokens[..count] {
+                        generated += 1;
+                        anchor = id;
+                        goes_on = on_token(id);
+                        if !goes_on {
+                            break;
+                        }
+                    }
+                }
+                Ok(Timing {
+                    prompt_tokens: prompt.len(),
+                    generated,
+                    prefill_ns: first.as_nanos() as u64,
+                    decode_ns: (last - first).as_nanos() as u64,
+                    drafted,
+                    accepted,
+                })
+            }
+        }
+    }
+}
+
+fn default_ptx_dir() -> String {
+    if let Some(exe) = std::env::args().next() {
+        if let Some((dir, _)) = exe.rsplit_once('/') {
+            let candidate = if dir.is_empty() { String::from("/ptx") } else { format!("{dir}/ptx") };
+            if std::fs::metadata(format!("{candidate}/sm86_w4a8_imma.ptx")).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    String::from("ptx")
+}
+
+// ---- The command line
+
+fn execute(words: &[String]) -> Result<(), String> {
+    let Some(first) = words.first() else {
+        return Err(format!("{USAGE}\n{}", commands::USAGE));
+    };
+    if first == "help" || first == "--help" || first == "-h" {
+        println!("{USAGE}\n{}", commands::USAGE);
+        return Ok(());
+    }
+    if first == "--version" || first == "-V" || first == "version" {
+        println!("{}", commands::version_line());
+        return Ok(());
+    }
+    let (command, words) = commands::split(words);
+    if command.is_some_and(|it| !["run", "repl", "bench", "serve"].contains(&it)) {
+        return Err(format!("unknown command `{first}`, so see `help`"));
+    }
+
+    let mut named = vec!["--vocab", "--ptx", "--device", "--cache-mib", "--host-cache-mib"];
+    named.extend_from_slice(&commands::NAMED);
+    let mut flags = vec!["--spec-tree", "--disk-stream", "--warmup"];
+    flags.extend_from_slice(&commands::FLAGS);
+    let options = Options::parse(words, &named, &flags)?;
+    if options.has("--version") || options.has("-V") {
+        println!("{}", commands::version_line());
+        return Ok(());
+    }
+    let command = command.unwrap_or(commands::implied(&options));
+    let path = hub::model_path(&options)?;
+    let path = path.as_str();
+    let draft_path = options.any(&commands::DRAFT);
+    let context = options.parsed::<usize>(&commands::CONTEXT, "a whole number")?.unwrap_or(DEFAULT_CONTEXT);
+    if context == 0 || context > MAX_CONTEXT {
+        return Err(format!("`--ctx` has to be 1 to {MAX_CONTEXT}"));
+    }
+    let device = i32::try_from(options.number("--device", 0)?).map_err(|_| String::from("no such `--device`"))?;
+    let kv_quant = parse_kv_quant(&options)?;
+    let suffix_anchor = options.has("--suffix-anchor");
+    let spec_tree = options.has("--spec-tree");
+
+    commands::check(command, &options, true, true)?;
+
+    let threads = match options.parsed::<usize>(&commands::THREADS, "a whole number")? {
+        Some(it) if it == 0 || it > 1024 => return Err(format!("`--threads` can't be {it}")),
+        Some(it) => it,
+        None => std::thread::available_parallelism().map_or(1, |it| it.get()).min(MOST_THREADS),
+    };
+
+    // Without a number of layers, all of them go on the GPU.
+    let asked = match ngl::request(&options)? {
+        Some(Request::Layers(it)) => Some(it),
+        _ => None,
+    };
+    // With no layers on the GPU, the CPU engine says what it can't run.
+    if asked != Some(0) {
+        if let Some(_experts) = detect_moe_gguf(path)? {
+            if command != "run" {
+                return Err(format!(
+                    "MoE GGUF models currently support `run` only (`{command}` is not supported for MoE yet)"
+                ));
+            }
+            if options.has("--disk-stream") && options.text("--host-cache-mib").is_some() {
+                return Err(String::from("choose only one of `--disk-stream` or `--host-cache-mib`"));
+            }
+            let host_limit = if options.has("--disk-stream") {
+                Some(0)
+            } else {
+                options.parsed::<usize>(&["--host-cache-mib"], "a whole number")?
+            };
+            let warmup = options.has("--warmup");
+            let n = options.parsed::<usize>(&["-n", "--n-predict"], "a whole number")?.unwrap_or(128);
+            let np = options.parsed::<usize>(&["-np", "--parallel"], "a whole number")?.unwrap_or(1);
+            let cache_mib = options.number("--cache-mib", 0)?;
+            return moe_gpu_cuda::run_moe_generate_with_options(
+                moe_gpu_cuda::MoeCliConfig {
+                    model: path,
+                    prompt: options.any(&["--prompt", "-p"]),
+                    tokens: options.text("--tokens"),
+                    n,
+                    np,
+                    cache_mib,
+                    receipt: options.text("--receipt"),
+                },
+                host_limit,
+                warmup,
+            );
+        }
+    }
+    if let Some(asked) = asked {
+        if is_gguf(path)? {
+            let set = GgufShardSet::open(path)?;
+            let split = ngl::plan(Request::Layers(asked), ngl::layers_of(&set.head, &set.gguf)?);
+            eprintln!("{}", ngl::describe(split));
+            if ngl::place(split) != Place::Gpu {
+                return Err(format!(
+                    "`llama-rattle-gpu` runs whole models on the GPU; for CPU execution (`-ngl {asked}`), run `llama-rattle-cpu` instead"
+                ));
+            }
+        } else if asked == 0 {
+            return Err(format!("`{path}` is a W4A8 container, which only the GPU engine runs, so `-ngl` can't be 0"));
+        }
+    }
+
+    let vocab = options.text("--vocab").map(|path| Model::open(path)?.tokenizer()).transpose()?;
+    let (target, model) = load(path, threads)?;
+    if let (Some(asked), None, Some(layers)) = (asked, &model, container_layers(&target)) {
+        let split = ngl::plan(Request::Layers(asked), layers);
+        if ngl::place(split) != Place::Gpu {
+            eprintln!("only the GPU engine runs a W4A8 container, so all {layers} layers go there and not {asked}");
+        }
+    }
+    let need_gdn = is_glim4003(&target);
+    let ptx_dir = options.text("--ptx").map(String::from).unwrap_or_else(default_ptx_dir);
+    let modules = Modules::read(&ptx_dir, need_gdn)?;
+    let tokenizer = match (vocab, model) {
+        (Some(vocab), _) => Some(vocab),
+        (None, Some(model)) => model.tokenizer().map_err(|error| eprintln!("going on without text: {error}")).ok(),
+        (None, None) => None,
+    };
+    let loaded = draft_path.map(|path| load(path, threads)).transpose()?;
+    let placeholder = if !need_gdn && loaded.is_none() {
+        placeholder_draft(&target)?
+    } else {
+        Vec::new()
+    };
+    let draft: &[u8] = loaded.as_ref().map_or(&placeholder, |it| &it.0);
+    let settings = Settings {
+        device,
+        context,
+        has_draft: draft_path.is_some(),
+        kv_quant,
+        suffix_anchor: !need_gdn && suffix_anchor,
+        spec_tree: !need_gdn && spec_tree,
+    };
+    let mut engine = open(&target, draft, &modules, &settings)?;
+    drop((target, loaded, placeholder));
+
+    if tokenizer.as_ref().is_some_and(|it| it.size() > engine.vocab) {
+        return Err(String::from("the tokenizer has more tokens than the model, so it belongs to another one"));
+    }
+    let setup = Setup {
+        tokenizer: tokenizer.as_ref(),
+        model: path.rsplit('/').next().unwrap_or(path),
+        format: "W4A8",
+        vocab: engine.vocab,
+        threads: 1,
+    };
+    let result = commands::dispatch(command, &mut engine, &setup, &options);
+    let closed = engine.inner.close().map_err(|code| driver_error("closing", code));
+    result.and(closed)
+}
+
+pub fn run() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match execute(&words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}

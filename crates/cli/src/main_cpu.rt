@@ -1,0 +1,434 @@
+//! The command line of the CPU engine, and how a GGUF file becomes its model.
+//!
+//! Nothing here is unsafe or calls foreign code.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod cpu_dense;
+mod cpu_lanes;
+mod cpu_load;
+mod cpu_spec;
+
+use std::process::ExitCode;
+use std::sync::RwLock;
+
+use cli_core::commands::{self, Setup};
+use cli_core::engine::{self, Engine, Steps, Timing};
+use cli_core::gguf::kind_name;
+use cli_core::hub;
+use cli_core::json::{Json, count, object, text};
+use cli_core::lanes::Lanes;
+use cli_core::ngl::{self, HybridSplitEngine, LayerBackend, Request};
+use cli_core::options::Options;
+use cli_core::sampler::{Chooser, Constraint, Sampling};
+use cli_core::shards::GgufShardSet;
+use cli_core::tokenizer::Tokenizer;
+use cpu_kernels::simd_ops::argmax;
+use cpu_kernels::{CpuModel, quant};
+
+use crate::cpu_dense::{Dense, Session, State};
+use crate::cpu_lanes::{DenseEnds, DenseLanes, DenseLayers};
+use crate::cpu_load::{Loaded, load, read};
+use crate::cpu_spec::SpecSteps;
+
+const USAGE: &str = "\
+usage: llama-rattle-cpu COMMAND -m FILE.gguf [OPTIONS]
+
+verify-gguf  checks a file's header, metadata and tensor table, and prints what it has
+
+All but that also take:
+    -m, --model FILE.gguf
+    -hf, --hf-repo OWNER/REPO[:QUANT]
+                        a model that scripts/llama-rattle-hf.sh has downloaded, instead of a FILE
+    -c, --ctx, --ctx-size N
+                        tokens that the context holds (4096, or the model's limit if that is less), or 0 for that limit
+    -t, --threads N     (1)
+    -md, --model-draft FILE
+                        is accepted, but this engine has no use for a draft model. The tokens are the same without it.
+    --spec, --no-spec   guess the next tokens from those so far and test them together, or never do. The tokens are
+                        the same, and text that repeats something is much faster. It is on for greedy decoding with
+                        `run`, `repl` and `serve`, and off for `bench`.
+    --version, -V       print version and exit
+";
+
+const DRAFTING: [&str; 2] = ["--spec", "--no-spec"];
+
+// ---- Generating
+
+struct FastSteps<'a>(&'a mut CpuModel);
+
+impl Steps for FastSteps<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize, String> {
+        self.0.prefill_batch_at(tokens, 0).map_err(|error| format!("the prompt was refused: {error:?}"))
+    }
+
+    fn next(&mut self, token: usize, position: usize, wants_logits: bool) -> Result<usize, String> {
+        let model = &mut *self.0;
+        Ok(if wants_logits { model.forward_token(token, position) } else { model.forward_token_argmax(token, position) })
+    }
+
+    fn logits(&self) -> &[f32] {
+        self.0.logits()
+    }
+}
+
+fn likeliest(logits: &[f32]) -> usize {
+    assert!(!logits.is_empty());
+    argmax(logits)
+}
+
+struct DenseSteps<'a> {
+    session: &'a Session<'a>,
+    logits: Vec<f32>,
+}
+
+impl Steps for DenseSteps<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize, String> {
+        self.session.prompt(tokens);
+        self.session.logits_to(&mut self.logits);
+        Ok(likeliest(&self.logits))
+    }
+
+    fn next(&mut self, token: usize, position: usize, _wants_logits: bool) -> Result<usize, String> {
+        self.session.feed(&[token as u32], position, true);
+        self.session.logits_to(&mut self.logits);
+        Ok(likeliest(&self.logits))
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+}
+
+enum Runner {
+    Fast(CpuModel),
+    General { model: Dense, state: RwLock<State>, lut: Vec<f32>, threads: usize },
+    /// The layers before `at` have a context apart from the others'. They run on `gpu`, or on the CPU without one.
+    Split {
+        model: Dense,
+        states: [RwLock<State>; 2],
+        at: usize,
+        gpu: Option<Box<dyn LayerBackend>>,
+        lut: Vec<f32>,
+        threads: usize,
+    },
+}
+
+struct CpuEngine {
+    runner: Runner,
+    /// Whether greedy decoding guesses tokens. Only the fast engine can.
+    drafts: bool,
+    threads: usize,
+    vocab: usize,
+    context: usize,
+}
+
+impl CpuEngine {
+    fn new(loaded: Loaded, threads: usize) -> CpuEngine {
+        match loaded {
+            Loaded::Fast(model, config) => {
+                CpuEngine { runner: Runner::Fast(model), drafts: false, threads, vocab: config.vocab, context: config.max_ctx }
+            }
+            Loaded::General(model) => {
+                let (vocab, context, state) = (model.vocab(), model.context, RwLock::new(model.new_state()));
+                let runner = Runner::General { model, state, lut: quant::build_f16_lut(), threads };
+                CpuEngine { runner, drafts: false, threads, vocab, context }
+            }
+        }
+    }
+
+    /// Runs the layers before `at` apart from the others.
+    fn split(model: Dense, at: usize, gpu: Option<Box<dyn LayerBackend>>, threads: usize) -> CpuEngine {
+        let (vocab, context, layers) = (model.vocab(), model.context, model.layers.len());
+        let first = if gpu.is_some() { 0..0 } else { 0..at };
+        let states = [first, at..layers].map(|it| RwLock::new(model.new_state_for(it)));
+        let runner = Runner::Split { model, states, at, gpu, lut: quant::build_f16_lut(), threads };
+        CpuEngine { runner, drafts: false, threads, vocab, context }
+    }
+}
+
+impl Engine for CpuEngine {
+    fn backend(&self) -> &str {
+        "cpu"
+    }
+
+    fn max_context(&self) -> usize {
+        self.context
+    }
+
+    fn is_speculative(&self) -> bool {
+        self.drafts && matches!(self.runner, Runner::Fast(_))
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        self.generate_sampled(prompt, limit, &Sampling::default(), on_token)
+    }
+
+    fn can_sample(&self) -> bool {
+        true
+    }
+
+    fn generate_sampled(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        self.generate_constrained(prompt, limit, sampling, None, on_token)
+    }
+
+    fn can_constrain(&self) -> bool {
+        true
+    }
+
+    fn generate_constrained(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampling: &Sampling,
+        constraint: Option<Constraint<'_>>,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Timing, String> {
+        engine::check(prompt, limit, sampling, self.vocab, self.context)?;
+        let chooser = if sampling.is_greedy() && constraint.is_none() {
+            None
+        } else {
+            Some(Chooser::new(sampling, constraint, prompt, self.vocab, self.context))
+        };
+        match &mut self.runner {
+            Runner::Fast(model) if self.drafts && chooser.is_none() => {
+                let mut steps = SpecSteps::new(model, self.threads, self.context, limit);
+                let timing = engine::generate(&mut steps, prompt, limit, None, on_token)?;
+                Ok(steps.count(timing))
+            }
+            Runner::Fast(model) => engine::generate(&mut FastSteps(model), prompt, limit, chooser, on_token),
+            Runner::General { model, state, lut, threads } => model.with_session(state, lut, *threads, |session| {
+                engine::generate(&mut DenseSteps { session, logits: Vec::new() }, prompt, limit, chooser, on_token)
+            }),
+            Runner::Split { model, states, at, gpu, lut, threads } => {
+                with_split(model, states, *at, gpu, lut, *threads, |steps| {
+                    engine::generate(steps, prompt, limit, chooser, on_token)
+                })
+            }
+        }
+    }
+
+    /// The fast engine holds its one context together with its weights.
+    fn can_interleave(&self) -> bool {
+        matches!(self.runner, Runner::General { .. })
+    }
+
+    fn with_lanes(&mut self, count: usize, body: &mut dyn FnMut(&mut dyn Lanes)) -> Result<(), String> {
+        let Runner::General { model, state, lut, threads } = &self.runner else {
+            return Err(String::from("this engine holds one context"));
+        };
+        let others = (1..count).map(|_| model.new_state()).collect();
+        model.with_session(state, lut, *threads, |session| body(&mut DenseLanes::new(session, model.vocab(), others)));
+        Ok(())
+    }
+}
+
+/// Runs `body` on a model whose layers before `at` have a backend of their own.
+fn with_split<R, F>(
+    model: &Dense,
+    states: &[RwLock<State>; 2],
+    at: usize,
+    gpu: &mut Option<Box<dyn LayerBackend>>,
+    lut: &[f32],
+    threads: usize,
+    body: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&mut dyn Steps) -> Result<R, String>,
+{
+    let layers = model.layers.len();
+    model.with_session(&states[1], lut, threads, |rest| {
+        let mut suffix = DenseLayers { session: rest, layers: at..layers };
+        let mut ends = DenseEnds(rest);
+        match gpu {
+            Some(prefix) => body(&mut HybridSplitEngine::new(layers, &mut **prefix, &mut suffix, &mut ends)?),
+            None => model.with_session(&states[0], lut, threads, |first| {
+                let mut prefix = DenseLayers { session: first, layers: 0..at };
+                body(&mut HybridSplitEngine::new(layers, &mut prefix, &mut suffix, &mut ends)?)
+            }),
+        }
+    })
+}
+
+// ---- The command line
+
+/// The name of a model's first file. A receipt is for publishing, so it doesn't say where the file is.
+fn name_of(set: &GgufShardSet) -> &str {
+    set.path().rsplit('/').next().unwrap_or(set.path())
+}
+
+/// Runs a command on a model that is a GGUF file or several. Its options were checked before. With `drafts` greedy
+/// decoding guesses tokens if the engine can.
+fn run_model(
+    command: &str,
+    set: GgufShardSet,
+    options: &Options,
+    threads: usize,
+    drafts: bool,
+) -> Result<(), String> {
+    run_on(command, set, options, threads, |set, context| {
+        // Only the general engine can have a context for each slot.
+        let has_lanes = command == "serve" && commands::slots(options)? > 1;
+        let loaded = if has_lanes { Loaded::General(read(set, context)?.0) } else { load(set, context, threads)? };
+        let mut engine = CpuEngine::new(loaded, threads);
+        engine.drafts = drafts;
+        if options.has("--spec") && drafts && !engine.is_speculative() {
+            eprintln!("going on without drafts, since only the engine for Qwen3 and Llama files with one context has them");
+        }
+        Ok(engine)
+    })
+}
+
+/// The same with the layers before `at` on `gpu`.
+pub fn run_split_model(
+    command: &str,
+    set: GgufShardSet,
+    options: &Options,
+    threads: usize,
+    at: usize,
+    gpu: Box<dyn LayerBackend>,
+) -> Result<(), String> {
+    run_on(command, set, options, threads, |set, context| {
+        Ok(CpuEngine::split(read(set, context)?.0, at, Some(gpu), threads))
+    })
+}
+
+fn run_on<F>(command: &str, set: GgufShardSet, options: &Options, threads: usize, open: F) -> Result<(), String>
+where
+    F: FnOnce(&GgufShardSet, Option<usize>) -> Result<CpuEngine, String>,
+{
+    let context = options.parsed::<usize>(&commands::CONTEXT, "a whole number")?;
+    let tokenizer = match Tokenizer::from_gguf(&set.head, &set.gguf) {
+        Ok(it) => Some(it),
+        Err(error) => {
+            eprintln!("going on without text, only with tokens: {error}");
+            None
+        }
+    };
+    let mut engine = open(&set, context)?;
+    let format = set.gguf.main_kind();
+    let model = String::from(name_of(&set));
+    drop(set);
+    let vocab = engine.vocab;
+    let setup = Setup { tokenizer: tokenizer.as_ref(), model: &model, format, vocab, threads };
+    commands::dispatch(command, &mut engine, &setup, options)
+}
+
+fn verify(name: &str, set: &GgufShardSet) {
+    let gguf = &set.gguf;
+    let mut kinds: Vec<(&str, usize, usize)> = Vec::new();
+    for tensor in &gguf.tensors {
+        let name = kind_name(tensor.kind);
+        match kinds.iter_mut().find(|it| it.0 == name) {
+            Some(it) => {
+                it.1 += 1;
+                it.2 += tensor.size;
+            }
+            None => kinds.push((name, 1, tensor.size)),
+        }
+    }
+    let kinds = kinds.iter().map(|it| {
+        object(vec![("type", text(it.0)), ("tensors", count(it.1)), ("bytes", count(it.2))])
+    });
+    let result = object(vec![
+        ("schema", text("llama-rattle-gguf/1")),
+        ("file", text(name)),
+        ("file_bytes", count(set.size())),
+        ("shards", count(set.shards.len())),
+        ("version", count(gguf.version as usize)),
+        ("architecture", set.text("general.architecture").map_or(Json::Null, |it| text(it))),
+        ("metadata_entries", count(gguf.value_count())),
+        ("tensors", count(gguf.tensors.len())),
+        ("alignment", count(gguf.alignment as usize)),
+        ("data_offset", count(gguf.data_offset)),
+        ("types", Json::List(kinds.collect())),
+        ("is_well_formed", Json::Bool(true)),
+    ]);
+    println!("{}", result.to_text());
+}
+
+fn execute(words: &[String]) -> Result<(), String> {
+    let Some(first) = words.first() else {
+        return Err(format!("{USAGE}\n{}", commands::USAGE));
+    };
+    if first == "help" || first == "--help" || first == "-h" {
+        println!("{USAGE}\n{}", commands::USAGE);
+        return Ok(());
+    }
+    if first == "--version" || first == "-V" || first == "version" {
+        println!("{}", commands::version_line());
+        return Ok(());
+    }
+    let (command, words) = commands::split(words);
+    if command.is_some_and(|it| !["run", "repl", "bench", "serve", "verify-gguf"].contains(&it)) {
+        return Err(format!("unknown command `{first}`, so see `help`"));
+    }
+
+    let options = Options::parse(words, &commands::NAMED, &[&commands::FLAGS[..], &DRAFTING[..]].concat())?;
+    if options.has("--version") || options.has("-V") {
+        println!("{}", commands::version_line());
+        return Ok(());
+    }
+    let command = command.unwrap_or(commands::implied(&options));
+    let path = hub::model_path(&options)?;
+    let threads = options.parsed::<usize>(&commands::THREADS, "a whole number")?.unwrap_or(1);
+    if threads == 0 || threads > 1024 {
+        return Err(format!("`--threads` can't be {threads}"));
+    }
+    options.parsed::<usize>(&commands::CONTEXT, "a whole number")?;
+    let request = ngl::request(&options)?;
+    let drafts = drafting(&options)?;
+    // Loading takes a while, so what is wrong with these is said before it.
+    if command != "verify-gguf" {
+        commands::check(command, &options, true, true)?;
+    }
+    if options.any(&commands::DRAFT).is_some() {
+        eprintln!("going on without the draft model, since this engine has no use for one");
+    }
+
+    let set = GgufShardSet::open(&path)?;
+    if command == "verify-gguf" {
+        verify(name_of(&set), &set);
+        return Ok(());
+    }
+    if request.is_some_and(|it| it != Request::Layers(0)) {
+        eprintln!("this program has no GPU engine, so the CPU runs all {} layers", ngl::layers_of(&set.head, &set.gguf)?);
+    }
+    // A benchmark that says nothing measures the model alone, as other programs' benchmarks do.
+    run_model(command, set, &options, threads, drafts.unwrap_or(command != "bench"))
+}
+
+/// What the command line says of drafts, if it does.
+fn drafting(options: &Options) -> Result<Option<bool>, String> {
+    match DRAFTING.map(|it| options.has(it)) {
+        [true, true] => Err(String::from("`--spec` and `--no-spec` exclude each other")),
+        [false, false] => Ok(None),
+        [is_on, _] => Ok(Some(is_on)),
+    }
+}
+
+pub fn run() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match execute(&words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests;

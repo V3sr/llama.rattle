@@ -1,0 +1,240 @@
+//! The shape of a draft tree: parents, depths and 64-bit ancestor masks.
+
+ghost { from native.List use get_elem? as item_at, set };
+ghost { from native.Bits use test_bit };
+
+/// The most nodes that a tree may have, which is the bits of one mask.
+pub const MAX_TREE_NODES: usize = 64;
+
+/// Whether the first `n_nodes` parents are a tree: 1 to 64 nodes, of which
+/// node 0 is the root and its own parent, and each other node comes after its
+/// parent.
+pub fn is_valid_tree(parents: &[u8], n_nodes: usize) -> bool
+    ensures sound { result ≡ true → specs.valid_tree parents.now n_nodes }
+    ensures complete { specs.valid_tree parents.now n_nodes → result ≡ true }
+{
+    if n_nodes == 0 || n_nodes > MAX_TREE_NODES || n_nodes > parents.len() {
+        return false;
+    }
+    if parents[0] != 0 {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < n_nodes {
+        if parents[i] as usize >= i {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A draft tree in the flat form that a verify kernel reads, in 968 bytes.
+/// Every value of this type is a valid tree whose depths and masks belong to
+/// its parents, so its reader has nothing to test.
+#[derive(Copy, Clone)]
+pub struct TreePlan {
+    /// Bit `j` of `anc_mask[i]` says that `j` is `i` or an ancestor of it.
+    pub anc_mask: [u64; 64],
+    pub tokens: [u32; 64],
+    pub parents: [u8; 64],
+    pub depths: [u8; 64],
+    /// How far each node's position is past the root's.
+    pub positions: [u8; 64],
+    pub n_nodes: u32,
+    ghost tree: { specs.valid_tree parents n_nodes },
+    ghost deep: { specs.depths_follow parents depths n_nodes },
+    ghost masked: { specs.masks_follow parents anc_mask n_nodes },
+    ghost placed: { positions ≡ depths },
+}
+
+impl TreePlan {
+    /// The tree of just the pending token.
+    pub fn root(token: u32) -> TreePlan
+        ensures one { result.n_nodes ≡ 1 }
+        ensures holds { item_at result.tokens 0 ≡ Some token }
+    {
+        let mut tokens = [0u32; 64];
+        tokens[0] = token;
+        let mut anc_mask = [0u64; 64];
+        anc_mask[0] = 1;
+        TreePlan { anc_mask, tokens, parents: [0; 64], depths: [0; 64], positions: [0; 64], n_nodes: 1 }
+    }
+
+    /// Adds a node below `parent`, and says which it is. None, with nothing
+    /// changed, if the tree is full or has no such parent.
+    pub fn push(&mut self, parent: usize, token: u32) -> Option<usize>
+        ensures refused { result ≡ None → (self.new ≡ self.old) × (self.old.n_nodes ≡ 64 ⊎ self.old.n_nodes ≤ parent) }
+        ensures added {
+            (i : ℕ) → result ≡ Some i →
+              (i ≡ self.old.n_nodes) × (self.new.n_nodes ≡ i + 1) × (i < 64) × (parent < i)
+              × (self.new.tokens ≡ set self.old.tokens i token)
+              × (self.new.parents ≡ set self.old.parents i parent)
+        }
+    {
+        let i = self.n_nodes as usize;
+        if i >= MAX_TREE_NODES || parent >= i {
+            return None;
+        }
+        let above = self.anc_mask[parent];
+        let depth = self.depth(parent) + 1;
+        *self = TreePlan {
+            anc_mask: written(self.anc_mask, i, above | (1u64 << i)),
+            tokens: written(self.tokens, i, token),
+            parents: written(self.parents, i, parent as u8),
+            depths: written(self.depths, i, depth as u8),
+            positions: written(self.positions, i, depth as u8),
+            n_nodes: self.n_nodes + 1,
+        };
+        Some(i)
+    }
+
+    /// How many edges a node is below the root.
+    #[inline(always)]
+    pub fn depth(&self, i: usize) -> usize
+        requires { i < self.now.n_nodes }
+        ensures value { item_at self.now.depths i ≡ Some result }
+        ensures bound { result ≤ i }
+        ensures small { i < 64 }
+    {
+        self.depths[i] as usize
+    }
+
+    /// A node's row of the attention mask. Its own bit and the root's are
+    /// set, and none past its own, so the mask is lower triangular.
+    #[inline(always)]
+    pub fn row(&self, i: usize) -> u64
+        requires { i < self.now.n_nodes }
+        ensures value { item_at self.now.anc_mask i ≡ Some result }
+        ensures own { test_bit result i ≡ true }
+        ensures root { test_bit result 0 ≡ true }
+        ensures causal { (j : ℕ) → test_bit result j ≡ true → j ≤ i }
+    {
+        self.anc_mask[i]
+    }
+
+    /// Whether `j` is `i` or an ancestor of it, by the test that the kernels
+    /// do: one shift and one `and`.
+    #[inline(always)]
+    pub fn sees(&self, i: usize, j: usize) -> bool
+        requires { (i < self.now.n_nodes) × (j < 64) }
+        ensures sound { result ≡ true → specs.ancestor self.now.parents j i }
+        ensures complete { specs.ancestor self.now.parents j i → result ≡ true }
+    {
+        (self.anc_mask[i] >> j) & 1 == 1
+    }
+
+    /// A tree of given parents. None unless `is_valid_tree`, or if there are
+    /// fewer tokens than nodes.
+    pub fn from_parents(parents: &[u8], tokens: &[u32], n_nodes: usize) -> Option<TreePlan>
+        ensures refused { result ≡ None → specs.valid_tree parents.now n_nodes → length tokens.now < n_nodes }
+        ensures built {
+            (plan : _) → result ≡ Some plan →
+              (specs.valid_tree parents.now n_nodes) × (plan.n_nodes ≡ n_nodes)
+              × ((i : ℕ) → i < n_nodes → item_at plan.parents i ≡ item_at parents.now i)
+              × ((i : ℕ) → i < n_nodes → item_at plan.tokens i ≡ item_at tokens.now i)
+        }
+    {
+        if !is_valid_tree(parents, n_nodes) {
+            return None;
+        }
+        if tokens.len() < n_nodes {
+            return None;
+        }
+        let mut plan = TreePlan::root(tokens[0]);
+        let mut i = 1usize;
+        while i < n_nodes {
+            let _ = plan.push(parents[i] as usize, tokens[i]);
+            i += 1;
+        }
+        Some(plan)
+    }
+}
+
+/// What a tree kernel reads behind the `step` pointer, in 656 bytes: the four
+/// words that it reads today, and then the tree. In C:
+///
+///   struct TreeStep { int anchor, P, ring, live;
+///                     uint8_t depth[64]; int8_t parent[64]; uint64_t anc_mask[64]; };
+///
+/// The KV slot of row i is P + i, and its RoPE position is P + depth[i].
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TreeStep {
+    /// The pending token, which is the root.
+    pub anchor: u32,
+    /// How many positions are committed.
+    pub committed: u32,
+    pub ring: u32,
+    /// How many of the rows are nodes. The others see no node at all.
+    pub live: u32,
+    pub depth: [u8; 64],
+    /// The root's is 255, which C reads as -1.
+    pub parent: [u8; 64],
+    pub anc_mask: [u64; 64],
+}
+
+/// The size of a `TreeStep`.
+pub const STEP_BYTES: usize = 656;
+
+impl TreePlan {
+    /// The descriptor of this tree for a kernel.
+    pub fn step(&self, committed: u32, ring: u32) -> TreeStep
+        ensures same {
+            (result.live ≡ self.now.n_nodes) × (result.depth ≡ self.now.depths)
+            × (result.anc_mask ≡ self.now.anc_mask) × (result.parent ≡ set self.now.parents 0 255)
+            × (result.committed ≡ committed) × (result.ring ≡ ring)
+            × (item_at self.now.tokens 0 ≡ Some result.anchor)
+        }
+    {
+        TreeStep {
+            anchor: self.tokens[0],
+            committed,
+            ring,
+            live: self.n_nodes,
+            depth: self.depths,
+            parent: written(self.parents, 0, 255),
+            anc_mask: self.anc_mask,
+        }
+    }
+}
+
+impl TreeStep {
+    /// The bytes to upload, as C lays them out on a little-endian machine.
+    pub fn bytes(&self) -> [u8; 656] {
+        let mut out = [0u8; 656];
+        put(&mut out, 0, self.anchor as u64, 4);
+        put(&mut out, 4, self.committed as u64, 4);
+        put(&mut out, 8, self.ring as u64, 4);
+        put(&mut out, 12, self.live as u64, 4);
+        let mut i = 0usize;
+        while i < 64 {
+            out[16 + i] = self.depth[i];
+            out[80 + i] = self.parent[i];
+            put(&mut out, 144 + 8 * i, self.anc_mask[i], 8);
+            i += 1;
+        }
+        out
+    }
+}
+
+// Writes the low `n` bytes of a word, lowest first.
+fn put(out: &mut [u8; 656], at: usize, word: u64, n: usize)
+    requires { at + n ≤ 656 × n ≤ 8 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[at + i] = ((word >> (8 * i)) & 255) as u8;
+        i += 1;
+    }
+}
+
+// A copy of an array with one entry changed.
+#[inline(always)]
+fn written<T: Copy>(mut all: [T; 64], i: usize, value: T) -> [T; 64]
+    requires { i < 64 }
+    ensures { result ≡ set all i value }
+{
+    all[i] = value;
+    all
+}

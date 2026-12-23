@@ -1,0 +1,230 @@
+//! The cache folder and what `curl` has to do to fill it.
+//!
+//! A file `NAME` arrives as `NAME.<etag>.part`. `NAME.etag` is written once that is whole, and then the part gets its
+//! final name, so a model file under its final name is always complete. A part that a stopped run left is
+//! continued, but only for the same content, since its name has the etag.
+
+use std::fs::{self, File, OpenOptions};
+
+use crate::sanitize::{is_safe_path_segment, is_safe_segment_byte};
+use crate::select::{RepoFile, is_safe_relative_path, parse_listing, select_files};
+use crate::spec::HfSpec;
+
+const SITE: &str = "https://huggingface.co";
+
+// ---- Curl
+
+/// One run of `curl`. It succeeded if the exit status is 0.
+#[derive(Clone, PartialEq)]
+pub struct CurlRequest {
+    /// The arguments after the program's name. None of them is secret.
+    pub args: Vec<String>,
+    /// What to write to its standard input: a config with the token's header, or nothing. Other users can see a
+    /// process's arguments, so the token isn't one of them.
+    pub stdin: String,
+}
+
+/// Runs `curl`. The library has no way to start a process, so the program that uses this crate has to give one.
+pub trait Transport {
+    fn run(&mut self, request: &CurlRequest) -> Result<(), String>;
+}
+
+/// `offset` is how much of the file `output` has already.
+fn request(url: String, output: &str, offset: u64, token: Option<&str>) -> Result<CurlRequest, String> {
+    let mut args: Vec<String> = Vec::new();
+    // `--fail` keeps an error page out of the file, and `-q` keeps the user's own settings out of this.
+    for arg in ["-q", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--retry", "5",
+                "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60"] {
+        args.push(String::from(arg));
+    }
+    if offset > 0 {
+        args.push(String::from("--continue-at"));
+        args.push(offset.to_string());
+    }
+    let mut stdin = String::new();
+    if let Some(token) = token {
+        // These bytes can end neither the quoted value nor the header. The error doesn't repeat a token.
+        if token.is_empty() || !token.bytes().all(is_safe_segment_byte) {
+            return Err(String::from("`HF_TOKEN` isn't a Hugging Face token"));
+        }
+        args.push(String::from("--config"));
+        args.push(String::from("-"));
+        stdin = format!("header = \"Authorization: Bearer {token}\"\n");
+    }
+    args.push(String::from("--output"));
+    args.push(String::from(output));
+    args.push(String::from("--url"));
+    args.push(url);
+    Ok(CurlRequest { args, stdin })
+}
+
+/// Fetches a repo's listing, for `parse_listing`.
+pub fn listing_request(spec: &HfSpec, output: &str, token: Option<&str>) -> Result<CurlRequest, String> {
+    let HfSpec { owner, repo, revision, .. } = spec;
+    request(format!("{SITE}/api/models/{owner}/{repo}/tree/{revision}?recursive=true"), output, 0, token)
+}
+
+/// Fetches a file from `offset` on, and appends it to `output`.
+pub fn file_request(spec: &HfSpec, path: &str, output: &str, offset: u64, token: Option<&str>)
+    -> Result<CurlRequest, String> {
+    if !is_safe_relative_path(path) {
+        return Err(format!("{path:?} is an unsafe name"));
+    }
+    let HfSpec { owner, repo, revision, .. } = spec;
+    request(format!("{SITE}/{owner}/{repo}/resolve/{revision}/{path}"), output, offset, token)
+}
+
+// ---- The environment
+
+fn set(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|it| !it.is_empty())
+}
+
+pub fn token_from_env() -> Option<String> {
+    set("HF_TOKEN")
+}
+
+pub(crate) fn root_from(cache: Option<String>, home: Option<String>) -> Result<String, String> {
+    // The XDG rules ignore a path that isn't absolute.
+    match (cache.filter(|it| it.starts_with('/')), home) {
+        (Some(cache), _) => Ok(format!("{cache}/llama.rattle/hf")),
+        (None, Some(home)) => Ok(format!("{home}/.cache/llama.rattle/hf")),
+        (None, None) => Err(String::from("a download needs a cache folder, so set `XDG_CACHE_HOME`")),
+    }
+}
+
+/// `$XDG_CACHE_HOME/llama.rattle/hf`, or the same in `~/.cache`.
+pub fn cache_root() -> Result<String, String> {
+    root_from(set("XDG_CACHE_HOME"), set("HOME"))
+}
+
+// ---- The cache
+
+fn failed<T: std::fmt::Display>(what: &str, path: &str, error: T) -> String {
+    format!("can't {what} `{path}`: {error}")
+}
+
+/// A file's size, or None if there is no such file.
+fn size_of(path: &str) -> Option<u64> {
+    fs::metadata(path).ok().filter(|it| it.is_file()).map(|it| it.len())
+}
+
+/// Where a file of a repo is kept. None if its name is unsafe.
+pub fn cached_path(root: &str, spec: &HfSpec, path: &str) -> Option<String> {
+    let folder = spec.folder();
+    // The fields of a spec are public, so one may not come from `HfSpec::parse`.
+    if !is_safe_path_segment(spec.owner.as_bytes()) || !is_safe_path_segment(spec.repo.as_bytes()) {
+        return None;
+    }
+    if is_safe_relative_path(path) { Some(format!("{root}/{folder}/{path}")) } else { None }
+}
+
+/// Whether the cache has a whole file. One with no etag beside it was put there by the user, and only its size counts.
+fn is_cached(target: &str, file: &RepoFile) -> bool {
+    size_of(target) == Some(file.size)
+        && fs::read_to_string(format!("{target}.etag")).map_or(true, |it| it == file.etag)
+}
+
+/// The paths of a model's files, if the cache has all of them.
+pub fn cached_files(root: &str, spec: &HfSpec, files: &[RepoFile]) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    for file in files {
+        let target = cached_path(root, spec, &file.path)?;
+        if !is_cached(&target, file) {
+            return None;
+        }
+        paths.push(target);
+    }
+    Some(paths)
+}
+
+fn create_parent(path: &str) -> Result<(), String> {
+    match path.rsplit_once('/') {
+        Some((folder, _)) => fs::create_dir_all(folder).map_err(|error| failed("create", folder, error)),
+        None => Ok(()),
+    }
+}
+
+fn download<T: Transport>(spec: &HfSpec, file: &RepoFile, target: &str, token: Option<&str>, transport: &mut T)
+    -> Result<(), String> {
+    if !is_safe_path_segment(file.etag.as_bytes()) {
+        return Err(format!("`{}` has no usable hash in the repo's listing", file.path));
+    }
+    create_parent(target)?;
+    let part = format!("{target}.{}.part", file.etag);
+    let lock = OpenOptions::new().create(true).append(true).open(&part);
+    let lock = lock.map_err(|error| failed("write", &part, error))?;
+    if lock.try_lock().is_err() {
+        return Err(format!("another process is downloading `{}`", file.path));
+    }
+    // It may have finished since the first look.
+    if is_cached(target, file) {
+        let _ = fs::remove_file(&part);
+        return Ok(());
+    }
+
+    let mut have = size_of(&part).unwrap_or(0);
+    if have > file.size {
+        lock.set_len(0).map_err(|error| failed("write", &part, error))?;
+        have = 0;
+    }
+    if have < file.size {
+        let request = file_request(spec, &file.path, &part, have, token)?;
+        transport.run(&request).map_err(|error| format!("can't download `{}`: {error}", file.path))?;
+        have = size_of(&part).unwrap_or(0);
+    }
+    if have != file.size {
+        return Err(format!("`{}` has {have} of {} bytes, and another run continues it", file.path, file.size));
+    }
+
+    // Curl wrote through a file of its own, but this syncs the same content.
+    File::open(&part).and_then(|it| it.sync_all()).map_err(|error| failed("write", &part, error))?;
+    // The old file goes first, so it is never beside the new one's etag.
+    if size_of(target).is_some() {
+        fs::remove_file(target).map_err(|error| failed("replace", target, error))?;
+    }
+    let etag = format!("{target}.etag");
+    fs::write(&etag, &file.etag).map_err(|error| failed("write", &etag, error))?;
+    fs::rename(&part, target).map_err(|error| failed("write", target, error))
+}
+
+/// The repo's files, from Hugging Face, or as an earlier run saw them if that fails.
+fn listing<T: Transport>(root: &str, spec: &HfSpec, token: Option<&str>, transport: &mut T)
+    -> Result<Vec<RepoFile>, String> {
+    // No file of a repo has either name, since those end in `.gguf`.
+    let saved = cached_path(root, spec, &format!("{}.listing", spec.revision))
+        .ok_or_else(|| String::from("the repo has an unsafe name"))?;
+    let fresh = format!("{saved}.{}.part", std::process::id());
+    create_parent(&saved)?;
+    let request = listing_request(spec, &fresh, token)?;
+    let read = |path: &str| {
+        let text = fs::read_to_string(path).map_err(|error| failed("read", path, error))?;
+        parse_listing(&text)
+    };
+    let result = transport.run(&request).and_then(|_| read(&fresh));
+    match result {
+        Ok(files) => {
+            // This copy only helps a later run with no network, so failing to keep it isn't an error.
+            let _ = fs::rename(&fresh, &saved);
+            Ok(files)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&fresh);
+            read(&saved).map_err(|_| format!("can't list `{}/{}`: {error}", spec.owner, spec.repo))
+        }
+    }
+}
+
+/// The paths of a model's files in the cache, in the order of its shards, after downloading what is missing. The first
+/// is the one to open. `root` is `cache_root()`, and `token` is only needed for a private or gated repo.
+pub fn fetch<T: Transport>(root: &str, spec: &HfSpec, token: Option<&str>, transport: &mut T)
+    -> Result<Vec<String>, String> {
+    let files = select_files(spec, &listing(root, spec, token, transport)?)?;
+    for file in &files {
+        let target = cached_path(root, spec, &file.path).ok_or_else(|| format!("{:?} is an unsafe name", file.path))?;
+        if !is_cached(&target, file) {
+            download(spec, file, &target, token, transport)?;
+        }
+    }
+    cached_files(root, spec, &files).ok_or_else(|| String::from("a shard changed while the others were downloaded"))
+}

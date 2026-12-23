@@ -1,0 +1,25 @@
+//! GGUF models from Hugging Face, named as llama.cpp's `-hf` names them.
+//!
+//! `spec` reads `owner/repo:quant`, `select` picks the files of that quant from the repo's listing, and `download`
+//! keeps them in `$XDG_CACHE_HOME/llama.rattle/hf/<owner>--<repo>/`.
+//!
+//! This is safe code in the Rust dialect, with zero FFI and zero `unsafe`. Every name that comes from the command line
+//! or from the network has to pass `sanitize`, in plain Rattle and with contracts, before it is part of a path.
+//!
+//! Rattle's library can't start a process, so this crate says which `curl` commands to run and a `Transport` that its
+//! user gives runs them.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod download;
+pub mod sanitize;
+pub mod select;
+pub mod spec;
+#[cfg(test)]
+mod tests;
+
+pub use download::{CurlRequest, Transport, cache_root, fetch, token_from_env};
+pub use sanitize::{is_safe_path_segment, is_safe_segment_byte, shard_index_valid};
+pub use select::{RepoFile, parse_listing, select_files};
+pub use spec::HfSpec;

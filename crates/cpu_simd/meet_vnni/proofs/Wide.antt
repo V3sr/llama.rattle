@@ -1,0 +1,177 @@
+-- What the code's vectors of 512 bits hold, lane by lane.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.Proofs.Lanes use joined-add, joined-cong, joined-lanes, lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use Size, bits, joined, lane, size32, size64, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from native.Bits use bit_xor_self
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt, zero-add
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Both halves alike
+
+abbrev pub twice : ℕ → ℕ
+twice v = v % 2 ^ 256 + 2 ^ 256 * (v % 2 ^ 256)
+
+own_half : (size : Size) (n v : ℕ)
+    → bits size * n ≡ 256
+    → joined size n (λ k. lane size k v) ≡ v % 2 ^ 256
+own_half size n v same =
+    let none : bits size * 0 ≡ 0 = omega in
+    joined-cong size n _ _ (λ k _. ap (λ k. lane size k v) (sym (zero-add k)))
+    ∙ joined-lanes size 0 n v
+    ∙ rw (none, same) (ap (λ n. n % 2 ^ 256) omega)
+
+pub twice-lane : (size : Size) (n k v : ℕ)
+    → bits size * n ≡ 256
+    → k < n + n
+    → lane size k (twice v) ≡ lane size (k % n) v
+twice-lane size n k v same is_in =
+    let has : 0 < n = omega in
+    let lanes = λ (k : ℕ). lane size (k % n) v in
+    let low : joined size n lanes ≡ v % 2 ^ 256 =
+      joined-cong size n _ _ (λ k is_low. ap (λ k. lane size k v) (mod-eq_of_lt is_low))
+      ∙ own_half size n v same in
+    let high : joined size n (λ k. lanes (n + k)) ≡ v % 2 ^ 256 =
+      joined-cong size n _ _ (λ k is_low. ap (λ k. lane size k v) (again n k is_low))
+      ∙ own_half size n v same in
+    let all : joined size (n + n) lanes ≡ twice v =
+      joined-add size n n lanes ∙ rw (low, high, same) refl in
+    rw (← all) (lane-joined size k (n + n) lanes is_in ∙ mod-eq_of_lt (lane-lt size (k % n) v))
+  where
+    again : (n k : ℕ) → k < n → (n + k) % n ≡ k
+    again n k is_low = grind
+
+-- ## Lanes of 32 bits
+
+abbrev pub lanes : (ℕ → ℕ) → ℕ
+lanes = joined size32 16
+
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = lanes λ k. V.on_integers V.sum size32 (lane size32 k a) (lane size32 k b)
+
+abbrev pub times : ℕ → ℕ → ℕ
+times a b = lanes λ k. V.on_integers V.product size32 (lane size32 k a) (lane size32 k b)
+
+abbrev pub none_of : ℕ → ℕ
+none_of a = lanes λ k. V.on_integers V.differing_bits size32 (lane size32 k a) (lane size32 k a)
+
+pub none-lane : (r a : ℕ) → r < 16 → lane size32 r (none_of a) ≡ 0
+none-lane r a is_in = lane-joined size32 r 16 _ is_in ∙ rw (bit_xor_self (lane size32 r a)) refl
+
+-- ## Four activations of each token
+
+four_cases : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → (m : ℕ) → m < 4 → P m
+four_cases P a b c d zero is_in = a
+four_cases P a b c d (suc zero) is_in = b
+four_cases P a b c d (suc (suc zero)) is_in = c
+four_cases P a b c d (suc (suc (suc zero))) is_in = d
+four_cases P a b c d (suc (suc (suc (suc m)))) is_in = absurd omega
+
+abbrev pub blocks : (order a : ℕ) → ℕ
+blocks order a = joined size64 8 λ k.
+    lane size64 (V.picked order (k / 2) * 2 + k % 2) (cond (ltb k 4) a a)
+
+abbrev pub shuffled : (order a : ℕ) → ℕ
+shuffled order a = lanes λ k. lane size32 (V.picked order k) a
+
+-- Every pair of `order`'s bits is `q`.
+abbrev pub Repeats : (order q : ℕ) → Type 0
+Repeats order q = (m : ℕ) → m < 4 → order / 4 ^ m % 4 ≡ q
+
+pub repeats0 : Repeats 0x00 0
+repeats0 = four_cases (λ m. 0x00 / 4 ^ m % 4 ≡ 0) refl refl refl refl
+
+pub repeats1 : Repeats 0x55 1
+repeats1 = four_cases (λ m. 0x55 / 4 ^ m % 4 ≡ 1) refl refl refl refl
+
+pub repeats2 : Repeats 0xaa 2
+repeats2 = four_cases (λ m. 0xaa / 4 ^ m % 4 ≡ 2) refl refl refl refl
+
+pub repeats3 : Repeats 0xff 3
+repeats3 = four_cases (λ m. 0xff / 4 ^ m % 4 ≡ 3) refl refl refl refl
+
+-- `order` picks block `h` of the low two for both low blocks, and of the high two for both high ones.
+abbrev pub PicksBlock : (order h : ℕ) → Type 0
+PicksBlock order h = (m : ℕ) → m < 4 → order / 4 ^ m % 4 ≡ m / 2 * 2 + h
+
+pub picks-low : PicksBlock 0xa0 0
+picks-low = four_cases (λ m. 0xa0 / 4 ^ m % 4 ≡ m / 2 * 2 + 0) refl refl refl refl
+
+pub picks-high : PicksBlock 0xf5 1
+picks-high = four_cases (λ m. 0xf5 / 4 ^ m % 4 ≡ m / 2 * 2 + 1) refl refl refl refl
+
+either : (is_low : Bool) (a : ℕ) → cond is_low a a ≡ a
+either true a = refl
+either false a = refl
+
+pub block-lane : (order h k a : ℕ)
+    → PicksBlock order h
+    → k < 8
+    → lane size64 k (blocks order a) ≡ lane size64 (4 * (k / 4) + 2 * h + k % 2) a
+block-lane order h k a picks is_in =
+    let pick = picks (k / 2) omega in
+    let small : k / 2 / 4 ≡ 0 = omega in
+    let same : k / 2 % 4 ≡ k / 2 = omega in
+    let index : V.picked order (k / 2) * 2 + k % 2 ≡ 4 * (k / 4) + 2 * h + k % 2 =
+      rw (small, same, pick) omega in
+    lane-joined size64 k 8 _ is_in
+    ∙ rw (either (ltb k 4) a, index) (mod-eq_of_lt (lane-lt size64 _ a))
+
+-- Lane `r` of the source of a product: four activations of token `r / 8`, from `16 * h + 4 * q` on.
+pub source-lane : (blocks_order h order q r a : ℕ)
+    → PicksBlock blocks_order h
+    → h < 2
+    → Repeats order q
+    → q < 4
+    → r < 16
+    → lane size32 r (shuffled order (blocks blocks_order a)) ≡ lane size32 (8 * (r / 8) + 4 * h + q) a
+source-lane blocks_order h order q r a picks is_half repeats is_part is_in =
+    let i = r / 4 * 4 + q in
+    let index : V.picked order r ≡ i = rw (repeats (r % 4) omega) refl in
+    let split : 2 * (i / 2) + i % 2 ≡ i = omega in
+    let outer : 2 * (4 * (i / 2 / 4) + 2 * h + i / 2 % 2) + i % 2 ≡ 8 * (r / 8) + 4 * h + q = omega in
+    lane-joined size32 r 16 _ is_in
+    ∙ mod-eq_of_lt (lane-lt size32 _ _)
+    ∙ ap (λ i. lane size32 i (blocks blocks_order a)) (index ∙ sym split)
+    ∙ sym (lane-lane size32 size64 2 (i % 2) (i / 2) (blocks blocks_order a) refl omega)
+    ∙ ap (lane size32 (i % 2)) (block-lane blocks_order h (i / 2) a picks omega)
+    ∙ lane-lane size32 size64 2 (i % 2) _ a refl omega
+    ∙ ap (λ i. lane size32 i a) outer
+
+-- ## Products
+
+abbrev pub dot : (sum a b : ℕ) → ℕ
+dot sum a b = lanes λ k. lane size32 k sum + W.byte_products (lane size32 k a) (lane size32 k b)
+
+abbrev pub widened : ℕ → ℕ
+widened = sign_extended size8 size32
+
+-- `a` is the source, and `x` has its four bytes in this lane.
+pub dot-lane : (sum a b r p : ℕ) (x w : ℕ → ℕ)
+    → r < 16
+    → ((j : ℕ) → j < 4 → lane size8 j (lane size32 r a) ≡ x j)
+    → ((j : ℕ) → j < 4 → widened (lane size8 (4 * r + j) b) ≡ w j)
+    → p ≡ x 0 * w 0 + x 1 * w 1 + x 2 * w 2 + x 3 * w 3
+    → lane size32 r (dot sum a b) ≡ (lane size32 r sum + p) % 2 ^ 32
+dot-lane sum a b r p x w is_in has_x has_w same =
+    let weight : (j : ℕ) → j < 4 → widened (lane size8 j (lane size32 r b)) ≡ w j =
+      λ j is_byte. rw (lane-lane size8 size32 4 j r b refl is_byte) (has_w j is_byte) in
+    lane-joined size32 r 16 _ is_in
+    ∙ rw (has_x 0 omega, has_x 1 omega, has_x 2 omega, has_x 3 omega, weight 0 omega,
+        weight 1 omega, weight 2 omega, weight 3 omega, same)
+        refl
+
+pub plus-lane : (r a b : ℕ)
+    → r < 16
+    → lane size32 r (plus a b) ≡ (lane size32 r a + lane size32 r b) % 2 ^ 32
+plus-lane r a b is_in = lane-joined size32 r 16 _ is_in
+
+pub times-lane : (r a b : ℕ)
+    → r < 16
+    → lane size32 r (times a b) ≡ lane size32 r a * lane size32 r b % 2 ^ 32
+times-lane r a b is_in = lane-joined size32 r 16 _ is_in

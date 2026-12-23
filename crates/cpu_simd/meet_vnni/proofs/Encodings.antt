@@ -1,0 +1,44 @@
+-- The bytes of the forms that the code uses, in registers from 8 to 31 too. They are what GNU `as` gives.
+
+from RattleAssembly.Encoding use assemble
+from RattleAssembly.Notation use
+    Instruction, indexed, rax, rsi, size32, vaddress, vpbroadcast, vpmull, vpshufd, vreg, vxor
+from RattleAssembly.WideNotation use vpdpbusd, vshufi64x2, wide
+from Prim.Native.Nat use ℕ
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev Is : Instruction → List ℕ → Type 0
+Is it bytes = assemble true [ it ] ≡ some bytes
+
+-- vpdpbusd zmm10, zmm18, zmm0
+pub products-from_high : Is (vpdpbusd 10 18 (vreg 0)) [ 0x62, 0x72, 0x6d, 0x40, 0x50, 0xd0 ]
+products-from_high = refl
+
+-- vpdpbusd zmm17, zmm21, zmm7
+pub products-to_high : Is (vpdpbusd 17 21 (vreg 7)) [ 0x62, 0xe2, 0x55, 0x40, 0x50, 0xcf ]
+products-to_high = refl
+
+-- {disp32} vpbroadcastd zmm18, dword ptr [rsi + rax*4 + 0x1c]
+pub broadcast-to_high :
+    Is (wide (vpbroadcast size32 18 (vaddress (indexed rsi rax size32 0x1c))))
+      [ 0x62, 0xe2, 0x7d, 0x48, 0x58, 0x94, 0x86, 0x1c, 0x00, 0x00, 0x00 ]
+broadcast-to_high = refl
+
+-- vpshufd zmm21, zmm19, 0x55
+pub shuffle-high : Is (wide (vpshufd 21 19 0x55)) [ 0x62, 0xa1, 0x7d, 0x48, 0x70, 0xeb, 0x55 ]
+shuffle-high = refl
+
+-- vshufi64x2 zmm19, zmm18, zmm18, 0xa0
+pub blocks-high : Is (vshufi64x2 19 18 (vreg 18) 0xa0) [ 0x62, 0xa3, 0xed, 0x40, 0x43, 0xda, 0xa0 ]
+blocks-high = refl
+
+-- vpmulld zmm25, zmm25, zmm8
+pub multiply-high : Is (wide (vpmull size32 25 25 (vreg 8))) [ 0x62, 0x42, 0x35, 0x40, 0x40, 0xc8 ]
+multiply-high = refl
+
+-- vxorps zmm10, zmm10, zmm10
+pub zeroes : Is (wide (vxor size32 10 10 (vreg 10))) [ 0x62, 0x51, 0x2c, 0x48, 0x57, 0xd2 ]
+zeroes = refl

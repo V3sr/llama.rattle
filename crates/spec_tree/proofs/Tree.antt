@@ -1,0 +1,203 @@
+-- What follows for every valid tree. These are facts about lists alone, by
+-- induction over the nodes, and the functions cite them.
+from Rattle.spec_tree.specs use ancestor, depths_follow, masks_follow, survival_falls, path_down, up, valid_tree
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, inl, inr, length, refl, true, ℕ,
+    ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌||◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌^◌, ◌*◌, ◌⊎◌
+from native.Bits use bit_or-lt-two-pow, one-test_bit, bit_and-one, test_bit, test_bit-bit_or, test_bit_def, test_bit-mul-two-pow, test_bit-zero, two-pow-le-two-pow, two-pow-lt-two-pow
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-set, set
+from native.Nat use one-mul
+from std.Path use ap, sym, ◌∙◌
+
+-- One bit of a power of two.
+pub power-bit : (i j : ℕ) → test_bit (2 ^ i) j ≡ eqb j i
+power-bit i j =
+    let shifted : test_bit (1 * 2 ^ i) j ≡ test_bit (2 ^ i) j = ap (λ n. test_bit n j) (one-mul (2 ^ i)) in
+    grind (sym shifted, test_bit-mul-two-pow i 1 j, one-test_bit (j - i))
+
+-- A parent as get_or has it, which is how `up` steps.
+pub step-up : (parents : List ℕ) (i p : ℕ) → get_elem? parents i ≡ Some p → get_or parents i 0 ≡ p
+step-up parents i p is = grind (get_elem?-eq-get_or parents 0 (at_bound parents i is), is)
+
+pub root-stays : (parents : List ℕ) (k : ℕ) → get_elem? parents 0 ≡ Some 0 → up parents k 0 ≡ 0
+root-stays parents zero is = refl
+root-stays parents (suc k) is =
+    ap (λ n. up parents k n) (step-up parents 0 0 is) ∙ root-stays parents k is
+
+-- Theorem tree_depth_bound: no node is deeper than its number.
+pub tree_depth_bound : (fuel : ℕ) (parents depths : List ℕ) (n : ℕ) → valid_tree parents n → depths_follow parents depths n →
+    (i d : ℕ) → i < fuel → i < n → get_elem? depths i ≡ Some d → d ≤ i
+tree_depth_bound zero parents depths n tree deep i d early inside is = absurd (omega only early)
+tree_depth_bound (suc fuel) parents depths n tree deep zero d early inside is = grind only (deep.0, is)
+tree_depth_bound (suc fuel) parents depths n tree deep (suc i) d early inside is =
+    let p = has_some parents (suc i) (omega (tree.2, inside)) in
+    let below : p.0 < suc i = tree.4 (suc i) p.0 omega inside p.1 in
+    let e = has_some depths p.0 (omega (at_bound depths (suc i) is, below)) in
+    let least : e.0 ≤ p.0 =
+      tree_depth_bound fuel parents depths n tree deep p.0 e.0 (omega (below, early)) (omega (below, inside)) e.1 in
+    let mine : get_elem? depths (suc i) ≡ Some (e.0 + 1) = deep.1 (suc i) p.0 e.0 omega inside p.1 e.1 in
+    grind only (mine, is, least, below)
+
+-- Theorem anc_mask_exact: a bit is set just where there is an ancestor.
+pub mask_sound : (fuel : ℕ) (parents masks : List ℕ) (n : ℕ) → valid_tree parents n → masks_follow parents masks n →
+    (i j m : ℕ) → i < fuel → i < n → get_elem? masks i ≡ Some m → test_bit m j ≡ true → ancestor parents j i × (j ≤ i)
+mask_sound zero parents masks n tree masked i j m early inside is bit = absurd (omega only early)
+mask_sound (suc fuel) parents masks n tree masked zero j m early inside is bit =
+    let one : m ≡ 1 = grind only (masked.0, is) in
+    let none : j ≡ 0 = grind only (ap (λ w. test_bit w j) one, one-test_bit j, bit) in
+    ((0, sym none), omega only none)
+mask_sound (suc fuel) parents masks n tree masked (suc i) j m early inside is bit =
+    let p = has_some parents (suc i) (omega (tree.2, inside)) in
+    let below : p.0 < suc i = tree.4 (suc i) p.0 omega inside p.1 in
+    let e = has_some masks p.0 (omega (at_bound masks (suc i) is, below)) in
+    let mine : get_elem? masks (suc i) ≡ Some (bit_or e.0 (2 ^ suc i)) = masked.1 (suc i) p.0 e.0 omega inside p.1 e.1 in
+    let word : m ≡ bit_or e.0 (2 ^ suc i) = grind only (mine, is) in
+    let cases : (test_bit e.0 j ≡ true) ⊎ (j ≡ suc i) =
+      grind only (ap (λ w. test_bit w j) word, test_bit-bit_or e.0 (2 ^ suc i) j, power-bit (suc i) j, bit) in
+    elim cases [
+        inl above ↦
+          let known = mask_sound fuel parents masks n tree masked p.0 j e.0 (omega (below, early)) (omega (below, inside)) e.1 above in
+          ((suc known.0.0, ap (λ v. up parents known.0.0 v) (step-up parents (suc i) p.0 p.1) ∙ known.0.1),
+           omega (known.1, below))
+      | inr same ↦ ((0, sym same), omega only same)
+    ]
+
+pub mask_complete : (k : ℕ) (parents masks : List ℕ) (n : ℕ) → valid_tree parents n → masks_follow parents masks n →
+    (i m : ℕ) → i < n → get_elem? masks i ≡ Some m → test_bit m (up parents k i) ≡ true
+mask_complete k parents masks n tree masked zero m inside is =
+    let one : m ≡ 1 = grind only (masked.0, is) in
+    grind only (ap (λ w. test_bit w (up parents k 0)) one, root-stays parents k tree.3, one-test_bit (up parents k 0),
+                ap (λ v. test_bit 1 v) (root-stays parents k tree.3), one-test_bit 0)
+mask_complete zero parents masks n tree masked (suc i) m inside is =
+    let p = has_some parents (suc i) (omega (tree.2, inside)) in
+    let below : p.0 < suc i = tree.4 (suc i) p.0 omega inside p.1 in
+    let e = has_some masks p.0 (omega (at_bound masks (suc i) is, below)) in
+    let mine : get_elem? masks (suc i) ≡ Some (bit_or e.0 (2 ^ suc i)) = masked.1 (suc i) p.0 e.0 omega inside p.1 e.1 in
+    let word : m ≡ bit_or e.0 (2 ^ suc i) = grind only (mine, is) in
+    grind only (ap (λ w. test_bit w (suc i)) word, test_bit-bit_or e.0 (2 ^ suc i) (suc i), power-bit (suc i) (suc i))
+mask_complete (suc k) parents masks n tree masked (suc i) m inside is =
+    let p = has_some parents (suc i) (omega (tree.2, inside)) in
+    let below : p.0 < suc i = tree.4 (suc i) p.0 omega inside p.1 in
+    let e = has_some masks p.0 (omega (at_bound masks (suc i) is, below)) in
+    let mine : get_elem? masks (suc i) ≡ Some (bit_or e.0 (2 ^ suc i)) = masked.1 (suc i) p.0 e.0 omega inside p.1 e.1 in
+    let word : m ≡ bit_or e.0 (2 ^ suc i) = grind only (mine, is) in
+    let above : test_bit e.0 (up parents k p.0) ≡ true =
+      mask_complete k parents masks n tree masked p.0 e.0 (omega (below, inside)) e.1 in
+    let there : up parents (suc k) (suc i) ≡ up parents k p.0 =
+      ap (λ v. up parents k v) (step-up parents (suc i) p.0 p.1) in
+    ap (λ v. test_bit m v) there
+      ∙ grind only (ap (λ w. test_bit w (up parents k p.0)) word, test_bit-bit_or e.0 (2 ^ suc i) (up parents k p.0), above)
+
+-- Every node is below the root.
+pub root-above : (fuel : ℕ) (parents : List ℕ) (n i : ℕ) → valid_tree parents n → i < fuel → i < n → ancestor parents 0 i
+root-above zero parents n i tree early inside = absurd (omega only early)
+root-above (suc fuel) parents n zero tree early inside = (0, refl)
+root-above (suc fuel) parents n (suc i) tree early inside =
+    let p = has_some parents (suc i) (omega (tree.2, inside)) in
+    let below : p.0 < suc i = tree.4 (suc i) p.0 omega inside p.1 in
+    let known = root-above fuel parents n p.0 tree (omega (below, early)) (omega (below, inside)) in
+    (suc known.0, ap (λ v. up parents known.0 v) (step-up parents (suc i) p.0 p.1) ∙ known.1)
+
+-- Theorem anc_mask_bit_self: a node's own bit and the root's are set, and no
+-- bit past its own is, so attention never looks ahead.
+pub anc_mask_bit_self : (parents masks : List ℕ) (n i m : ℕ) → valid_tree parents n → masks_follow parents masks n →
+    i < n → get_elem? masks i ≡ Some m →
+    (test_bit m i ≡ true) × (test_bit m 0 ≡ true) × ((j : ℕ) → test_bit m j ≡ true → j ≤ i)
+anc_mask_bit_self parents masks n i m tree masked inside is =
+    let root = root-above (suc i) parents n i tree omega inside in
+    (mask_complete 0 parents masks n tree masked i m inside is,
+     ap (λ v. test_bit m v) (sym root.1) ∙ mask_complete root.0 parents masks n tree masked i m inside is,
+     λ j bit. (mask_sound (suc i) parents masks n tree masked i j m omega inside is bit).1)
+
+-- ---------------------------------------------------------------------------
+-- One more node
+-- ---------------------------------------------------------------------------
+
+pub tree-more : (parents : List ℕ) (n p : ℕ) → valid_tree parents n → n < 64 → n < length parents → p < n →
+    valid_tree (set parents n p) (n + 1)
+tree-more parents n p tree room wide below =
+    (omega, omega, omega (length-set parents n p),
+     at_set_other parents n 0 p (λ same. absurd (omega (same, below))) ∙ tree.3,
+     λ i q positive inside is.
+       elim (at_set parents n i p is) [
+           inl new ↦ omega (new.0, new.1, below)
+         | inr old ↦ tree.4 i q positive (omega (old.0, inside)) old.1
+       ])
+
+pub depths-more : (parents depths : List ℕ) (n p d : ℕ) → valid_tree parents n → n < length depths → p < n →
+    get_elem? depths p ≡ Some d → depths_follow parents depths n → depths_follow (set parents n p) (set depths n (d + 1)) (n + 1)
+depths-more parents depths n p d tree wide below is deep =
+    (at_set_other depths n 0 (d + 1) (λ same. absurd (omega (same, below))) ∙ deep.0,
+     λ i q e positive inside at_i at_q.
+       elim (at_set parents n i p at_i) [
+           inl new ↦
+             let old_row : get_elem? (set depths n (d + 1)) q ≡ get_elem? depths q =
+               at_set_other depths n q (d + 1) (λ same. absurd (omega (same, new.1, below))) in
+             let same_depth : e ≡ d =
+               grind only (sym old_row ∙ at_q, ap (λ v. get_elem? depths v) new.1, is) in
+             ap (λ v. get_elem? (set depths n (d + 1)) v) new.0
+               ∙ at_set_same depths n (d + 1) wide ∙ ap (λ v. Some (v + 1)) (sym same_depth)
+         | inr old ↦
+             let early : q < i = tree.4 i q positive (omega (old.0, inside)) old.1 in
+             let old_row : get_elem? (set depths n (d + 1)) q ≡ get_elem? depths q =
+               at_set_other depths n q (d + 1) (λ same. absurd (omega (same, early, inside))) in
+             at_set_other depths n i (d + 1) old.0
+               ∙ deep.1 i q e positive (omega (old.0, inside)) old.1 (sym old_row ∙ at_q)
+       ])
+
+pub masks-more : (parents masks : List ℕ) (n p m : ℕ) → valid_tree parents n → n < length masks → p < n →
+    get_elem? masks p ≡ Some m → masks_follow parents masks n →
+    masks_follow (set parents n p) (set masks n (bit_or m (2 ^ n))) (n + 1)
+masks-more parents masks n p m tree wide below is masked =
+    let word = bit_or m (2 ^ n) in
+    (at_set_other masks n 0 word (λ same. absurd (omega (same, below))) ∙ masked.0,
+     λ i q e positive inside at_i at_q.
+       elim (at_set parents n i p at_i) [
+           inl new ↦
+             let old_row : get_elem? (set masks n word) q ≡ get_elem? masks q =
+               at_set_other masks n q word (λ same. absurd (omega (same, new.1, below))) in
+             let same_mask : e ≡ m =
+               grind only (sym old_row ∙ at_q, ap (λ v. get_elem? masks v) new.1, is) in
+             ap (λ v. get_elem? (set masks n word) v) new.0
+               ∙ at_set_same masks n word wide
+               ∙ ap (λ v. Some (bit_or v (2 ^ n))) (sym same_mask) ∙ ap (λ v. Some (bit_or e (2 ^ v))) (sym new.0)
+         | inr old ↦
+             let early : q < i = tree.4 i q positive (omega (old.0, inside)) old.1 in
+             let old_row : get_elem? (set masks n word) q ≡ get_elem? masks q =
+               at_set_other masks n q word (λ same. absurd (omega (same, early, inside))) in
+             at_set_other masks n i word old.0
+               ∙ masked.1 i q e positive (omega (old.0, inside)) old.1 (sym old_row ∙ at_q)
+       ])
+
+-- 1u64 << i, for a bit that the word has.
+pub shifted-one : (i : ℕ) → i < 64 → 1 * 2 ^ i % 2 ^ 64 ≡ 2 ^ i
+shifted-one i small = grind (one-mul (2 ^ i), two-pow-lt-two-pow i 64 small)
+
+-- What a kernel tests: one shift and one `and`.
+pub kernel-test : (m j : ℕ) → eqb (bit_and (m / 2 ^ j) 1) 1 ≡ test_bit m j
+kernel-test m j = grind only (bit_and-one (m / 2 ^ j), test_bit-zero (m / 2 ^ j), test_bit_def m j)
+
+-- Theorem survival-more: a node that survives no more often than its parent keeps the order.
+pub survival-more : (parents survival : List ℕ) (n p own s : ℕ) → valid_tree parents n → n < length survival → p < n →
+    get_elem? survival p ≡ Some s → own ≤ s → survival_falls parents survival n →
+    survival_falls (set parents n p) (set survival n own) (n + 1)
+survival-more parents survival n p own s tree wide below is less falls =
+    (at_set_other survival n 0 own (λ same. absurd (omega (same, below))) ∙ falls.0,
+     λ i q a b positive inside at_i at_a at_b.
+       elim (at_set parents n i p at_i) [
+           inl new ↦
+             let row : get_elem? (set survival n own) q ≡ get_elem? survival q =
+               at_set_other survival n q own (λ same. absurd (omega (same, new.1, below))) in
+             let above : b ≡ s = grind only (sym row ∙ at_b, ap (λ v. get_elem? survival v) new.1, is) in
+             let mine : a ≡ own =
+               grind only (at_a, ap (λ v. get_elem? (set survival n own) v) new.0, at_set_same survival n own wide) in
+             omega (above, mine, less)
+         | inr old ↦
+             let early : q < i = tree.4 i q positive (omega (old.0, inside)) old.1 in
+             let row : get_elem? (set survival n own) q ≡ get_elem? survival q =
+               at_set_other survival n q own (λ same. absurd (omega (same, early, inside))) in
+             falls.1 i q a b positive (omega (old.0, inside)) old.1
+               (sym (at_set_other survival n i own old.0) ∙ at_a) (sym row ∙ at_b)
+       ])

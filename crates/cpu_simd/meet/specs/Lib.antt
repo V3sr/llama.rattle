@@ -1,0 +1,70 @@
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub mod Code
+pub from Code use body as in_avx2
+pub mod SixCode
+pub from SixCode use body as six_in_avx2
+
+from Prim.Native.Nat use ℕ, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.List use get_or
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub at : List ℕ → (index : ℕ) → ℕ
+at all i = get_or all i 0
+
+-- Two neighbouring products.
+abbrev pub pair : (w x : List ℕ) (i k : ℕ) → ℕ
+pair w x i k = min (at w i) 15 * at x k + min (at w (i + 1)) 15 * at x (k + 1)
+
+abbrev pub half : (w x : List ℕ) (i k : ℕ) → ℕ
+half w x i k =
+    pair w x i k + pair w x (i + 32) (k + 4) + pair w x (i + 64) (k + 8)
+    + pair w x (i + 96) (k + 12)
+
+abbrev pub cell : (w x s : List ℕ) (r t : ℕ) → ℕ
+cell w x s r t =
+    half w x (4 * r) (32 * t) * at s (2 * r) + half w x (4 * r + 2) (32 * t + 2) * at s (2 * r + 1)
+    + half w x (4 * r + 128) (32 * t + 16) * at s (2 * r)
+    + half w x (4 * r + 130) (32 * t + 18) * at s (2 * r + 1)
+
+abbrev pub met : (w x s out : List ℕ) (index : ℕ) → ℕ
+met w x s out i = (at out i + cell w x s (i % 8) (i / 8)) % 2 ^ 32
+
+abbrev pub IsMet : (w x s old new : List ℕ) → Type 0
+IsMet w x s old new = (i : ℕ) → i < 128 → at new i ≡ met w x s old i
+
+-- ## Weights of six bits, which count from -32
+
+abbrev pub six : List ℕ → (index : ℕ) → ℕ
+six w i = min (at w i) 63
+
+abbrev pub two : (w x : List ℕ) (i k : ℕ) → ℕ
+two w x i k = six w i * at x k + six w (i + 1) * at x (k + 1)
+
+-- Four products. Those that are below zero count from 2^32.
+abbrev pub quad : (w x : List ℕ) (i k : ℕ) → ℕ
+quad w x i k =
+    (two w x i k + two w x (i + 32) (k + 4) + 2 ^ 32
+      - 32 * (at x k + at x (k + 1) + at x (k + 4) + at x (k + 5)))
+    % 2 ^ 32
+
+-- A signed number of 16 bits in 32.
+abbrev pub signed : ℕ → ℕ
+signed n = n + n / 32768 * 4294901760
+
+-- Sixteen products of a row and a token, which share the factor at `f` and the one after it.
+abbrev pub part : (w x s : List ℕ) (i k f : ℕ) → ℕ
+part w x s i k f =
+    quad w x i k * signed (at s f) + quad w x (i + 2) (k + 2) * signed (at s (f + 1))
+    + quad w x (i + 64) (k + 8) * signed (at s f)
+    + quad w x (i + 66) (k + 10) * signed (at s (f + 1))
+
+abbrev pub six_met : (w x s out : List ℕ) (index : ℕ) → ℕ
+six_met w x s out i =
+    (at out i + part w x s (4 * (i % 8)) (32 * (i / 8)) (2 * (i % 8))
+      + part w x s (4 * (i % 8) + 128) (32 * (i / 8) + 16) (2 * (i % 8) + 16))
+    % 2 ^ 32
+
+abbrev pub IsSixMet : (w x s old new : List ℕ) → Type 0
+IsSixMet w x s old new = (i : ℕ) → i < 128 → at new i ≡ six_met w x s old i

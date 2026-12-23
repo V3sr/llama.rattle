@@ -1,0 +1,174 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Encodings
+mod Factors
+mod Fours
+mod Scales
+mod SixTurns
+mod Sixes
+mod Small
+mod Sources
+mod Turns
+mod Wide
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from Prim.Native.Nat use ℕ, min, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIntegers.Integer use pos, ℤ
+use Rattle.meet_vnni.crate.assembly as assembly
+use Rattle.meet_vnni.crate.needs as needs
+from Rattle.meet.specs use at, cell, half, part, quad
+from Rattle.meet_vnni.crate.proofs.Factors use both, factor, same-product
+from Rattle.meet_vnni.crate.proofs.Small use product
+from Rattle.meet_vnni.specs use half_word, word
+from native.List use get_elem?-eq-get_or, get_or-set-ne, get_or-set_same
+from native.Nat use mod-mul-mod
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub pair-returns {𝓁} : needs.pair-returns-goal {𝓁}
+pair-returns known =
+    let a : known.if-w-lt15.a ≡ min (at known.args.w.now known.args.i) 15 =
+      elim known.if-w-lt15.branch [
+        | inl way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+        | inr way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+      ] in
+    let b : known.if-w-lt15-2.b ≡ min (at known.args.w.now (known.args.i + 1)) 15 =
+      elim known.if-w-lt15-2.branch [
+        | inl way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+        | inr way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+      ] in
+    let x : known.element-x.value ≡ at known.args.x.now known.args.k =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let y : known.element-x-2.value ≡ at known.args.x.now (known.args.k + 1) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let p = product 15 known.if-w-lt15.a known.element-x.value omega omega in
+    let q = product 15 known.if-w-lt15-2.b known.element-x-2.value omega omega in
+    let first : known.wrapping_mul.result ≡ known.if-w-lt15.a * known.element-x.value =
+      omega known.wrapping_mul.ensures.value in
+    let second : known.wrapping_mul-2.result ≡ known.if-w-lt15-2.b * known.element-x-2.value =
+      omega known.wrapping_mul-2.ensures.value in
+    let all : known.wrapping_add.result ≡ known.wrapping_mul.result + known.wrapping_mul-2.result =
+      omega known.wrapping_add.ensures.value in
+    (rw (← a, ← b, ← x, ← y) omega, omega)
+
+pub half-returns {𝓁} : needs.half-returns-goal {𝓁}
+half-returns known =
+    let one = known.pair.ensures.value in
+    let two = known.pair-2.ensures.value in
+    let three = known.pair-3.ensures.value in
+    let four = known.pair-4.ensures.value in
+    let a = known.wrapping_add.ensures.value in
+    let b = known.wrapping_add-2.ensures.value in
+    let c = known.wrapping_add-3.ensures.value in
+    omega
+
+-- Four sums share a factor.
+shared : (a b c d f : ℕ) → a * f + b * f + c * f + d * f ≡ (a + b + c + d) * f
+shared a b c d f = grind
+
+pub cell-returns {𝓁} : needs.cell-returns-goal {𝓁}
+cell-returns known =
+    let s = known.args.s.now in
+    let r = known.args.r in
+    let f : known.element-s.value ≡ factor s r = grind (get_elem?-eq-get_or {A = ℤ} _ (pos 0)) in
+    let twice = both word s r omega in
+    let one = known.half.ensures.value in
+    let two = known.half-2.ensures.value in
+    let three = known.half-3.ensures.value in
+    let four = known.half-4.ensures.value in
+    let sum : known.wrapping_add-3.result
+        ≡ known.half.result + known.half-2.result + known.half-3.result + known.half-4.result =
+      omega (known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value,
+        known.wrapping_add-3.ensures.value) in
+    let own : known.cast_unsigned.result ≡ word (factor s r) =
+      known.cast_unsigned.ensures.value ∙ ap word f in
+    known.wrapping_mul.ensures.value
+    ∙ rw (sum, own, one.0, two.0, three.0, four.0, twice.0, twice.1)
+        (ap (λ n. n % 2 ^ 32) (sym (shared _ _ _ _ _)))
+
+pub meet_vnni8-loop-i-preserved {𝓁} : needs.meet_vnni8-loop-i-preserved-goal {𝓁}
+meet_vnni8-loop-i-preserved known =
+    let (same_end, done, left) = known.loop-i.invariant in
+    (same_end,
+      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
+      λ i is_left. grind get_or-set-ne)
+
+pub meet_vnni8-asm-by_hand {𝓁} : assembly.meet_vnni8 {𝓁}
+meet_vnni8-asm-by_hand _ w x s out valid _ =
+    Turns.implements w.now x.now s.now out.old valid.0.1 valid.1.0.1 valid.1.1.0.0 valid.1.1.1.0.1
+
+pub two-returns {𝓁} : needs.two-returns-goal {𝓁}
+two-returns known =
+    let a : known.if-w-lt63.a ≡ min (at known.args.w.now known.args.i) 63 =
+      elim known.if-w-lt63.branch [
+        | inl way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+        | inr way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+      ] in
+    let b : known.if-w-lt63-2.b ≡ min (at known.args.w.now (known.args.i + 1)) 63 =
+      elim known.if-w-lt63-2.branch [
+        | inl way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+        | inr way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+      ] in
+    let x : known.element-x.value ≡ at known.args.x.now known.args.k =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let y : known.element-x-2.value ≡ at known.args.x.now (known.args.k + 1) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let p = product 63 known.if-w-lt63.a known.element-x.value omega omega in
+    let q = product 63 known.if-w-lt63-2.b known.element-x-2.value omega omega in
+    let first : known.wrapping_mul.result ≡ known.if-w-lt63.a * known.element-x.value =
+      omega known.wrapping_mul.ensures.value in
+    let second : known.wrapping_mul-2.result ≡ known.if-w-lt63-2.b * known.element-x-2.value =
+      omega known.wrapping_mul-2.ensures.value in
+    let all : known.wrapping_add.result ≡ known.wrapping_mul.result + known.wrapping_mul-2.result =
+      omega known.wrapping_add.ensures.value in
+    (rw (← a, ← b, ← x, ← y) omega, omega)
+
+pub quad-returns {𝓁} : needs.quad-returns-goal {𝓁}
+quad-returns known =
+    let args = known.args in
+    let a : known.element-x.value ≡ at args.x.now args.k = grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let b : known.element-x-2.value ≡ at args.x.now (args.k + 1) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let c : known.element-x-3.value ≡ at args.x.now (args.k + 4) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let d : known.element-x-4.value ≡ at args.x.now (args.k + 5) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let one = known.two.ensures.value in
+    let two = known.two-2.ensures.value in
+    let next : at args.x.now (args.k + 4 + 1) ≡ at args.x.now (args.k + 5) =
+      ap (at args.x.now) omega in
+    omega (one, two, a, b, c, d, next, known.wrapping_add.ensures.value,
+      known.wrapping_add-2.ensures.value, known.wrapping_add-3.ensures.value,
+      known.wrapping_add-sum.ensures.value, known.wrapping_mul.ensures.value,
+      known.wrapping_sub.ensures.value)
+
+pub part-returns {𝓁} : needs.part-returns-goal {𝓁}
+part-returns known =
+    let s = known.args.s.now in
+    let f = known.args.f in
+    let is : known.element-s.value ≡ factor s f = grind (get_elem?-eq-get_or {A = ℤ} _ (pos 0)) in
+    let twice = both half_word s f omega in
+    let sum : known.wrapping_add-3.result
+        ≡ (known.quad.result + known.quad-2.result + known.quad-3.result + known.quad-4.result)
+          % 2 ^ 32 =
+      omega (known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value,
+        known.wrapping_add-3.ensures.value) in
+    let own : known.cast_unsigned.result ≡ word (factor s f) =
+      known.cast_unsigned.ensures.value ∙ ap word is in
+    known.wrapping_mul.ensures.value
+    ∙ rw (sum, own, known.quad.ensures.value, known.quad-2.ensures.value,
+        known.quad-3.ensures.value, known.quad-4.ensures.value, twice.0, twice.1)
+        (mod-mul-mod _ _ (2 ^ 32)
+          ∙ sym (same-product _ (factor s f))
+          ∙ ap (λ n. n % 2 ^ 32) (sym (shared _ _ _ _ _)))
+
+pub meet_six_vnni8-loop-i-preserved {𝓁} : needs.meet_six_vnni8-loop-i-preserved-goal {𝓁}
+meet_six_vnni8-loop-i-preserved known =
+    let (same_end, done, left) = known.loop-i.invariant in
+    (same_end,
+      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
+      λ i is_left. grind get_or-set-ne)
+
+pub meet_six_vnni8-asm-by_hand {𝓁} : assembly.meet_six_vnni8 {𝓁}
+meet_six_vnni8-asm-by_hand _ w x s out valid _ =
+    SixTurns.implements w.now x.now s.now out.old valid.0.1 valid.1.0.1 valid.1.1.0.0 valid.1.1.1.0.1

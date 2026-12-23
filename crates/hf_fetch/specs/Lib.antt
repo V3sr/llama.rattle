@@ -1,0 +1,69 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, eqb, false, length, leb, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
+from native.List use get_elem?
+
+-- ---------------------------------------------------------------------------
+-- Path segments
+-- ---------------------------------------------------------------------------
+
+-- 0-9, A-Z, a-z, '-', '.' and '_'.
+abbrev pub safe_byte : ℕ → Bool
+safe_byte b =
+  (leb 48 b && leb b 57) || (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
+  || eqb b 45 || eqb b 46 || eqb b 95
+
+-- The names "." and "..", which a file system reads as directions.
+abbrev pub is_dot : List ℕ → Bool
+is_dot [] = false
+is_dot (a ∷ []) = eqb a 46
+is_dot (_ ∷ _ ∷ _) = false
+
+abbrev pub is_dotdot : List ℕ → Bool
+is_dotdot [] = false
+is_dotdot (_ ∷ []) = false
+is_dotdot (a ∷ b ∷ []) = eqb a 46 && eqb b 46
+is_dotdot (_ ∷ _ ∷ _ ∷ _) = false
+
+abbrev pub all_safe : List ℕ → Type 0
+all_safe seg = (i b : ℕ) → get_elem? seg i ≡ Some b → safe_byte b ≡ true
+
+abbrev pub safe_segment : List ℕ → Type 0
+safe_segment seg =
+  (0 < length seg) × (length seg ≤ 128) × (is_dot seg ≡ false) × (is_dotdot seg ≡ false) × all_safe seg
+
+-- ---------------------------------------------------------------------------
+-- How a file system walks a path
+-- ---------------------------------------------------------------------------
+
+-- Puts a byte at the front of the first name.
+abbrev pub extend : ℕ → List (List ℕ) → List (List ℕ)
+extend b [] = (b ∷ []) ∷ []
+extend b (name ∷ names) = (b ∷ name) ∷ names
+
+-- The names between the slashes of a path.
+abbrev pub split : List ℕ → List (List ℕ)
+split [] = [] ∷ []
+split (b ∷ bs) = cond (eqb b 47) ([] ∷ split bs) (extend b (split bs))
+
+abbrev pub parent : List (List ℕ) → List (List ℕ)
+parent [] = []
+parent (_ ∷ above) = above
+
+-- One step from a folder, which is the list of names that lead to it, the
+-- last one first. An empty name and "." stay, and ".." goes up.
+abbrev pub step : List (List ℕ) → List ℕ → List (List ℕ)
+step at [] = at
+step at (b ∷ bs) =
+  cond (is_dot (b ∷ bs)) at (cond (is_dotdot (b ∷ bs)) (parent at) ((b ∷ bs) ∷ at))
+
+abbrev pub walk : List (List ℕ) → List (List ℕ) → List (List ℕ)
+walk at [] = at
+walk at (name ∷ names) = walk (step at name) names
+
+-- ---------------------------------------------------------------------------
+-- Shards
+-- ---------------------------------------------------------------------------
+
+abbrev pub shard_valid : ℕ → ℕ → Bool
+shard_valid idx total = leb 1 idx && leb idx total && leb total 256

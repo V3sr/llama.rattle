@@ -1,0 +1,737 @@
+//! `run`, `repl`, `bench`, `serve` and `--version`, for any engine.
+
+use std::io::{self, Write};
+use std::time::Instant;
+
+use grammar::gbnf::{Grammar, Vocabulary};
+use repl_server::endpoints::Timings;
+use repl_server::penalties::SamplerParams;
+use repl_server::repl::{self, ReplOptions, Role};
+
+use crate::budget::context_budget;
+use crate::engine::{Engine, Timing};
+use crate::http_server;
+use crate::json::Json;
+use crate::options::Options;
+use crate::receipt::{Trace, receipt};
+use crate::sampler::{Constraint, Sampling, fresh_seed};
+use crate::tokenizer::{TextStream, Tokenizer, Turn};
+
+/// The options of these commands, for a command line to add its own to.
+pub const NAMED: [&str; 57] = [
+    "--prompt", "--prompt-file", "--tokens", "-p", "-n", "--n-predict", "-r", "--trace", "--receipt", "--listen",
+    "--host", "--port", "--temp", "--temperature", "--top-p", "--top-k", "--seed", "-c", "--ctx", "--ctx-size", "-t",
+    "--threads", "-d", "--draft", "-md", "--model-draft", "-ngl", "--n-gpu-layers", "--gpu-layers", "--preset",
+    "--kv-quant", "--min-p", "--repeat-penalty", "--repeat-last-n", "--frequency-penalty", "--presence-penalty",
+    "--grammar", "--grammar-file", "-np", "--parallel", "-b", "--batch-size", "-ub", "--ubatch-size", "-ctk",
+    "--cache-type-k", "-ctv", "--cache-type-v", "-hf", "-hfr", "--hf-repo", "-sys", "--system-prompt", "-m", "--model",
+    "--api-key", "--cors",
+];
+pub const FLAGS: [&str; 11] = [
+    "--chat", "--ignore-end", "--suffix-anchor", "--jinja", "-i", "--interactive", "-fa", "--flash-attn", MOE_CACHE_FIT,
+    "--version", "-V",
+];
+/// Sizes the GPU's cache of experts by the memory that is free: see `moe_cache_fit`.
+pub const MOE_CACHE_FIT: &str = "--moe-cache-fit";
+
+/// The names that llama.cpp and this program have for the same thing.
+pub const CONTEXT: [&str; 3] = ["--ctx", "-c", "--ctx-size"];
+pub const THREADS: [&str; 2] = ["--threads", "-t"];
+pub const DRAFT: [&str; 4] = ["--draft", "-d", "-md", "--model-draft"];
+const RUN_PROMPT: [&str; 2] = ["--prompt", "-p"];
+const BENCH_PROMPT: [&str; 1] = ["--prompt"];
+const ADDRESS: [&str; 3] = ["--listen", "--host", "--port"];
+const INTERACTIVE: [&str; 2] = ["-i", "--interactive"];
+const SYSTEM: [&str; 2] = ["-sys", "--system-prompt"];
+const PARALLEL: [&str; 2] = ["-np", "--parallel"];
+const VERSION_FLAGS: [&str; 2] = ["--version", "-V"];
+/// What llama.cpp's cache can be made of.
+const CACHE_TYPES: [&str; 9] = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+
+/// The release that this is.
+pub const VERSION: &str = "0.1.0";
+
+/// What `--version` prints.
+pub fn version_line() -> String {
+    format!("llama.rattle {VERSION}")
+}
+
+pub const USAGE: &str = "\
+run    generates text from a prompt
+    -p, --prompt TEXT | --prompt-file FILE | --tokens 1,2,3
+    --chat              uses the model's chat format, and then -sys, --system-prompt TEXT is its system message
+    -n, --n-predict N   at most N tokens (256), or -1 for what the context holds. With a prompt, `--tokens N` is the same.
+    --ignore-end        goes on after an end token
+    --trace FILE        writes when each token came, as JSON lines
+    --receipt FILE      writes the timing as JSON
+
+repl   chats in the terminal, as `run -i` does. `/help` has its commands.
+    -sys, --system-prompt TEXT
+    -n, --n-predict N   at most N tokens in a reply (what the context holds)
+
+bench  times a prompt of random tokens and then generation from one token, as llama-bench does
+    -p N -n N -r N      prompt tokens (512), generated tokens (128), repetitions (5)
+    --receipt FILE      writes each sample as JSON, as well as to stdout
+
+serve  answers OpenAI's completions and chat completions over HTTP
+    --host HOST --port N, or --listen HOST:N
+                        (127.0.0.1:8080) Without a command, these mean `serve`.
+    --api-key KEY       refuses requests without `Authorization: Bearer KEY`, except for /health. Without it, anyone who
+                        can reach the address can use the model.
+    --cors ORIGIN[,ORIGIN]
+                        web pages that may use the server, such as https://example.com, or * for all, which needs a key.
+                        Pages on this machine always may. With a key and without this, all may.
+    -np, --parallel N   (1) slots. With more than one, llama-rattle-cpu generates for all of them at
+                        once, a token each in turn. The GPU engine still takes one request at a time.
+    A request without `max_tokens`, or with -1, goes on until the model ends or the context is full.
+
+run, repl and serve choose tokens by these, and a request to the server can have its own
+    --temp T            (0) 0 always takes the likeliest token
+    --top-k N           (0) keeps the N likeliest tokens, and all for 0
+    --top-p P           (1) keeps the fewest tokens whose probabilities add up to P
+    --min-p P           (0) leaves out tokens that are less than P times as likely as the likeliest one
+    --repeat-penalty N, --frequency-penalty N, --presence-penalty N
+                        (1, 0, 0) make tokens that came before less likely
+    --repeat-last-n N   (64) how many of the last tokens those three look at, or -1 for all
+    --grammar GBNF | --grammar-file FILE
+                        only takes tokens that fit the grammar
+    --seed N            (42) gives the same tokens again, and -1 takes a seed from the clock
+
+For command lines that were written for llama.cpp
+    -ngl, --n-gpu-layers N|auto|all         layers on the GPU. llama-rattle-gpu only runs whole models there, so it refuses
+                                            fewer than all. llama-rattle-cpu runs all of them on the CPU.
+    --moe-cache-fit [on|off]                fits the cache of a mixture of experts to the GPU's free memory
+    --kv-quant fp16|q8|q4, or -ctk, --cache-type-k f16|q8_0|q4_1
+                                            what llama-rattle-gpu keeps its cache of keys and values in (fp16). The CPU
+                                            engine has no such setting.
+    --suffix-anchor                         drafts from text that came before, on the GPU
+    --preset auto|fast|balanced|safe, -b, --batch-size N, -ub, --ubatch-size N, -fa, --flash-attn [on|off|auto],
+    -ctv, --cache-type-v TYPE               are checked, but no engine here has these settings
+    --jinja                                 is accepted. A model's chat template is recognized and never run as code.
+
+-V, --version  prints the version
+";
+
+/// What a receipt says about the program it is for.
+pub struct Setup<'a> {
+    /// Without one, prompts and output are token ids, and there is no server.
+    pub tokenizer: Option<&'a Tokenizer>,
+    pub model: &'a str,
+    /// What the weights are made of, such as `Q4_K`.
+    pub format: &'a str,
+    pub vocab: usize,
+    pub threads: usize,
+}
+
+/// Splits a command from its options. Without one, options for an address mean `serve`, and others `run`.
+pub fn split(words: &[String]) -> (Option<&str>, &[String]) {
+    match words.first() {
+        Some(first) if !first.starts_with('-') => (Some(first.as_str()), &words[1..]),
+        _ => (None, words),
+    }
+}
+
+pub fn implied(options: &Options) -> &'static str {
+    if options.any(&VERSION_FLAGS).is_some() {
+        "version"
+    } else if options.any(&ADDRESS).is_some() {
+        "serve"
+    } else if options.any(&INTERACTIVE).is_some() {
+        "repl"
+    } else {
+        "run"
+    }
+}
+
+/// Reads the options that choose tokens.
+pub fn sampling(options: &Options) -> Result<Sampling, String> {
+    let default = Sampling::default();
+    let seed = match options.text("--seed") {
+        Some("-1") => fresh_seed(),
+        _ => options.parsed::<u64>(&["--seed"], "a whole number")?.unwrap_or(default.seed),
+    };
+    let number = |name: &str, default: f32| {
+        options.parsed::<f32>(&[name], "a number").map(|it| it.unwrap_or(default))
+    };
+    let sampling = Sampling {
+        temperature: options.parsed::<f32>(&["--temp", "--temperature"], "a number")?.unwrap_or(default.temperature),
+        top_p: options.parsed::<f32>(&["--top-p"], "a number")?.unwrap_or(default.top_p),
+        top_k: options.number("--top-k", default.top_k)?,
+        seed,
+        min_p: number("--min-p", default.min_p)?,
+        repeat_penalty: number("--repeat-penalty", default.repeat_penalty)?,
+        repeat_last_n: match options.text("--repeat-last-n") {
+            Some("-1") => usize::MAX,
+            _ => options.number("--repeat-last-n", default.repeat_last_n)?,
+        },
+        frequency_penalty: number("--frequency-penalty", default.frequency_penalty)?,
+        presence_penalty: number("--presence-penalty", default.presence_penalty)?,
+    };
+    sampling.check()?;
+    Ok(sampling)
+}
+
+/// Reads the grammar that the output has to fit, if there is one.
+pub fn grammar(options: &Options) -> Result<Option<Grammar>, String> {
+    let text = match (options.text("--grammar"), options.text("--grammar-file")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err(String::from("give either `--grammar` or `--grammar-file`")),
+        (Some(text), None) => String::from(text),
+        (None, Some(path)) => {
+            std::fs::read_to_string(path).map_err(|error| format!("can't read `{path}`: {error}"))?
+        }
+    };
+    Grammar::parse(&text).map(|it| Some(it)).map_err(|error| format!("the grammar is wrong: {error}"))
+}
+
+/// How many requests to the server can have a slot.
+pub fn slots(options: &Options) -> Result<usize, String> {
+    match options.parsed::<usize>(&PARALLEL, "a whole number")? {
+        None => Ok(1),
+        // More than the connections would never be used.
+        Some(it) if it > 0 && it <= http_server::MAX_CONNECTIONS => Ok(it),
+        Some(it) => Err(format!("`--parallel` has to be 1 to {}, and not {it}", http_server::MAX_CONNECTIONS)),
+    }
+}
+
+/// Who may use the server.
+fn access(options: &Options) -> Result<http_server::Access, String> {
+    http_server::Access::new(options.text("--api-key"), options.text("--cors"))
+}
+
+fn is_version(command: &str, options: &Options) -> bool {
+    command == "version" || options.any(&VERSION_FLAGS).is_some()
+}
+
+/// `run -i` is another name for `repl`.
+fn is_repl(command: &str, options: &Options) -> bool {
+    command == "repl" || (command == "run" && options.any(&INTERACTIVE).is_some())
+}
+
+/// Checks what can be wrong with a command line before a model is loaded, since loading takes a while.
+pub fn check(command: &str, options: &Options, can_sample: bool, can_constrain: bool) -> Result<(), String> {
+    if is_version(command, options) {
+        return Ok(());
+    }
+    if !sampling(options)?.is_greedy() && !can_sample {
+        return Err(String::from(
+            "this engine only takes the likeliest token, so leave out `--temp` or set it to 0, and leave out penalties",
+        ));
+    }
+    if grammar(options)?.is_some() && !can_constrain {
+        return Err(String::from("this engine has no logits, so it can't keep to a grammar"));
+    }
+    slots(options)?;
+    if is_repl(command, options) {
+        if options.any(&["-p", "--prompt", "--prompt-file", "--tokens"]).is_some() {
+            return Err(String::from("a chat in the terminal reads its messages there, so leave out the prompt"));
+        }
+    } else if options.any(&INTERACTIVE).is_some() {
+        return Err(format!("`{command}` has no `--interactive`"));
+    } else if options.any(&SYSTEM).is_some() && !(command == "run" && options.has("--chat")) {
+        return Err(String::from("`--system-prompt` is for `repl`, or for `run` with `--chat`"));
+    }
+    if command == "serve" {
+        address(options)?;
+        access(options)?;
+    } else if options.any(&["--api-key", "--cors"]).is_some() {
+        return Err(String::from("`--api-key` and `--cors` are for `serve`"));
+    }
+    warn_unused(options)
+}
+
+/// Checks the options that change nothing in any of these engines, and says which of them were given.
+pub fn unused(options: &Options) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Some(value) = options.text("--preset") {
+        let known = ["auto", "fast", "balanced", "safe"];
+        if !known.contains(&value) {
+            return Err(format!("`--preset` has to be one of {}, and not `{value}`", known.join(", ")));
+        }
+        if value != "auto" {
+            out.push(format!("--preset {value}"));
+        }
+    }
+    if let Some(value) = options.text("--kv-quant") {
+        let known = ["fp16", "q8", "q4"];
+        if !known.contains(&value) {
+            return Err(format!("`--kv-quant` has to be one of {}, and not `{value}`", known.join(", ")));
+        }
+    }
+    for names in [["--batch-size", "-b"], ["--ubatch-size", "-ub"]] {
+        match options.parsed::<usize>(&names, "a whole number")? {
+            Some(0) => return Err(format!("`{}` can't be 0", names[0])),
+            Some(it) => out.push(format!("{} {it}", names[0])),
+            None => {}
+        }
+    }
+    for names in [["--cache-type-k", "-ctk"], ["--cache-type-v", "-ctv"]] {
+        if let Some(value) = options.any(&names) {
+            if !CACHE_TYPES.contains(&value) {
+                return Err(format!("`{}` has to be one of {}, and not `{value}`", names[0], CACHE_TYPES.join(", ")));
+            }
+            // The GPU's engine reads the type for keys, and `cache_warning` tells of one that doesn't.
+            if names[0] == "--cache-type-v" {
+                out.push(format!("{} {value}", names[0]));
+            }
+        }
+    }
+    if let Some(value) = options.any(&["--flash-attn", "-fa"]).filter(|it| *it != "auto") {
+        out.push(String::from(format!("--flash-attn {value}").trim_end()));
+    }
+    if moe_cache_fit(options) {
+        out.push(String::from(MOE_CACHE_FIT));
+    }
+    Ok(out)
+}
+
+/// Whether an engine for a mixture of experts should fit its cache of experts to the free memory. The engines that
+/// `check` is called for have no such cache, so one that does reads this and leaves `unused` out.
+pub fn moe_cache_fit(options: &Options) -> bool {
+    !matches!(options.text(MOE_CACHE_FIT), None | Some("off" | "0"))
+}
+
+fn warn_unused(options: &Options) -> Result<(), String> {
+    for it in unused(options)? {
+        eprintln!("`{it}` changes nothing, since this engine has no such setting");
+    }
+    Ok(())
+}
+
+/// Says so if the CPU's engine is asked for a type of cache, since only the GPU's has a choice.
+fn cache_warning(backend: &str, options: &Options) -> Option<String> {
+    let value = options.any(&["--kv-quant", "--cache-type-k", "-ctk"]).filter(|_| backend == "cpu")?;
+    Some(format!("the CPU's engine has one type of cache, so `{value}` changes nothing"))
+}
+
+/// Where to listen.
+fn address(options: &Options) -> Result<String, String> {
+    let (host, port) = (options.text("--host"), options.parsed::<u16>(&["--port"], "a port")?);
+    match options.text("--listen") {
+        Some(_) if host.is_some() || port.is_some() => {
+            Err(String::from("give either `--listen`, or `--host` and `--port`"))
+        }
+        Some(it) => Ok(String::from(it)),
+        None => {
+            let (host, port) = (host.unwrap_or("127.0.0.1"), port.unwrap_or(8080));
+            // An IPv6 address has colons of its own.
+            Ok(if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") })
+        }
+    }
+}
+
+pub fn dispatch<E: Engine>(command: &str, engine: &mut E, setup: &Setup<'_>, options: &Options) -> Result<(), String> {
+    if is_version(command, options) {
+        println!("{}", version_line());
+        return Ok(());
+    }
+    if let Some(warning) = cache_warning(engine.backend(), options) {
+        eprintln!("{warning}");
+    }
+    match command {
+        _ if is_repl(command, options) => chat(engine, setup, options),
+        "run" => run(engine, setup, options),
+        "bench" => bench(engine, setup, options),
+        "serve" => {
+            let settings = http_server::Settings {
+                model: setup.model,
+                format: setup.format,
+                sampling: sampling(options)?,
+                grammar: grammar(options)?,
+                slots: slots(options)?,
+                access: access(options)?,
+            };
+            http_server::serve_with(engine, need(setup.tokenizer)?, &address(options)?, &settings)
+        }
+        _ => Err(format!("unknown command `{command}`")),
+    }
+}
+
+fn write_file(path: &str, value: &Json) -> Result<(), String> {
+    std::fs::write(path, format!("{}\n", value.to_text())).map_err(|error| format!("can't write `{path}`: {error}"))
+}
+
+fn need(tokenizer: Option<&Tokenizer>) -> Result<&Tokenizer, String> {
+    tokenizer.ok_or_else(|| String::from("text needs a vocabulary, so give one with `--vocab`"))
+}
+
+/// `--tokens` is a prompt of token ids, unless there is another prompt. Then it's how many to generate.
+fn prompt_ids<'a>(options: &'a Options, texts: &[&str]) -> Option<&'a str> {
+    let has_text = options.any(texts).is_some() || options.has("--prompt-file");
+    if has_text { None } else { options.text("--tokens") }
+}
+
+/// How many tokens to generate at most.
+fn generated_limit(options: &Options, texts: &[&str], default: usize, room: usize) -> Result<usize, String> {
+    let mut names = vec!["-n", "--n-predict"];
+    if prompt_ids(options, texts).is_none() {
+        names.push("--tokens");
+    }
+    match options.any(&names) {
+        Some("-1") => Ok(room),
+        _ => Ok(options.parsed::<usize>(&names, "a whole number")?.unwrap_or(default)),
+    }
+}
+
+/// `texts` has the names that a prompt's text goes by, since `-p` is a number for `bench`.
+fn prompt_tokens(setup: &Setup<'_>, options: &Options, texts: &[&str]) -> Result<Vec<u32>, String> {
+    let prompt = match (options.any(texts), options.text("--prompt-file"), prompt_ids(options, texts)) {
+        (Some(prompt), None, None) => String::from(prompt),
+        (None, Some(path), None) => {
+            std::fs::read_to_string(path).map_err(|error| format!("can't read `{path}`: {error}"))?
+        }
+        (None, None, Some(ids)) => {
+            let ids = ids.split(',').map(|it| it.trim().parse::<u32>());
+            return ids.collect::<Result<Vec<u32>, _>>().map_err(|_| String::from("`--tokens` needs numbers"));
+        }
+        _ => return Err(String::from("give one of `--prompt`, `--prompt-file` and `--tokens`")),
+    };
+    let tokenizer = need(setup.tokenizer)?;
+    if options.has("--chat") {
+        let mut turns = Vec::new();
+        turns.extend(options.any(&SYSTEM).map(|it| Turn::plain("system", it)));
+        turns.push(Turn::plain("user", &prompt));
+        tokenizer.encode_turns(&turns)
+    } else {
+        tokenizer.encode(&prompt, true, true)
+    }
+}
+
+fn constraint<'a>(grammar: &'a Option<Grammar>, vocabulary: &'a Option<Vocabulary>) -> Option<Constraint<'a>> {
+    Some(Constraint { grammar: grammar.as_ref()?, vocabulary: vocabulary.as_ref()? })
+}
+
+fn run<E: Engine>(engine: &mut E, setup: &Setup<'_>, options: &Options) -> Result<(), String> {
+    let sampling = sampling(options)?;
+    let prompt = prompt_tokens(setup, options, &RUN_PROMPT)?;
+    let room = engine.max_context();
+    let limit = context_budget(prompt.len(), generated_limit(options, &RUN_PROMPT, 256, room)?, room);
+    if prompt.is_empty() || limit == 0 {
+        return Err(format!("a prompt of {} tokens leaves nothing to generate", prompt.len()));
+    }
+    let grammar = grammar(options)?;
+    let vocabulary = grammar.as_ref().map(|_| need(setup.tokenizer).map(|it| it.vocabulary())).transpose()?;
+    let constraint = constraint(&grammar, &vocabulary);
+
+    // Files are written after the last token, so that they don't change what is timed.
+    let mut tokens: Vec<(u64, u32, String)> = Vec::new();
+    let mut decoder = TextStream::default();
+    let mut out = io::stdout();
+    let start = Instant::now();
+    let timing = engine.generate_constrained(&prompt, limit, &sampling, constraint, &mut |id| {
+        let at = start.elapsed().as_nanos() as u64;
+        let piece = match setup.tokenizer {
+            Some(it) if it.is_end(id) && !options.has("--ignore-end") => return false,
+            Some(it) => decoder.push(it.bytes(id)),
+            None => format!("{id} "),
+        };
+        let is_open = out.write_all(piece.as_bytes()).and_then(|_| out.flush()).is_ok();
+        tokens.push((at, id, piece));
+        is_open
+    })?;
+    let _ = writeln!(out, "{}", decoder.finish());
+
+    if let Some(path) = options.text("--trace") {
+        let mut trace = Trace::create(path, engine.backend(), setup.model, prompt.len())?;
+        for (at, id, piece) in &tokens {
+            trace.token(*at, *id, piece)?;
+        }
+        trace.finish(&timing)?;
+    }
+    if let Some(path) = options.text("--receipt") {
+        write_file(path, &receipt("run", setup.model, setup.threads, engine, &sampling, &[timing]))?;
+    }
+    eprintln!(
+        "prompt: {} tokens at {:.2}/s, generated: {} tokens at {:.2}/s",
+        timing.prompt_tokens,
+        timing.prefill_rate(),
+        timing.generated,
+        timing.decode_rate()
+    );
+    Ok(())
+}
+
+/// The model for the terminal's chat. Each reply reads the whole chat again, since an engine starts from an empty
+/// context.
+struct Session<'a, E: Engine> {
+    engine: &'a mut E,
+    tokenizer: &'a Tokenizer,
+    limit: usize,
+    grammar: Option<Grammar>,
+    vocabulary: Option<Vocabulary>,
+}
+
+impl<'a, E: Engine> repl::Engine for Session<'a, E> {
+    fn reply(
+        &mut self,
+        turns: &[repl::Turn],
+        sampler: &SamplerParams,
+        on_token: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Timings, String> {
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|it| {
+                let role = match it.role {
+                    Role::System => "system",
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                Turn::plain(role, &it.content)
+            })
+            .collect();
+        let tokenizer = self.tokenizer;
+        let prompt = tokenizer.encode_turns(&turns)?;
+        let room = self.engine.max_context();
+        let limit = context_budget(prompt.len(), self.limit, room);
+        if limit == 0 {
+            return Err(format!(
+                "the chat has {} tokens and the context holds {room}, so start again with /reset",
+                prompt.len()
+            ));
+        }
+        let sampling = Sampling::from_params(sampler);
+        let constraint = constraint(&self.grammar, &self.vocabulary);
+        let timing = self.engine.generate_constrained(&prompt, limit, &sampling, constraint, &mut |id| {
+            !tokenizer.is_end(id) && on_token(tokenizer.bytes(id))
+        })?;
+        Ok(Timings {
+            cache_n: 0,
+            prompt_n: timing.prompt_tokens,
+            prompt_ms: timing.prefill_ns as f64 / 1e6,
+            predicted_n: timing.generated,
+            predicted_ms: timing.decode_ns as f64 / 1e6,
+        })
+    }
+}
+
+fn chat<E: Engine>(engine: &mut E, setup: &Setup<'_>, options: &Options) -> Result<(), String> {
+    let tokenizer = need(setup.tokenizer)?;
+    let room = engine.max_context();
+    let options = (
+        generated_limit(options, &RUN_PROMPT, room, room)?,
+        grammar(options)?,
+        ReplOptions {
+            system: options.any(&SYSTEM).map(|it| String::from(it)),
+            sampler: sampling(options)?.params(room),
+            shows_timings: true,
+        },
+    );
+    let (limit, grammar, options) = options;
+    let vocabulary = grammar.as_ref().map(|_| tokenizer.vocabulary());
+    let mut session = Session { engine, tokenizer, limit, grammar, vocabulary };
+    repl::run_in_terminal(&mut session, options).map_err(|error| format!("the terminal is gone: {error}"))
+}
+
+/// Tokens that are the same in each run, from a linear congruential generator.
+fn random_tokens(size: usize, vocab: usize) -> Vec<u32> {
+    let mut state: u64 = 42;
+    let mut out = Vec::new();
+    for _ in 0..size {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push(((state >> 33) % vocab.max(1) as u64) as u32);
+    }
+    out
+}
+
+fn bench<E: Engine>(engine: &mut E, setup: &Setup<'_>, options: &Options) -> Result<(), String> {
+    let sampling = sampling(options)?;
+    if !sampling.is_greedy() {
+        return Err(String::from("`bench` always takes the likeliest token, so leave out `--temp`"));
+    }
+    if grammar(options)?.is_some() {
+        return Err(String::from("`bench` has no use for a grammar"));
+    }
+    let steps = generated_limit(options, &BENCH_PROMPT, 128, 0)?;
+    let repetitions = options.number("-r", 5)?;
+    let custom = options.text("--prompt").is_some()
+        || options.text("--prompt-file").is_some()
+        || options.text("--tokens").is_some();
+    let tokens = if custom {
+        prompt_tokens(setup, options, &BENCH_PROMPT)?
+    } else {
+        let prompt = options.number("-p", 512)?;
+        if prompt == 0 {
+            return Err(String::from("`-p`, `-n` and `-r` have to be positive"));
+        }
+        random_tokens(prompt, setup.vocab)
+    };
+    let prompt = tokens.len();
+    if prompt == 0 || steps == 0 || repetitions == 0 {
+        return Err(String::from("`-p`, `-n` and `-r` have to be positive"));
+    }
+    if prompt.saturating_add(steps).saturating_add(1) >= engine.max_context() {
+        return Err(format!("the context holds only {} tokens", engine.max_context()));
+    }
+
+    let mut samples = Vec::new();
+    for repetition in 0..=repetitions {
+        let timing = if custom {
+            engine.generate(&tokens, steps, &mut |_| true)?
+        } else {
+            let prefill = engine.generate(&tokens, 1, &mut |_| true)?;
+            // The first token comes with the prefill, so this times `steps` more.
+            let decode = engine.generate(&tokens[..1], steps + 1, &mut |_| true)?;
+            Timing { prompt_tokens: prompt, prefill_ns: prefill.prefill_ns, ..decode }
+        };
+        // The first repetition only warms up the caches.
+        if repetition > 0 {
+            samples.push(timing);
+        }
+    }
+
+    let result = receipt("bench", setup.model, setup.threads, engine, &sampling, &samples);
+    println!("{}", result.to_text());
+    match options.text("--receipt") {
+        Some(path) => write_file(path, &result),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(line: &str) -> Options {
+        let words: Vec<String> = line.split(' ').map(|it| String::from(it)).collect();
+        Options::parse(&words, &NAMED, &FLAGS).unwrap()
+    }
+
+    #[test]
+    fn takes_a_llama_cpp_command_line() {
+        let line = "-md d.gguf -c 8192 --n-predict 64 -p hi -t 4 --temp 0.7 --top-p 0.9 --top-k 40 --seed 7 --port 9000 -ngl 99";
+        let options = options(line);
+        assert!(options.any(&DRAFT) == Some("d.gguf") && options.any(&CONTEXT) == Some("8192"));
+        assert!(options.any(&THREADS) == Some("4") && options.any(&RUN_PROMPT) == Some("hi"));
+        assert!(generated_limit(&options, &RUN_PROMPT, 256, 99) == Ok(64));
+        let chosen = Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: 7, ..Sampling::default() };
+        assert!(sampling(&options) == Ok(chosen));
+        assert!(address(&options).unwrap() == "127.0.0.1:9000" && implied(&options) == "serve");
+        assert!(unused(&options).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tells_counts_from_prompts() {
+        assert!(prompt_ids(&options("--tokens 1,2,3 -n 5"), &RUN_PROMPT) == Some("1,2,3"));
+        assert!(generated_limit(&options("--tokens 1,2,3 -n 5"), &RUN_PROMPT, 256, 99) == Ok(5));
+        assert!(generated_limit(&options("--tokens 1"), &RUN_PROMPT, 256, 99) == Ok(256));
+        // With a prompt it's a count, but `-p` is no prompt for `bench`.
+        assert!(generated_limit(&options("-p hi --tokens 12"), &RUN_PROMPT, 256, 99) == Ok(12));
+        assert!(prompt_ids(&options("-p 512 --tokens 12"), &BENCH_PROMPT) == Some("12"));
+        assert!(generated_limit(&options("-p hi -n -1"), &RUN_PROMPT, 256, 99) == Ok(99));
+        assert!(generated_limit(&options("-p hi -n x"), &RUN_PROMPT, 256, 99).is_err());
+    }
+
+    #[test]
+    fn checks_its_options() {
+        let plain = options("--prompt a");
+        assert!(sampling(&plain) == Ok(Sampling::default()) && implied(&plain) == "run");
+        assert!(address(&plain).unwrap() == "127.0.0.1:8080");
+        assert!(address(&options("--host ::1 --port 1")).unwrap() == "[::1]:1");
+        assert!(address(&options("--listen 0.0.0.0:5")).unwrap() == "0.0.0.0:5");
+        for line in ["--listen a:1 --port 2", "--port 70000"] {
+            assert!(address(&options(line)).is_err());
+        }
+        for line in ["--temp -1", "--temp warm", "--temp nan", "--top-p 0", "--top-p 1.5", "--top-k -4", "--seed x"] {
+            assert!(sampling(&options(line)).is_err());
+        }
+        assert!(sampling(&options("--seed -1")).is_ok());
+
+        assert!(unused(&options("--preset auto --kv-quant q8 --suffix-anchor")).unwrap().is_empty());
+        assert!(unused(&options("--preset fast --kv-quant q8 --suffix-anchor")).unwrap().len() == 1);
+        assert!(unused(&options("--preset quick")).is_err() && unused(&options("--kv-quant q2")).is_err());
+
+        let words = ["bench", "-p", "4"].map(|it| String::from(it));
+        assert!(split(&words) == (Some("bench"), &words[1..]) && split(&words[1..]) == (None, &words[1..]));
+    }
+
+    #[test]
+    fn takes_the_newer_options() {
+        let line = "-hf a/b:Q4_K_M --min-p 0.05 --repeat-penalty 1.1 --repeat-last-n -1 --frequency-penalty 0.2 \
+            --presence-penalty 0.3 --jinja -np 4 -b 2048 -ub 512 -fa on -ctk q8_0 -ctv f16";
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let given = options(&words.join(" "));
+        let chosen = Sampling {
+            min_p: 0.05,
+            repeat_penalty: 1.1,
+            repeat_last_n: usize::MAX,
+            frequency_penalty: 0.2,
+            presence_penalty: 0.3,
+            ..Sampling::default()
+        };
+        assert!(sampling(&given) == Ok(chosen) && slots(&given) == Ok(4));
+        let said = "--batch-size 2048|--ubatch-size 512|--cache-type-v f16|--flash-attn on";
+        assert!(unused(&given).unwrap().join("|") == said);
+        // The GPU keeps to the type for keys, so only the CPU's engine warns of it.
+        assert!(cache_warning("cpu", &given).is_some_and(|it| it.contains("q8_0")));
+        assert!(cache_warning("cuda", &given).is_none() && cache_warning("cpu", &options("-ctv f16")).is_none());
+        assert!(unused(&options("-fa auto")).unwrap().is_empty() && slots(&options("-p a")) == Ok(1));
+        for line in ["-b 0", "-ub x", "-ctk q3", "-ctv big"] {
+            assert!(unused(&options(line)).is_err());
+        }
+        assert!(slots(&options("-np 0")).is_err() && slots(&options("-np 65")).is_err());
+
+        let grammar_of = |text: &str| {
+            let words = ["--grammar", text].map(|it| String::from(it));
+            grammar(&Options::parse(&words, &NAMED, &FLAGS).unwrap())
+        };
+        assert!(grammar(&given).unwrap().is_none() && grammar_of("root ::= \"a\"").unwrap().is_some());
+        assert!(grammar_of("root ::= other").is_err() && grammar(&options("--grammar a --grammar-file b")).is_err());
+    }
+
+    #[test]
+    fn reads_the_expert_cache_switch() {
+        for (line, expected) in [
+            ("-p a", false),
+            ("--moe-cache-fit", true),
+            ("--moe-cache-fit -p a", true),
+            ("--moe-cache-fit on", true),
+            ("--moe-cache-fit off", false),
+            ("--moe-cache-fit --moe-cache-fit 0", false),
+        ] {
+            let given = options(line);
+            assert!(moe_cache_fit(&given) == expected, "{line}");
+            assert!(unused(&given).unwrap().len() == expected as usize, "{line}");
+        }
+    }
+
+    #[test]
+    fn checks_before_loading() {
+        let is_fine = |command: &str, line: &str| check(command, &options(line), true, true).is_ok();
+        assert!(implied(&options("-i")) == "repl" && is_repl("run", &options("-i")) && !is_repl("run", &options("-n 1")));
+        assert!(is_fine("repl", "-sys hi") && is_fine("run", "-i -sys hi") && is_fine("run", "--chat -sys hi -p a"));
+        assert!(!is_fine("run", "-p a -sys hi") && !is_fine("repl", "-p a") && !is_fine("serve", "-i"));
+        assert!(!is_fine("serve", "--port x") && !is_fine("run", "-p a --min-p 2"));
+        // An engine that only knows the likeliest token.
+        assert!(check("run", &options("--repeat-penalty 1.1"), false, false).is_err());
+        assert!(check("run", &options("--min-p 0.1"), false, false).is_ok());
+        let words = ["--grammar", "root ::= \"a\""].map(|it| String::from(it));
+        let constrained = Options::parse(&words, &NAMED, &FLAGS).unwrap();
+        assert!(check("run", &constrained, true, false).is_err() && check("run", &constrained, true, true).is_ok());
+    }
+
+    #[test]
+    fn checks_who_may_use_the_server() {
+        let is_fine = |command: &str, line: &str| check(command, &options(line), true, true).is_ok();
+        assert!(is_fine("serve", "--api-key abc") && is_fine("serve", "--cors https://a.example,http://b.example:81"));
+        assert!(is_fine("serve", "--api-key abc --cors *"));
+        // Without a key, any site that the user visits could use the model.
+        assert!(!is_fine("serve", "--cors *") && !is_fine("serve", "--cors a.example"));
+        assert!(!is_fine("run", "-p a --api-key abc"));
+        let empty = ["--api-key", ""].map(|it| String::from(it));
+        assert!(check("serve", &Options::parse(&empty, &NAMED, &FLAGS).unwrap(), true, true).is_err());
+    }
+
+    #[test]
+    fn knows_its_version() {
+        assert!(version_line() == "llama.rattle 0.1.0");
+        for line in ["--version", "-V", "--port 1 -V"] {
+            assert!(implied(&options(line)) == "version" && check("version", &options(line), false, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn repeats_its_tokens() {
+        let tokens = random_tokens(64, 100);
+        assert!(tokens == random_tokens(64, 100) && tokens.iter().all(|&it| it < 100) && tokens[0] != tokens[1]);
+    }
+}

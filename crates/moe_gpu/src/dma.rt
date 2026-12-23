@@ -1,0 +1,212 @@
+//! One owner per stream pair and cache. Calls enqueue work without host waits.
+//! The driver owns the model bytes, stream handles and two events per slot.
+//! On drop it must drain both streams before releasing the pinned allocation.
+use crate::cache::{Cache, Policy};
+use crate::slot_page_offset;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stream { Copy, Compute }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Event { Ready, Consumed }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Error { Geometry, Route, Driver, Poisoned }
+
+pub trait Driver {
+    /// Provide pinned backing for logical pages and allocate a separate VRAM slot table.
+    fn prepare(&mut self, host_bytes: usize, device_bytes: usize, slots: usize) -> bool;
+    fn wait(&mut self, on: Stream, event: Event, slot: usize) -> bool;
+    fn record(&mut self, on: Stream, event: Event, slot: usize) -> bool;
+    /// Host hits can start DMA before compute launches for device hits.
+    fn resident(&self, _page: usize) -> bool { false }
+    /// Read bounded groups of cold pages before uploading them.
+    fn read_batch(&mut self, _pages: &[usize]) -> bool { true }
+    /// Enqueue H2D on Copy. Both arguments are byte offsets, never addresses.
+    fn upload(&mut self, host: usize, device: usize, bytes: usize) -> bool;
+    /// On Compute, bind the slot and enqueue this expert's projections. Snapshot
+    /// the route indices before returning. Each index is token * k + rank.
+    fn launch(&mut self, page: usize, slot: usize, routes: &[i32], k: usize) -> bool;
+    fn grouped(&self) -> bool { false }
+    fn project_layer(&mut self, _layer: usize, _groups: usize) -> bool { false }
+    fn synchronize(&mut self) -> bool;
+}
+
+pub struct Pipeline<D: Driver> {
+    driver: D,
+    cache: Cache,
+    pages: usize,
+    experts: usize,
+    width: usize,
+    // A recorded Consumed event protects a previous asynchronous reader.
+    readers: Vec<bool>,
+    poisoned: bool,
+}
+
+impl<D: Driver> Pipeline<D> {
+    pub fn new(mut driver: D, layers: usize, experts: usize, slots: usize, width: usize,
+               policy: Policy) -> Result<Self, Error> {
+        let pages = layers.checked_mul(experts).ok_or(Error::Geometry)?;
+        if experts > 512 || slots == 0 || slots > pages || width == 0 {
+            return Err(Error::Geometry);
+        }
+        let host = pages.checked_mul(width).ok_or(Error::Geometry)?;
+        let device = slots.checked_mul(width).ok_or(Error::Geometry)?;
+        let cache = Cache::new(slots, policy).ok_or(Error::Geometry)?;
+        if !driver.prepare(host, device, slots) { return Err(Error::Driver); }
+        Ok(Self { driver, cache, pages, experts, width, readers: vec![false; slots], poisoned: false })
+    }
+
+    pub fn driver(&self) -> &D { &self.driver }
+
+    pub fn driver_mut(&mut self) -> &mut D { &mut self.driver }
+
+    // Any partial enqueue invalidates the cache. Never retry from a failed stream.
+    fn ensure(&mut self, page: usize, demand: bool, protect: &[usize]) -> Result<usize, Error> {
+        let (slot, hit) = self.cache.place(page, demand, protect).ok_or(Error::Geometry)?;
+        if !hit {
+            let src = moe_cache::slot_offset(page, self.pages, self.width).ok_or(Error::Geometry)?;
+            let dst = slot_page_offset(slot, self.readers.len(), self.width).ok_or(Error::Geometry)?;
+            if (self.readers[slot] && !self.driver.wait(Stream::Copy, Event::Consumed, slot))
+                || !self.driver.upload(src, dst, self.width)
+                || !self.driver.record(Stream::Copy, Event::Ready, slot) {
+                return Err(Error::Driver);
+            }
+            self.readers[slot] = false;
+        }
+        Ok(slot)
+    }
+
+    /// Group before making any driver calls. Consecutive launches may use the
+    /// same physical slot even when a single route exceeds the cache capacity.
+    pub fn submit(&mut self, layer: usize, k: usize, ids: &[i32]) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if layer >= self.pages / self.experts || k == 0 || k > 10 || k > self.experts
+            || ids.is_empty() || ids.len() % k != 0 || ids.len() > i32::MAX as usize {
+            return Err(Error::Route);
+        }
+        let mut groups = vec![Vec::<i32>::new(); self.experts];
+        for (i, &id) in ids.iter().enumerate() {
+            if id < 0 || id as usize >= self.experts || ids[i - i % k..i].contains(&id) {
+                return Err(Error::Route);
+            }
+            groups[id as usize].push(i as i32);
+        }
+        let mut hits = Vec::new();
+        let mut warm = Vec::new();
+        let mut cold = Vec::new();
+        for (expert, group) in groups.iter().enumerate() {
+            if group.is_empty() { continue; }
+            let page = layer*self.experts + expert;
+            if self.cache.lookup(page).is_some() { hits.push(page); }
+            else if self.driver.resident(page) { warm.push(page); }
+            else { cold.push(page); }
+        }
+        self.poisoned = true;
+        // Fence every reader after BOTH projections. A tiny cache still
+        // streams one page at a time through the original dispatch below.
+        let count = hits.len()+warm.len()+cold.len();
+        if self.driver.grouped() && count <= self.readers.len() {
+            let mut protect = hits.clone();
+            let mut slots = Vec::new();
+            for &page in &hits { slots.push(self.ensure(page,true,&[])?); }
+            for &page in &warm {
+                slots.push(self.ensure(page,true,&protect)?);
+                protect.push(page);
+            }
+            for pages in cold.chunks(8) {
+                if !self.driver.read_batch(pages) { return Err(Error::Driver); }
+                for &page in pages {
+                    slots.push(self.ensure(page,true,&protect)?);
+                    protect.push(page);
+                }
+            }
+            for &slot in &slots {
+                if !self.driver.wait(Stream::Compute,Event::Ready,slot) { return Err(Error::Driver); }
+            }
+            if !self.driver.project_layer(layer,count) { return Err(Error::Driver); }
+            for slot in slots {
+                if !self.driver.record(Stream::Compute,Event::Consumed,slot) { return Err(Error::Driver); }
+                self.readers[slot] = true;
+            }
+            self.poisoned = false;
+            return Ok(());
+        }
+        // When space permits, enqueue all host hits first. Protect the
+        // entire working set until the corresponding launches are recorded.
+        let overlap = hits.len()+warm.len() <= self.readers.len();
+        let mut pending = Vec::new();
+        if overlap && !warm.is_empty() {
+            let mut protect = hits.clone();
+            for &page in &warm {
+                pending.push(self.ensure(page,true,&protect)?);
+                protect.push(page);
+            }
+        }
+        for page in hits {
+            let slot = self.ensure(page,true,&[])?;
+            self.dispatch(page,slot,&groups[page%self.experts],k)?;
+        }
+        for (i,&page) in warm.iter().enumerate() {
+            let slot = if overlap { pending[i] } else { self.ensure(page,true,&[])? };
+            self.dispatch(page,slot,&groups[page%self.experts],k)?;
+        }
+        for pages in cold.chunks(8) {
+            if !self.driver.read_batch(pages) { return Err(Error::Driver); }
+            for &page in pages {
+                let slot = self.ensure(page,true,&[])?;
+                self.dispatch(page,slot,&groups[page%self.experts],k)?;
+            }
+        }
+        self.poisoned = false;
+        Ok(())
+    }
+
+    fn dispatch(&mut self,page: usize,slot: usize,group: &[i32],k: usize) -> Result<(),Error> {
+        if !self.driver.wait(Stream::Compute, Event::Ready, slot)
+            || !self.driver.launch(page, slot, group, k)
+            || !self.driver.record(Stream::Compute, Event::Consumed, slot) {
+            return Err(Error::Driver);
+        }
+        self.readers[slot] = true;
+        Ok(())
+    }
+
+    /// Predict next-layer demand using the previous pass through that layer.
+    /// Limit speculation to the hottest distinct pages and break ties by ID.
+    pub fn predict_next(&mut self, layer: usize, history: &[i32], limit: usize) -> Result<usize, Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if layer >= self.pages / self.experts { return Err(Error::Route); }
+        let base = (layer + 1) * self.experts;
+        if base == self.pages { return Ok(0); }
+        let mut freq = vec![0usize; self.experts];
+        for &id in history {
+            if id < 0 || id as usize >= self.experts { return Err(Error::Route); }
+            freq[id as usize] += 1;
+        }
+        let mut order: Vec<usize> = (0..self.experts).filter(|&i| freq[i] != 0).collect();
+        order.sort_by_key(|&i| (usize::MAX - freq[i], i));
+        // Protect the entire selected set, including hits not yet visited.
+        let selected: Vec<usize> = order.iter().take(limit.min(self.readers.len()))
+            .map(|&i| base + i).collect();
+        let mut copies = 0;
+        self.poisoned = true;
+        for &page in &selected {
+            if self.cache.lookup(page).is_none() {
+                self.ensure(page, false, &selected)?;
+                copies += 1;
+            }
+        }
+        self.poisoned = false;
+        Ok(copies)
+    }
+
+    pub fn finish(&mut self) -> Result<(), Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if !self.driver.synchronize() {
+            self.poisoned = true;
+            return Err(Error::Driver);
+        }
+        Ok(())
+    }
+}

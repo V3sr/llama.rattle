@@ -1,0 +1,65 @@
+//! Sizes that a request may ask for, each with a contract.
+
+#![dialect(Rattle)]
+
+/// How many tokens a request may generate: what it asks for, cut to the room that its prompt leaves.
+#[total]
+pub fn context_budget(prompt: usize, requested: usize, max_ctx: usize) -> usize
+    ensures value { result ≡ specs.context_budget prompt requested max_ctx }
+    ensures asked { result ≤ requested }
+    ensures fits { prompt ≤ max_ctx → prompt + result ≤ max_ctx }
+{
+    if prompt >= max_ctx {
+        return 0;
+    }
+    let room = max_ctx - prompt;
+    if requested < room { requested } else { room }
+}
+
+/// Whether `size` more bytes fit in a buffer that holds `used` of at most `limit`.
+#[total]
+pub fn has_room(used: usize, size: usize, limit: usize) -> bool
+    ensures { result ≡ true → used + size ≤ limit }
+{
+    if used > limit {
+        return false;
+    }
+    size <= limit - used
+}
+
+/// How many of a prompt's `total` tokens go next, after the first `done`, if at most `most` go together.
+#[total]
+pub fn next_part(total: usize, done: usize, most: usize) -> usize
+    ensures inside { done ≤ total → done + result ≤ total }
+    ensures small { result ≤ most }
+{
+    if done >= total {
+        return 0;
+    }
+    let left = total - done;
+    if left < most { left } else { most }
+}
+
+/// Whether a model of so many layers has all of those from `start` to before `end`.
+#[total]
+pub fn has_layers(start: usize, end: usize, layers: usize) -> bool
+    ensures { result ≡ true → (start ≤ end) × (end ≤ layers) }
+{
+    start <= end && end <= layers
+}
+
+/// The value of an ASCII hex digit.
+#[total]
+pub fn hex_value(digit: u8) -> Option<u8>
+    ensures { (value : ℕ) → result ≡ Some value → value < 16 }
+{
+    if digit >= 48 && digit <= 57 {
+        Some(digit - 48)
+    } else if digit >= 97 && digit <= 102 {
+        Some(digit - 87)
+    } else if digit >= 65 && digit <= 70 {
+        Some(digit - 55)
+    } else {
+        None
+    }
+}

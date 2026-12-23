@@ -1,0 +1,12 @@
+filegroup(
+    name = "modules",
+    srcs = [
+        "sm86_dense_gqa.ptx",
+        "sm86_dflash2.ptx",
+        "sm86_glimmer_fused.ptx",
+        "sm86_hybrid_gdn.ptx",
+        "sm86_w4a8_imma.ptx",
+        "kernels_manifest.json",
+    ],
+    visibility = ["//visibility:public"],
+)

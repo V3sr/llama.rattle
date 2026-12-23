@@ -1,0 +1,89 @@
+//! Linux x86-64 only. Handles are owned by one context on the creating
+//! thread. CUDA status and successful outputs are trusted, as are the PTX
+//! and the driver ABI. Async copies only reference external pinned storage.
+#[repr(C)]
+pub struct Params<'a> {
+    pub slots: [&'a u64; 16],
+}
+
+unsafe extern "C" {
+    pub fn cuInit(flags: u32) -> i32
+        requires { flags ≡ 0 }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuDeviceGet(device: &mut i32, ordinal: i32) -> i32
+        requires { pos 0 ≤ℤ ordinal }
+        ensures { result ≡ pos 0 → pos 0 ≤ℤ device.new };
+    pub fn cuCtxCreate_v2(ctx: &mut u64, flags: u32, device: i32) -> i32
+        requires { flags ≡ 0 }
+        ensures { result ≡ pos 0 → 0 < ctx.new };
+    pub fn cuCtxDestroy_v2(ctx: u64) -> i32
+        requires { 0 < ctx }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuModuleLoadData(handle: &mut u64, image: *const u8) -> i32
+        requires { handle.old ≡ 0 }
+        ensures { result ≡ pos 0 → 0 < handle.new };
+    pub fn cuModuleGetFunction(func: &mut u64, handle: u64, name: *const u8) -> i32
+        requires { 0 < handle }
+        ensures { result ≡ pos 0 → 0 < func.new };
+    pub fn cuMemAlloc_v2(ptr: &mut u64, bytes: usize) -> i32
+        requires { 0 < bytes }
+        ensures { result ≡ pos 0 → 0 < ptr.new };
+    pub fn cuMemcpyHtoD_v2(dst: u64, src: &[u8]) -> i32
+        requires { (0 < dst) × (0 < length src.now) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuMemcpyDtoHAsync_v2(host_dst: u64, src: u64, bytes: usize, stream: u64) -> i32
+        requires { (0 < host_dst) × (0 < src) × (0 < bytes) × (0 < stream) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuMemcpyHtoDAsync_v2(dst: u64, host_src: u64, bytes: usize, stream: u64) -> i32
+        requires { (0 < host_src) × (0 < dst) × (0 < bytes) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuMemsetD8Async(dst: u64, value: u8, bytes: usize, stream: u64) -> i32
+        requires { (0 < dst) × (0 < bytes) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuStreamCreate(stream: &mut u64, flags: u32) -> i32
+        requires { flags ≤ 1 }
+        ensures { result ≡ pos 0 → 0 < stream.new };
+    pub fn cuStreamSynchronize(stream: u64) -> i32
+        requires { 0 < stream }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuLaunchKernel(func: u64, gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32, shared: u32, stream: u64,
+        args: &Params<'_>, extra: u64) -> i32
+        requires {
+            (0 < func) × (0 < gx) × (0 < gy) × (gz ≡ 1) ×
+            (0 < bx) × (by ≡ 1) × (bz ≡ 1) × (extra ≡ 0)
+        }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuMemGetInfo_v2(free: &mut usize, total: &mut usize) -> i32
+        requires { (free.old ≡ 0) × (total.old ≡ 0) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuMemHostAlloc(ptr: &mut u64, bytes: usize, flags: u32) -> i32
+        requires { (0 < bytes) × (flags ≡ 0) }
+        ensures { result ≡ pos 0 → 0 < ptr.new };
+    pub fn cuMemFreeHost(ptr: u64) -> i32
+        requires { 0 < ptr }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuEventCreate(event: &mut u64, flags: u32) -> i32
+        requires { (flags ≡ 2) ⊎ (flags ≡ 0) }
+        ensures { result ≡ pos 0 → 0 < event.new };
+    pub fn cuEventElapsedTime(ms: &mut f32, start: u64, end: u64) -> i32
+        requires { (0 < start) × (0 < end) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuEventRecord(event: u64, stream: u64) -> i32
+        requires { (0 < event) × (0 < stream) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuStreamWaitEvent(stream: u64, event: u64, flags: u32) -> i32
+        requires { (0 < stream) × (0 < event) × (flags ≡ 0) }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuEventSynchronize(event: u64) -> i32
+        requires { 0 < event }
+        ensures { pos 0 ≤ℤ result };
+    pub fn cuMemcpyDtoH_v2(dst: *mut u8, src: u64, bytes: usize) -> i32
+        requires { (0 < src) × (0 < bytes) }
+        ensures { pos 0 ≤ℤ result };
+    // libc, synchronous. Caller checks the destination against its pin arena.
+    // The slice supplies both the pointer and the byte count.
+    pub fn memmove(dst: u64, src: &[u8]) -> u64
+        requires { (0 < dst) × (0 < length src.now) }
+        ensures { result ≡ dst };
+}

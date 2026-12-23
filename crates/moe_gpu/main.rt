@@ -1,0 +1,9 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+fn main() {
+    if let Err(message) = moe_gpu_cuda::execute() {
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
+}

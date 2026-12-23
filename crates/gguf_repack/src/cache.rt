@@ -1,0 +1,459 @@
+//! Packed containers on disk, each named after the content of the GGUF file that it comes from.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use cli_core::shards::{GgufShardSet, ShardReader};
+use cli_core::tokenizer::Tokenizer;
+
+use crate::dequant::{GROUP, dequantize, f32_to_f16};
+use crate::index::rotary_row;
+use crate::map::Container;
+use crate::pack::{GROUP_BYTES, TILE_BYTES, TILE_ROWS, TILE_SO_BYTES, pack_row, pack_tiles, pack_weights};
+use crate::plan::{Change, Constant, Fill, Order, Plan, Rows, plan};
+
+/// Part of each name. It has to change when the same GGUF file is packed into other bytes.
+const REVISION: u64 = 1;
+const EDGE: usize = 64 << 10;
+const SAMPLE: usize = 4 << 10;
+/// Rows that a thread packs at once: whole tiles, and whole heads for a tensor in the rotary order.
+const BATCH_ROWS: usize = 512;
+const HEAD_ROWS: usize = 128;
+const BATCH_NUMBERS: usize = 1 << 20;
+
+// ---- Files
+
+fn failed<T: std::fmt::Display>(what: &str, path: &str, error: T) -> String {
+    format!("can't {what} `{path}`: {error}")
+}
+
+fn read_at(file: &mut File, path: &str, offset: usize, out: &mut [u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|error| failed("read", path, error))?;
+    file.read_exact(out).map_err(|error| failed("read", path, error))
+}
+
+fn write_at(file: &mut File, path: &str, offset: usize, bytes: &[u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|error| failed("write", path, error))?;
+    file.write_all(bytes).map_err(|error| failed("write", path, error))
+}
+
+fn open_sized(path: &str) -> Result<(File, usize), String> {
+    let file = File::open(path).map_err(|error| failed("read", path, error))?;
+    let size = file.metadata().map_err(|error| failed("read", path, error))?.len() as usize;
+    Ok((file, size))
+}
+
+// ---- A GGUF model
+
+/// A GGUF model, in one file or split over several, whose headers are in memory and whose tensors are not.
+pub struct Model {
+    files: GgufShardSet,
+    /// Tells this state of the files from others without reading their tensors.
+    stamp: u64,
+}
+
+impl Model {
+    /// Opens the model that a file belongs to, with all other files of a split model.
+    pub fn open(path: &str) -> Result<Model, String> {
+        let files = GgufShardSet::open(path)?;
+        let mut stamp = fnv1a(FNV_START, &REVISION.to_le_bytes());
+        for shard in &files.shards {
+            for number in shard.identity {
+                stamp = fnv1a(stamp, &number.to_le_bytes());
+            }
+        }
+        let stamp = fnv1a(stamp, &files.head[..EDGE.min(files.head.len())]);
+        Ok(Model { files, stamp })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    pub fn tokenizer(&self) -> Result<Tokenizer, String> {
+        let files = &self.files;
+        Tokenizer::from_gguf(&files.head, &files.gguf).map_err(|error| format!("`{}`: {error}", files.path()))
+    }
+
+    pub(crate) fn plan(&self) -> Result<Plan, String> {
+        let files = &self.files;
+        plan(&files.head, &files.gguf).map_err(|error| format!("`{}`: {error}", files.path()))
+    }
+
+    /// A hash of the files' size, their headers, both ends of their data, and a piece from the middle of each tensor. The
+    /// pieces tell a model from a finetune of it, which may have the same headers and the same ends.
+    pub(crate) fn content_hash(&self) -> Result<u64, String> {
+        let files = &self.files;
+        let size = files.size();
+        let mut hash = fnv1a(FNV_START, &REVISION.to_le_bytes());
+        hash = fnv1a(hash, &(size as u64).to_le_bytes());
+        hash = fnv1a(hash, &files.head[..files.gguf.data_offset.min(files.head.len())]);
+
+        let mut reader = ShardReader::new(files);
+        let mut add = |offset: usize, size: usize| {
+            let mut bytes = vec![0; size];
+            reader.read_at(offset, &mut bytes)?;
+            hash = fnv1a(hash, &bytes);
+            Ok::<(), String>(())
+        };
+        for shard in &files.shards[1..] {
+            add(shard.start, shard.data_offset.min(shard.size))?;
+        }
+        let start = files.gguf.data_offset.min(size);
+        add(start, EDGE.min(size - start))?;
+        for tensor in &files.gguf.tensors {
+            let size = SAMPLE.min(tensor.size);
+            add(tensor.offset + (tensor.size - size) / 2, size)?;
+        }
+        add(size.saturating_sub(EDGE), EDGE.min(size))?;
+        Ok(hash)
+    }
+}
+
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+// ---- Packing
+
+/// A piece of a fill: `count` rows or numbers of its part `part`, from `first` on.
+struct Batch {
+    fill: usize,
+    part: usize,
+    first: usize,
+    count: usize,
+    /// Where it goes, in rows of the whole matrix.
+    row: usize,
+}
+
+fn batches(plan: &Plan) -> Vec<Batch> {
+    let mut out = Vec::new();
+    for (fill, it) in plan.fills.iter().enumerate() {
+        match it {
+            Fill::Matrix { parts, .. } => {
+                let mut start = 0;
+                for (part, rows) in parts.iter().enumerate() {
+                    for first in (0..rows.count).step_by(BATCH_ROWS) {
+                        let count = BATCH_ROWS.min(rows.count - first);
+                        out.push(Batch { fill, part, first, count, row: start + first });
+                    }
+                    start += rows.count;
+                }
+            }
+            Fill::Floats { width, source, .. } => {
+                let count = source.count * width;
+                // Numbers that change places can come from anywhere in the part, and such parts are small.
+                let most = if source.order == Order::AsStored { BATCH_NUMBERS } else { count.max(1) };
+                for first in (0..count).step_by(most) {
+                    out.push(Batch { fill, part: 0, first, count: most.min(count - first), row: 0 });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One thread's files and buffers.
+struct Packer<'a> {
+    plan: &'a Plan,
+    source: ShardReader<'a>,
+    target_path: &'a str,
+    target: File,
+    input: Vec<u8>,
+    codes: Vec<u8>,
+    so: Vec<u32>,
+    tiles: Vec<u8>,
+    tile_so: Vec<u8>,
+    numbers: Vec<f32>,
+    moved: Vec<f32>,
+}
+
+impl<'a> Packer<'a> {
+    fn open(plan: &'a Plan, source: &'a GgufShardSet, target_path: &'a str) -> Result<Packer<'a>, String> {
+        let target = OpenOptions::new().write(true).open(target_path);
+        Ok(Packer {
+            plan,
+            source: ShardReader::new(source),
+            target_path,
+            target: target.map_err(|error| failed("write", target_path, error))?,
+            input: Vec::new(),
+            codes: Vec::new(),
+            so: Vec::new(),
+            tiles: Vec::new(),
+            tile_so: Vec::new(),
+            numbers: Vec::new(),
+            moved: Vec::new(),
+        })
+    }
+
+    fn read(&mut self, offset: usize, size: usize) -> Result<(), String> {
+        self.input.resize(size, 0);
+        self.source.read_at(offset, &mut self.input)
+    }
+
+    fn pack(&mut self, batch: &Batch) -> Result<(), String> {
+        let plan = self.plan;
+        match &plan.fills[batch.fill] {
+            Fill::Matrix { packed, so, width, is_tiled, parts } => {
+                self.pack_rows(batch, &parts[batch.part], *width, *is_tiled)?;
+                let start = batch.row * (*width / GROUP);
+                let packed = plan.blobs[*packed].offset + start * GROUP_BYTES;
+                let so = plan.blobs[*so].offset + start * 4;
+                write_at(&mut self.target, self.target_path, packed, &self.tiles)?;
+                write_at(&mut self.target, self.target_path, so, &self.tile_so)
+            }
+            Fill::Floats { blob, start, width, source, is_half, change } => {
+                let kind = source.kind;
+                self.read(source.offset + kind.bytes(batch.first), kind.bytes(batch.count))?;
+                self.numbers.resize(batch.count, 0.0);
+                dequantize(kind, &self.input, &mut self.numbers);
+                if let Order::Grouped(heads) = source.order {
+                    // A tensor of one row has a number for each head, and another has a row for each.
+                    let run = if source.count == 1 { 1 } else { *width };
+                    self.moved.clear();
+                    for place in 0..batch.count / run {
+                        self.moved.extend_from_slice(&self.numbers[heads.stored(place) * run..][..run]);
+                    }
+                    std::mem::swap(&mut self.numbers, &mut self.moved);
+                }
+                if *change == Change::LogOfNegated {
+                    for number in &mut self.numbers {
+                        // A number that isn't negative has no logarithm here, and is refused below.
+                        *number = (-(*number as f64)).ln() as f32;
+                    }
+                }
+                self.tiles.clear();
+                for &number in &self.numbers {
+                    let half = f32_to_f16(number);
+                    let is_finite = if *is_half { half & 0x7c00 != 0x7c00 } else { number.is_finite() };
+                    if !is_finite {
+                        return Err(format!("`{}` has a number that the engine can't use", source.name));
+                    }
+                    if *is_half {
+                        self.tiles.extend_from_slice(&half.to_le_bytes());
+                    } else {
+                        self.tiles.extend_from_slice(&number.to_le_bytes());
+                    }
+                }
+                let place = plan.blobs[*blob].offset + (start + batch.first) * if *is_half { 2 } else { 4 };
+                write_at(&mut self.target, self.target_path, place, &self.tiles)
+            }
+        }
+    }
+
+    /// Reads a batch's rows, in the container's order if whole heads are what changes places.
+    fn read_rows(&mut self, batch: &Batch, rows: &Rows, row_bytes: usize) -> Result<(), String> {
+        let Order::Grouped(heads) = rows.order else {
+            return self.read(rows.offset + batch.first * row_bytes, batch.count * row_bytes);
+        };
+        self.input.resize(batch.count * row_bytes, 0);
+        let mut row = 0;
+        while row < batch.count {
+            // The rest of a head is in one place.
+            let place = batch.first + row;
+            let run = (heads.size - place % heads.size).min(batch.count - row);
+            let out = &mut self.input[row * row_bytes..][..run * row_bytes];
+            self.source.read_at(rows.offset + heads.stored(place) * row_bytes, out)?;
+            row += run;
+        }
+        Ok(())
+    }
+
+    /// Leaves a batch's codes in `tiles` and its scales and offsets in `tile_so`, as the container has them.
+    fn pack_rows(&mut self, batch: &Batch, rows: &Rows, width: usize, is_tiled: bool) -> Result<(), String> {
+        let groups = width / GROUP;
+        let (row_bytes, row_codes) = (rows.kind.bytes(width), groups * GROUP_BYTES);
+        self.read_rows(batch, rows, row_bytes)?;
+
+        // Rows that a last tile has past the matrix's end are zeros, as what is left of the buffers is.
+        let count = if is_tiled { batch.count.next_multiple_of(TILE_ROWS) } else { batch.count };
+        self.codes.clear();
+        self.codes.resize(count * row_codes, 0);
+        self.so.clear();
+        self.so.resize(count * groups, 0);
+        for row in 0..batch.count {
+            let from = match rows.order {
+                Order::AsStored | Order::Grouped(_) | Order::GroupedColumns(_) => row,
+                Order::Rotary => row / HEAD_ROWS * HEAD_ROWS + rotary_row(row % HEAD_ROWS),
+            };
+            let source = &self.input[from * row_bytes..][..row_bytes];
+            let codes = &mut self.codes[row * row_codes..][..row_codes];
+            let so = &mut self.so[row * groups..][..groups];
+            let packed = match rows.order {
+                Order::GroupedColumns(heads) => {
+                    self.numbers.resize(width, 0.0);
+                    dequantize(rows.kind, source, &mut self.numbers);
+                    self.moved.clear();
+                    self.moved.extend((0..width).map(|it| self.numbers[heads.stored(it)]));
+                    pack_weights(&self.moved, codes, so)
+                }
+                _ => pack_row(rows.kind, source, codes, so),
+            };
+            if packed.is_none() {
+                return Err(format!("`{}` has a weight that isn't finite or is too large", rows.name));
+            }
+        }
+
+        self.tile_so.clear();
+        if !is_tiled {
+            std::mem::swap(&mut self.tiles, &mut self.codes);
+            for so in &self.so {
+                self.tile_so.extend_from_slice(&so.to_le_bytes());
+            }
+            return Ok(());
+        }
+        let tiles = count / TILE_ROWS * groups;
+        self.tiles.resize(tiles * TILE_BYTES, 0);
+        self.tile_so.resize(tiles * TILE_SO_BYTES, 0);
+        pack_tiles(&self.codes, &self.so, groups, &mut self.tiles, &mut self.tile_so)
+            .ok_or_else(|| format!("`{}` is too large", rows.name))
+    }
+}
+
+fn check_constant(source: &mut ShardReader<'_>, constant: &Constant) -> Result<(), String> {
+    let mut bytes = vec![0; constant.kind.bytes(constant.count)];
+    source.read_at(constant.offset, &mut bytes)?;
+    let mut numbers = vec![0.0; constant.count];
+    dequantize(constant.kind, &bytes, &mut numbers);
+    if numbers.iter().any(|&it| !((it - constant.value).abs() <= constant.value.abs() * 1e-3)) {
+        return Err(format!("the engine needs `{}` to be {} throughout", constant.name, constant.value));
+    }
+    Ok(())
+}
+
+/// Writes a container to `target`, which it creates.
+pub(crate) fn write_container(plan: &Plan, source: &GgufShardSet, target: &str, threads: usize) -> Result<(), String> {
+    let mut input = ShardReader::new(source);
+    for constant in &plan.constants {
+        check_constant(&mut input, constant)?;
+    }
+
+    let mut output = File::create(target).map_err(|error| failed("write", target, error))?;
+    output.set_len(plan.size as u64).map_err(|error| failed("write", target, error))?;
+    write_at(&mut output, target, 0, &plan.header()?)?;
+
+    let batches = batches(plan);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut packer = Packer::open(plan, source, target)?;
+        while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Err(error) = packer.pack(batch) {
+                // The other threads find no more work.
+                next.store(batches.len(), Ordering::Relaxed);
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..threads.max(1) {
+            workers.push(scope.spawn(&work));
+        }
+        let mut result = Ok(());
+        for worker in workers {
+            result = result.and(worker.join().unwrap_or_else(|_| Err(String::from("a packing thread failed"))));
+        }
+        result
+    })?;
+    // The file only gets its final name once its content can't be lost.
+    output.sync_all().map_err(|error| failed("write", target, error))
+}
+
+// ---- The cache
+
+fn cache_folder() -> Result<String, String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|it| !it.is_empty());
+    // The XDG rules ignore a path that isn't absolute.
+    match (set("XDG_CACHE_HOME").filter(|it| it.starts_with('/')), set("HOME")) {
+        (Some(cache), _) => Ok(format!("{cache}/llama.rattle")),
+        (None, Some(home)) => Ok(format!("{home}/.cache/llama.rattle")),
+        (None, None) => Err(String::from("packing a GGUF file needs a cache folder, so set `XDG_CACHE_HOME`")),
+    }
+}
+
+/// Whether a file is the whole container that a plan describes. Its size and header say so, since it gets its name
+/// only when it is complete.
+fn is_complete(path: &str, header: &[u8], size: usize) -> bool {
+    let Ok((mut file, found)) = open_sized(path) else {
+        return false;
+    };
+    let mut start = vec![0; header.len()];
+    found == size && read_at(&mut file, path, 0, &mut start).is_ok() && start == header
+}
+
+/// The hash that an earlier run found for a file with this stamp.
+fn indexed_hash(index: &str) -> Option<String> {
+    let hash = fs::read_to_string(index).ok()?;
+    let is_whole = hash.len() == 16 && hash.bytes().all(|it| it.is_ascii_hexdigit());
+    is_whole.then_some(hash)
+}
+
+/// Removes what earlier runs left when they were stopped while packing this file.
+fn remove_leftovers(folder: &str, hash: &str) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let process = name.strip_prefix(hash).and_then(|it| it.strip_prefix('.')).and_then(|it| it.strip_suffix(".part"));
+        let Some(process) = process.and_then(|it| it.parse::<u32>().ok()) else {
+            continue;
+        };
+        if fs::metadata(format!("/proc/{process}")).is_err() {
+            let _ = fs::remove_file(format!("{folder}/{name}"));
+        }
+    }
+}
+
+/// The container for a GGUF model, which is packed and kept if the cache doesn't have it.
+pub fn load_or_repack_cached(model: &Model, threads: usize) -> Result<Container, String> {
+    let folder = cache_folder()?;
+    load_or_repack_in(&folder, model, threads)
+}
+
+pub(crate) fn load_or_repack_in(folder: &str, model: &Model, threads: usize) -> Result<Container, String> {
+    Container::open(&find_or_repack(folder, model, threads)?)
+}
+
+/// The path of a model's container, which is complete.
+pub(crate) fn find_or_repack(folder: &str, model: &Model, threads: usize) -> Result<String, String> {
+    let plan = model.plan()?;
+    let header = plan.header()?;
+    // Hashing reads a piece of every tensor, so a file that hasn't changed since the last run isn't hashed again.
+    let index = format!("{folder}/{:016x}.index", model.stamp);
+    if let Some(hash) = indexed_hash(&index) {
+        let path = format!("{folder}/{hash}.w4a8");
+        if is_complete(&path, &header, plan.size) {
+            return Ok(path);
+        }
+    }
+
+    let hash = format!("{:016x}", model.content_hash()?);
+    let path = format!("{folder}/{hash}.w4a8");
+    let part = format!("{folder}/{hash}.{}.part", std::process::id());
+    if !is_complete(&path, &header, plan.size) {
+        fs::create_dir_all(folder).map_err(|error| failed("create", folder, error))?;
+        remove_leftovers(folder, &hash);
+        eprintln!("packing `{}` into `{path}`, which is done only once", model.files.path());
+        let written = write_container(&plan, &model.files, &part, threads)
+            .and_then(|_| fs::rename(&part, &path).map_err(|error| failed("write", &path, error)));
+        if let Err(error) = written {
+            let _ = fs::remove_file(&part);
+            return Err(error);
+        }
+    }
+    // Without an index the next run is only slower, so failing to write one isn't an error.
+    if fs::write(&part, &hash).and_then(|_| fs::rename(&part, &index)).is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    Ok(path)
+}

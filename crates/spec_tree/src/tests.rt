@@ -1,0 +1,940 @@
+#![dialect(Rust)]
+// The crate is total. A test may panic, which is how it fails.
+
+use super::verify::{load, residual};
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// These say what each call needs, so that the calls below don't have to.
+
+#[partial]
+fn child(plan: &TreePlan, parent: usize, token: u32) -> Option<usize> {
+    assert!(parent < plan.n_nodes as usize);
+    find_child(plan, parent, token)
+}
+
+#[partial]
+fn greedy(plan: &TreePlan, target: &[u32]) -> Accepted {
+    assert!(plan.n_nodes as usize <= target.len());
+    verify_greedy(plan, target)
+}
+
+#[partial]
+fn width(entropy: u32, survival: u32, floor: u32) -> usize {
+    assert!(survival <= ONE);
+    branching(entropy, survival, floor)
+}
+
+// Where a path of tokens leads.
+#[partial]
+fn walk(plan: &TreePlan, path: &[u32]) -> Option<usize> {
+    let mut at = 0;
+    for &token in path {
+        at = child(plan, at, token)?;
+    }
+    Some(at)
+}
+
+#[partial]
+fn depth_of(plan: &TreePlan, i: usize) -> usize {
+    assert!(i < plan.n_nodes as usize);
+    plan.depth(i)
+}
+
+#[partial]
+fn random_parents(draws: &mut Draws, n: usize) -> Vec<u8> {
+    (0..n).map(|i| if i == 0 { 0 } else { (draws.next() % i as u64) as u8 }).collect()
+}
+
+#[partial]
+fn random_plan(draws: &mut Draws, n: usize, vocab: u64) -> TreePlan {
+    let mut plan = TreePlan::root((draws.next() % vocab) as u32);
+    while (plan.n_nodes as usize) < n {
+        let parent = (draws.next() % plan.n_nodes as u64) as usize;
+        let token = (draws.next() % vocab) as u32;
+        if child(&plan, parent, token).is_none() {
+            plan.push(parent, token).unwrap();
+        } else if (0..plan.n_nodes as usize).all(|p| (0..vocab).all(|t| child(&plan, p, t as u32).is_some())) {
+            break;
+        }
+    }
+    plan
+}
+
+// All nodes from i up to the root, by the parents alone.
+#[partial]
+fn above(parents: &[u8], mut i: usize) -> Vec<usize> {
+    let mut out = vec![i];
+    while i != 0 {
+        i = parents[i] as usize;
+        out.push(i);
+    }
+    out
+}
+
+#[partial]
+fn chance(p: f64) -> u32 {
+    (p * ONE as f64) as u32
+}
+
+#[partial]
+fn level(entropy: f64, offers: &[(u32, f64)]) -> Level {
+    let mut choices = [Choice { token: 0, chance: 0 }; 4];
+    for (slot, &(token, p)) in choices.iter_mut().zip(offers) {
+        *slot = Choice { token, chance: chance(p) };
+    }
+    Level { choices, entropy: (entropy * NAT as f64) as u32 }
+}
+
+#[partial]
+fn everything(budget: usize) -> TreeConfig {
+    TreeConfig { budget, floor: 0, flat_band: 0, chain: 16 }
+}
+
+#[partial]
+fn yield_of(draft: &Draft) -> u64 {
+    draft.survival[..draft.plan.n_nodes as usize].iter().map(|&s| s as u64).sum()
+}
+
+#[partial]
+fn run_of(tokens: &[u32], p: f64, split: f64) -> Branch {
+    let mut all = [0; 64];
+    all[..tokens.len()].copy_from_slice(tokens);
+    Branch { tokens: all, len: tokens.len(), chance: chance(p), split: chance(split) }
+}
+
+#[partial]
+fn tokens_of(text: &str) -> Vec<u32> {
+    text.bytes().map(|b| b as u32).collect()
+}
+
+#[partial]
+fn index_of(text: &[u32]) -> SuffixIndex {
+    let mut index = SuffixIndex::new();
+    for &token in text {
+        index.push(token);
+    }
+    index
+}
+
+#[partial]
+fn divergence(counts: &[u64], law: &[f64]) -> f64 {
+    let all: u64 = counts.iter().sum();
+    let mut sum = 0.0;
+    for (&count, &p) in counts.iter().zip(law) {
+        if count > 0 {
+            let seen = count as f64 / all as f64;
+            sum += seen * (seen / p).ln();
+        }
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// mask.rt
+// ---------------------------------------------------------------------------
+
+#[test]
+#[partial]
+fn valid_and_invalid_trees() {
+    let mut chain64: Vec<u8> = (0..64).map(|i: u8| i.saturating_sub(1)).collect();
+    assert!(is_valid_tree(&[0], 1));
+    assert!(is_valid_tree(&[0, 0, 0, 1], 4));
+    assert!(is_valid_tree(&chain64, 64));
+    assert!(is_valid_tree(&[0, 0, 9, 9], 2), "only the first n count");
+    assert!(!is_valid_tree(&[], 0), "no nodes");
+    assert!(!is_valid_tree(&[0, 0], 0), "no nodes");
+    assert!(!is_valid_tree(&[0, 0], 3), "fewer parents than nodes");
+    assert!(!is_valid_tree(&[1, 0], 2), "the root has a parent");
+    assert!(!is_valid_tree(&[0, 1], 2), "its own parent");
+    assert!(!is_valid_tree(&[0, 2, 0], 3), "a parent that comes later");
+    chain64.push(63);
+    assert!(!is_valid_tree(&chain64, 65), "more than 64 nodes");
+    assert!(TreePlan::from_parents(&[0, 1], &[5, 6], 2).is_none());
+    assert!(TreePlan::from_parents(&[0, 0], &[5], 2).is_none(), "fewer tokens than nodes");
+}
+
+#[test]
+#[partial]
+fn masks_are_the_ancestors() {
+    let mut draws = Draws::new(1);
+    for round in 0..400 {
+        let n = 1 + round % 64;
+        let parents = random_parents(&mut draws, n);
+        let tokens: Vec<u32> = (0..n as u32).collect();
+        let plan = TreePlan::from_parents(&parents, &tokens, n).unwrap();
+        for i in 0..n {
+            let up = above(&parents, i);
+            let row = plan.row(i);
+            assert_eq!(row, up.iter().fold(0u64, |bits, &j| bits | 1 << j));
+            assert_eq!(row.count_ones() as usize, depth_of(&plan, i) + 1);
+            assert_eq!(plan.positions[i], plan.depths[i]);
+            assert!(row & 1 == 1 && row >> i == 1, "the root, itself, and none later");
+            for j in 0..64 {
+                assert_eq!(plan.sees(i, j), up.contains(&j));
+            }
+        }
+        assert!(plan.anc_mask[n..].iter().all(|&row| row == 0), "unused rows see nothing");
+    }
+}
+
+#[test]
+#[partial]
+fn a_full_or_missing_parent_changes_nothing() {
+    let mut plan = TreePlan::root(7);
+    assert_eq!(plan.push(1, 8), None);
+    assert_eq!(plan.n_nodes, 1);
+    for i in 0..63 {
+        assert_eq!(plan.push(i, i as u32), Some(i + 1));
+    }
+    let before = plan;
+    assert_eq!(plan.push(0, 9), None);
+    assert!(plan.n_nodes == 64 && plan.tokens == before.tokens && plan.anc_mask == before.anc_mask);
+    assert_eq!(plan.anc_mask[63], !0);
+}
+
+#[test]
+#[partial]
+fn the_kernel_descriptor_has_the_c_layout() {
+    assert_eq!(std::mem::size_of::<TreeStep>(), STEP_BYTES);
+    assert!(std::mem::size_of::<TreePlan>() < 1024);
+    let plan = TreePlan::from_parents(&[0, 0, 1, 0], &[70000, 1, 2, 3], 4).unwrap();
+    let step = plan.step(4321, 2112);
+    let bytes = step.bytes();
+    let word = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!([word(0), word(4), word(8), word(12)], [70000, 4321, 2112, 4]);
+    assert_eq!(bytes[16..20], [0, 1, 2, 1]);
+    assert_eq!(bytes[80..84], [255, 0, 1, 0]);
+    for i in 0..64 {
+        let mask = u64::from_le_bytes(bytes[144 + 8 * i..152 + 8 * i].try_into().unwrap());
+        assert_eq!(mask, plan.anc_mask[i]);
+    }
+    assert_eq!(plan.anc_mask[..5], [0b1, 0b11, 0b111, 0b1001, 0]);
+}
+
+// ---------------------------------------------------------------------------
+// tree.rt
+// ---------------------------------------------------------------------------
+
+#[test]
+#[partial]
+fn the_heap_sorts() {
+    let mut draws = Draws::new(2);
+    for n in 0..200 {
+        let mut keys: Vec<u64> = (0..n).map(|_| draws.next() % 50).collect();
+        let mut heap = MaxHeap::new();
+        for &key in &keys {
+            heap.push(key);
+        }
+        keys.sort();
+        assert_eq!(heap.peek().as_ref(), keys.last());
+        while let Some(top) = heap.pop() {
+            assert_eq!(Some(top), keys.pop());
+        }
+        assert!(keys.is_empty());
+    }
+}
+
+// All subtrees of the full binary tree of depth 3, by all sets of its nodes.
+#[test]
+#[partial]
+fn no_tree_beats_the_heap() {
+    let mut draws = Draws::new(3);
+    for _ in 0..40 {
+        let mut levels = Vec::new();
+        for _ in 0..3 {
+            let a = (draws.next() % 1000) as f64 / 1000.0;
+            let b = (1.0 - a) * (draws.next() % 1000) as f64 / 1000.0;
+            levels.push(level(1.0, &[(1, a.max(b).max(0.001)), (2, a.min(b).max(0.001))]));
+        }
+        // Node i of the full tree has the children 2 i + 1 and 2 i + 2.
+        let mut survival = [ONE; 15];
+        for i in 1..15 {
+            let depth = if i < 3 { 0 } else if i < 7 { 1 } else { 2 };
+            let (above, own) = (survival[(i - 1) / 2], levels[depth].choices[(i - 1) % 2].chance);
+            assert!(above <= ONE && own <= ONE);
+            survival[i] = both(above, own);
+        }
+        let mut best = [0u64; 16];
+        for set in 0u32..1 << 14 {
+            let has = |i: usize| i == 0 || set >> (i - 1) & 1 == 1;
+            if (1..15).all(|i| !has(i) || has((i - 1) / 2)) {
+                let sum = (0..15).filter(|&i| has(i)).map(|i| survival[i] as u64).sum();
+                let size = set.count_ones() as usize + 1;
+                best[size] = best[size].max(sum);
+            }
+        }
+        for budget in 1..=15 {
+            let draft = build(0, &levels, &[], &everything(budget));
+            assert_eq!(draft.plan.n_nodes as usize, budget);
+            assert_eq!(yield_of(&draft), best[budget], "budget {budget}");
+            let last = draft.survival[budget - 1];
+            assert!(draft.survival[..budget].windows(2).all(|w| w[0] >= w[1]));
+            assert!(draft.left_out <= last);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn ties_go_to_the_older_candidate() {
+    let levels = [level(1.0, &[(5, 0.25), (6, 0.25), (7, 0.25), (8, 0.25)]); 2];
+    let draft = build(1, &levels, &[], &everything(7));
+    assert_eq!(draft.plan.tokens[..7], [1, 5, 6, 7, 8, 5, 6]);
+    assert_eq!(draft.plan.parents[..7], [0, 0, 0, 0, 0, 1, 1]);
+}
+
+#[test]
+#[partial]
+fn the_decay_solves_the_entropy() {
+    for i in 1..=300u32 {
+        let entropy = i as f64 / 100.0;
+        let r = decay((entropy * NAT as f64) as u32) as f64 / ONE as f64;
+        let back = (-r * r.ln() - (1.0 - r) * (1.0 - r).ln()) / (1.0 - r);
+        // The table is read by lines, which are off by the most where it bends.
+        assert!((back - entropy).abs() < 0.02, "{entropy} gives {back}");
+    }
+    assert_eq!(decay(0), 0);
+}
+
+#[test]
+#[partial]
+fn branching_is_the_closed_form() {
+    let floor = ONE / 64;
+    let mut seen = [0; 5];
+    for i in 1..=300u32 {
+        for survival in [1.0, 0.5, 0.1] {
+            let entropy = i * NAT / 100;
+            let got = width(entropy, chance(survival), floor);
+            let r = decay(entropy) as f64 / ONE as f64;
+            let exact = 1.0 + ((1.0 / 64.0) / (survival * (1.0 - r))).ln() / r.ln();
+            if (exact - exact.round()).abs() > 1e-4 {
+                assert_eq!(got, exact.floor().clamp(1.0, 4.0) as usize, "H={i}/100 A={survival}");
+            }
+            seen[got] += 1;
+        }
+    }
+    assert_eq!(width(NAT / 100, ONE, floor), 1, "a corridor");
+    assert_eq!(width(2 * NAT, ONE, floor), 4, "a fork");
+    assert!(seen[1..].iter().all(|&n| n > 0), "all widths occur: {seen:?}");
+}
+
+#[test]
+#[partial]
+fn it_branches_only_at_the_fork() {
+    let calm = |t: u32| level(0.01, &[(t, 0.99), (t + 100, 0.005)]);
+    let fork = level(1.2, &[(50, 0.4), (51, 0.35), (52, 0.2)]);
+    let draft = build(1, &[calm(1), calm(2), fork, calm(4), calm(5)], &[], &TreeConfig::new());
+    assert!(!draft.is_chain);
+    let plan = draft.plan;
+    for i in 0..plan.n_nodes as usize {
+        let children = (1..plan.n_nodes as usize).filter(|&c| plan.parents[c] as usize == i).count();
+        match plan.depths[i] {
+            2 => assert_eq!(children, 3),
+            5 => assert_eq!(children, 0),
+            _ => assert_eq!(children, 1),
+        }
+    }
+    assert_eq!(plan.n_nodes, 1 + 2 + 3 * 3);
+}
+
+#[test]
+#[partial]
+fn flat_entropy_gives_a_chain_of_16() {
+    let levels: Vec<Level> = (0..20).map(|i| level(0.7, &[(i, 0.6), (i + 100, 0.3)])).collect();
+    let draft = build(1, &levels, &[], &TreeConfig::new());
+    assert!(draft.is_chain);
+    assert_eq!(draft.plan.n_nodes, 16);
+    assert!((1..16).all(|i| draft.plan.parents[i] as usize == i - 1 && draft.plan.tokens[i] == i as u32 - 1));
+    // Another source has something to say, so it is a tree again.
+    let draft = build(1, &levels, &[run_of(&[9, 9], 0.9, 0.1)], &TreeConfig::new());
+    assert!(!draft.is_chain);
+}
+
+#[test]
+#[partial]
+fn sources_share_a_tree() {
+    let levels = [level(0.9, &[(10, 0.6), (11, 0.3)]), level(0.9, &[(20, 0.6), (21, 0.3)]), level(0.3, &[(30, 0.9)])];
+    let one = run_of(&[10, 77, 78, 79], 0.9, 0.2);
+    let two = run_of(&[10, 77, 88, 89], 0.9, 0.2);
+    let plan = build(1, &levels, &[one, two], &everything(40)).plan;
+    assert!(walk(&plan, &[10, 77, 78, 79]).is_some());
+    assert!(walk(&plan, &[10, 77, 88, 89]).is_some());
+    assert!(walk(&plan, &[10, 20, 30]).is_some(), "the drafter's own path");
+    assert!(walk(&plan, &[11, 77]).is_none(), "a branch goes on only from its own path");
+    // Both sources offer 10 at the root, and it is one node.
+    for a in 1..plan.n_nodes as usize {
+        for b in 1..a {
+            assert!(plan.parents[a] != plan.parents[b] || plan.tokens[a] != plan.tokens[b]);
+        }
+    }
+    // Where the runs part, the second takes its `split`, and the first the rest.
+    let draft = build(1, &[], &[one, two], &everything(40));
+    let at = |path: &[u32]| draft.survival[walk(&draft.plan, path).unwrap()];
+    let close = |got: u32, want: f64| (got as f64 / ONE as f64 - want).abs() < 1e-6;
+    assert!(close(at(&[10, 77, 78]), 0.9 * 0.9 * 0.8));
+    assert!(close(at(&[10, 77, 78, 79]), 0.9 * 0.9 * 0.8 * 0.9));
+    assert!(close(at(&[10, 77, 88]), 0.9 * 0.9 * 0.2));
+    assert!(close(at(&[10, 77, 88, 89]), 0.9 * 0.9 * 0.2 * 0.9));
+}
+
+// ---------------------------------------------------------------------------
+// suffix.rt
+// ---------------------------------------------------------------------------
+
+// The search against a plain one, on few enough tokens that matches are many.
+#[test]
+#[partial]
+fn the_best_match_is_the_longest() {
+    let mut draws = Draws::new(4);
+    let text: Vec<u32> = (0..3000).map(|_| (draws.next() % 4) as u32).collect();
+    let mut index = SuffixIndex::new();
+    let mut compared = 0;
+    for (len, &token) in (1..).zip(&text) {
+        index.push(token);
+        if len % 7 != 0 {
+            continue;
+        }
+        let found = index.find();
+        for i in 0..found.n {
+            // Some place has just this match, and the run follows it.
+            let run = &found.branches[i];
+            assert!((3..len).any(|end| {
+                let agree = (0..end).take_while(|&k| k < 64 && text[end - 1 - k] == text[len - 1 - k]).count();
+                agree == found.matched[i] && (0..run.len.min(len - end)).all(|k| run.tokens[k] == text[end + k])
+            }));
+            assert!(i == 0 || found.matched[i] <= found.matched[i - 1]);
+        }
+        // With fewer than 64 places to look at, none is missed.
+        let places: Vec<usize> = (3..len).filter(|&end| text[end - 3..end] == text[len - 3..len]).collect();
+        if places.len() < 60 {
+            let best = places
+                .iter()
+                .map(|&end| (0..end).take_while(|&k| k < 64 && text[end - 1 - k] == text[len - 1 - k]).count())
+                .max();
+            assert_eq!(best.unwrap_or(0), found.matched[0]);
+            compared += 1;
+        }
+    }
+    assert!(compared > 200);
+}
+
+#[test]
+#[partial]
+fn the_window_rolls() {
+    let mut draws = Draws::new(5);
+    let phrase: Vec<u32> = (0..80).map(|i| 1_000_000 + i).collect();
+    let mut index = index_of(&phrase);
+    let filler = |index: &mut SuffixIndex, draws: &mut Draws, n: usize| {
+        for _ in 0..n {
+            index.push((draws.next() % 900_000) as u32);
+        }
+    };
+    filler(&mut index, &mut draws, 8000);
+    let mut inside = index_of(&[]);
+    for &t in &phrase {
+        inside.push(t);
+    }
+    filler(&mut inside, &mut draws, 8000);
+    for &t in &phrase[..40] {
+        inside.push(t);
+    }
+    let found = inside.find();
+    assert_eq!((found.n, found.matched[0]), (1, 40));
+    assert_eq!(found.branches[0].tokens[..40], phrase[40..]);
+    // One phrase further back than the window is gone.
+    filler(&mut index, &mut draws, 12000);
+    for &t in &phrase[..40] {
+        index.push(t);
+    }
+    assert_eq!(index.find().n, 0);
+    assert_eq!(index.len(), 80 + 20000 + 40);
+}
+
+#[test]
+#[partial]
+fn a_code_edit_has_two_ways_on() {
+    // The file, a diff that renames the callee in one place, and the file again.
+    let old = "fn total(items: &[Item]) -> u64 {\n    let mut sum = 0;\n    for item in items {\n        sum += price(item);\n    }\n    sum\n}\n";
+    let new = old.replace("price(item)", "cost(item)");
+    let text = format!("{old}---\n{new}---\nfn total(items: &[Item]) -> u64 {{\n    let mut sum = 0;\n    for item in items {{\n        sum += ");
+    let found = index_of(&tokens_of(&text)).find();
+    assert!(found.n >= 2);
+    assert_eq!(found.matched[..2], [64, 64]);
+    assert_eq!(found.branches[0].tokens[..10], tokens_of("cost(item)"), "the newer one first");
+    assert_eq!(found.branches[1].tokens[..11], tokens_of("price(item)"));
+    // They disagree on the next token, so no spine: one tree has both.
+    assert_eq!(found.spine, 0);
+    assert!(spine_plan(32, &found).is_none());
+    let levels = [level(1.0, &[(b'w' as u32, 0.5), (b'c' as u32, 0.2)]); 8];
+    let draft = build(32, &levels, &found.branches[..found.n], &TreeConfig { flat_band: 0, ..TreeConfig::new() });
+    assert!(walk(&draft.plan, &tokens_of("cost(item);\n")).is_some());
+    assert!(walk(&draft.plan, &tokens_of("price(")).is_some());
+    assert!(walk(&draft.plan, &tokens_of("w")).is_some());
+    assert_eq!(draft.plan.n_nodes, 64);
+}
+
+#[test]
+#[partial]
+fn repeated_json_gets_the_wide_spine() {
+    let row = |id: usize| {
+        let mut out = format!("{{\"id\": {id}");
+        for key in ["kind", "unit", "enabled", "tags", "owner", "building", "firmware", "calibrated", "interval"] {
+            out.push_str(&format!(", \"{key}\": \"{key} of this sensor\""));
+        }
+        out + "}},\n"
+    };
+    let mut text = tokens_of(&row(1));
+    text.extend(tokens_of(&row(2)));
+    let last = tokens_of(&row(3));
+    let mut index = index_of(&text);
+    let mut rounds = Vec::new();
+    let mut at = 0;
+    // Decodes the third record greedily: a spine if there is one, else one token.
+    while at < last.len() {
+        index.push(last[at]);
+        at += 1;
+        let found = index.find();
+        if let Some(plan) = spine_plan(last[at - 1], &found) {
+            let target: Vec<u32> = (0..64).map(|i| last.get(at + i).copied().unwrap_or(0)).collect();
+            let kept = greedy(&plan, &target);
+            index.observe(&found, &target[..kept.len]);
+            for _ in 1..kept.len {
+                index.push(last[at.min(last.len() - 1)]);
+                at += 1;
+            }
+            rounds.push((found.spine, kept.len));
+        }
+    }
+    for rows in [16, 32, 64] {
+        assert!(rounds.contains(&(rows, rows)), "{rows} rows, all kept, in {rounds:?}");
+    }
+}
+
+#[test]
+#[partial]
+fn new_prose_never_pays_for_a_wide_verify() {
+    let prose = "The harbour was quiet when Mara finally closed the ledger. Rain had been \
+        falling since noon, and nobody expected another boat before morning. She trimmed the lamp, \
+        counted the coins twice, then wrote a short note to her brother about the broken winch. \
+        Outside, gulls argued over scraps beside the empty crates while a dog slept under the awning.";
+    let mut index = SuffixIndex::new();
+    let mut words = Vec::<&str>::new();
+    let mut looks = 0;
+    for word in prose.split_whitespace() {
+        let id = words.iter().position(|w| *w == word).unwrap_or(words.len());
+        words.push(word);
+        index.push(id as u32);
+        assert_eq!(index.find().spine, 0);
+        looks += 1;
+    }
+    assert!(looks > 50);
+    // Many words by Zipf's law, where short matches do occur by chance.
+    let mut draws = Draws::new(11);
+    let mut index = SuffixIndex::new();
+    let mut short = 0;
+    for _ in 0..20_000 {
+        let u = (draws.next() >> 11) as f64 / (1u64 << 53) as f64;
+        index.push(3000f64.powf(u) as u32);
+        let found = index.find();
+        assert_eq!(found.spine, 0);
+        short += (found.n > 0) as usize;
+    }
+    // As a direct search of the same text counts them. None is longer than 4.
+    assert_eq!(short, 300);
+}
+
+#[test]
+#[partial]
+fn a_gate_that_fails_shuts() {
+    let phrase: Vec<u32> = (0..100).collect();
+    let mut index = index_of(&phrase);
+    for &t in &phrase[..36] {
+        index.push(t);
+    }
+    let found = index.find();
+    assert_eq!((found.matched[0], found.spine), (36, 64));
+    let mut wasted = 0;
+    while index.find().spine != 0 {
+        index.observe(&found, &[9999]);
+        wasted += 1;
+        assert!(wasted < 32, "the gate is stuck open");
+    }
+    assert!(wasted >= 1);
+    // And opens again once such matches hold.
+    for _ in 0..12 {
+        index.observe(&found, &phrase[36..]);
+    }
+    assert_eq!(index.find().spine, 64);
+}
+
+#[test]
+#[partial]
+fn a_run_goes_round_its_period() {
+    let text: Vec<u32> = [1, 2, 3, 4].repeat(12);
+    let found = index_of(&text).find();
+    assert_eq!(found.branches[0].len, 64);
+    assert!((0..64).all(|i| found.branches[0].tokens[i] == text[i % 4]));
+    // One copy says nothing of what follows itself.
+    let found = index_of(&[1, 2, 3, 4, 5, 1, 2, 3]).find();
+    assert_eq!(found.branches[0].tokens[..found.branches[0].len], [4, 5, 1, 2, 3]);
+}
+
+// ---------------------------------------------------------------------------
+// verify.rt, greedy
+// ---------------------------------------------------------------------------
+
+#[test]
+#[partial]
+fn a_chain_is_cut_at_every_depth() {
+    let run = run_of(&(1..=63).collect::<Vec<u32>>(), 1.0, 1.0);
+    let plan = chain(0, &run, 64);
+    assert_eq!(plan.n_nodes, 64);
+    for cut in 0..64 {
+        // The target agrees with the first `cut` drafted tokens.
+        let target: Vec<u32> = (0..64).map(|i| if i < cut { i as u32 + 1 } else { 500 + i as u32 }).collect();
+        let kept = greedy(&plan, &target);
+        assert_eq!((kept.len, kept.bonus), (cut + 1, 500 + cut as u32));
+        assert!((0..kept.len).all(|k| kept.nodes[k] as usize == k));
+    }
+}
+
+#[test]
+#[partial]
+fn a_walk_switches_branches() {
+    //        0
+    //      1   2
+    //     3 4   5
+    //         6 7
+    let parents = [0, 0, 0, 1, 1, 2, 5, 5];
+    let plan = TreePlan::from_parents(&parents, &[9, 10, 20, 11, 12, 21, 31, 32], 8).unwrap();
+    let kept = greedy(&plan, &[20, 0, 21, 0, 0, 32, 0, 77]);
+    assert_eq!((&kept.nodes[..kept.len], kept.bonus), (&[0, 2, 5, 7][..], 77));
+    let kept = greedy(&plan, &[10, 12, 0, 0, 5, 0, 0, 0]);
+    assert_eq!((&kept.nodes[..kept.len], kept.bonus), (&[0, 1, 4][..], 5));
+    // Node 5 has the token 21, but below the other branch.
+    let kept = greedy(&plan, &[10, 21, 0, 0, 0, 0, 0, 0]);
+    assert_eq!((&kept.nodes[..kept.len], kept.bonus), (&[0, 1][..], 21));
+    let kept = greedy(&plan, &[99, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!((kept.len, kept.bonus), (1, 99));
+}
+
+#[test]
+#[partial]
+fn the_kept_path_is_the_longest_and_packs_in_place() {
+    let mut draws = Draws::new(6);
+    let mut lengths = [0; 65];
+    for round in 0..600 {
+        let plan = random_plan(&mut draws, 1 + round % 64, 3);
+        let n = plan.n_nodes as usize;
+        let target: Vec<u32> = (0..n).map(|_| (draws.next() % 3) as u32).collect();
+        let kept = greedy(&plan, &target);
+        // A node is on a path that follows the target if each edge does.
+        let good = |i: usize| above(&plan.parents, i).iter().all(|&j| j == 0 || plan.tokens[j] == target[plan.parents[j] as usize]);
+        let longest = (0..n).filter(|&i| good(i)).map(|i| depth_of(&plan, i) + 1).max().unwrap();
+        assert_eq!(kept.len, longest);
+        let last = kept.nodes[kept.len - 1] as usize;
+        assert!(good(last));
+        assert_eq!(kept.bonus, target[last]);
+        // Moving rows down in the order of the path loses none.
+        let mut rows: Vec<usize> = (0..n).collect();
+        for k in 0..kept.len {
+            rows[k] = rows[kept.nodes[k] as usize];
+        }
+        assert!((0..kept.len).all(|k| rows[k] == kept.nodes[k] as usize));
+        lengths[kept.len] += 1;
+    }
+    assert!(lengths[1] > 0 && lengths[4] > 0);
+}
+
+// ---------------------------------------------------------------------------
+// verify.rt, sampled
+// ---------------------------------------------------------------------------
+
+const P: [f64; 6] = [0.30, 0.05, 0.25, 0.02, 0.28, 0.10];
+const Q: [f64; 6] = [0.10, 0.30, 0.20, 0.25, 0.05, 0.10];
+
+#[partial]
+fn weights(law: &[f64]) -> Vec<u64> {
+    law.iter().map(|&p| (p * (1u64 << 32) as f64) as u64).collect()
+}
+
+#[partial]
+fn law_of(row: &[u64]) -> Vec<f64> {
+    let sum: u64 = row.iter().sum();
+    row.iter().map(|&w| w as f64 / sum as f64).collect()
+}
+
+#[test]
+#[partial]
+fn floats_weigh_what_they_are_worth() {
+    for p in [1.0f32, 0.5, 0.75, 0.1, 1e-3, 3.3e-7, 1e-12] {
+        assert_eq!(weight_of(p), (p as f64 * MASS as f64) as u64);
+    }
+    for p in [0.0f32, -0.0, -0.5, 1e-13, 1e-40, f32::NAN, f32::INFINITY] {
+        assert_eq!(weight_of(p), 0);
+    }
+}
+
+// The exact chance of each next token, over all ways to draw k children from
+// q without putting any back. This is Theorem 1.2 without dice.
+#[test]
+#[partial]
+fn sampled_children_leave_the_target_exact() {
+    #[partial]
+    fn go(p: &[u64], p_total: u64, q: &[u64], q_total: u64, drawn: &[u64], k: usize, odds: f64, out: &mut [f64; 6]) {
+        if k == 0 || drawn.iter().sum::<u64>() == 0 {
+            for (slot, &w) in out.iter_mut().zip(p) {
+                *slot += odds * w as f64 / p_total as f64;
+            }
+            return;
+        }
+        let all: u64 = drawn.iter().sum();
+        for x in 0..6 {
+            if drawn[x] == 0 {
+                continue;
+            }
+            let odds = odds * drawn[x] as f64 / all as f64;
+            assert!(p[x] <= MASS && p_total <= MASS && q[x] <= MASS && q_total <= MASS);
+            let (covered, _) = part(p[x], p_total, q[x], q_total);
+            let keep = covered as f64 / (q[x] as f64 * p_total as f64);
+            out[x] += odds * keep;
+            if keep >= 1.0 {
+                continue;
+            }
+            let mut left = p.to_vec();
+            let total = residual(&mut left, p_total, q, q_total);
+            let mut rest = q.to_vec();
+            rest[x] = 0;
+            go(&left, total, &rest, q_total - q[x], &rest, k - 1, odds * (1.0 - keep), out);
+        }
+    }
+    let (p, p_total) = load(&weights(&P));
+    let (q, q_total) = load(&weights(&Q));
+    for k in 0..=4 {
+        let mut out = [0.0; 6];
+        go(&p, p_total, &q, q_total, &q, k, 1.0, &mut out);
+        for x in 0..6 {
+            assert!((out[x] - P[x]).abs() < 1e-8, "k={k} token {x}: {} for {}", out[x], P[x]);
+        }
+    }
+}
+
+// One node, 50,000 draws, with children from each source.
+#[test]
+#[partial]
+fn coupled_nodes_have_the_target_distribution() {
+    let (p, q) = (weights(&P), weights(&Q));
+    for k in 1..=4 {
+        let mut draws = Draws::new(70 + k as u64);
+        let mut sampled = [0u64; 6];
+        let mut fixed = [0u64; 6];
+        let mut kept = [0u64; 2];
+        for _ in 0..50_000 {
+            let (children, n) = draw_children(&q, k, &mut draws);
+            assert_eq!(n, k);
+            match couple(&p, Proposal::Sampled(&q), &children[..n], &mut draws).unwrap() {
+                Coupled::Child(c) => {
+                    kept[0] += 1;
+                    sampled[children[c] as usize] += 1;
+                }
+                Coupled::Own(token) => sampled[token as usize] += 1,
+            }
+            // The heap's children: the drafter's best, always the same.
+            let best = [1, 3, 2, 0];
+            match couple(&p, Proposal::Fixed, &best[..k], &mut draws).unwrap() {
+                Coupled::Child(c) => {
+                    kept[1] += 1;
+                    fixed[best[c] as usize] += 1;
+                }
+                Coupled::Own(token) => {
+                    assert!(!best[..k].contains(&token));
+                    fixed[token as usize] += 1;
+                }
+            }
+        }
+        for counts in [&sampled, &fixed] {
+            let kld = divergence(counts, &P);
+            assert!(kld < 0.001, "k={k}: {kld}");
+        }
+        // A fixed set is kept as often as the target emits one of it.
+        let expected: f64 = [1, 3, 2, 0][..k].iter().map(|&t: &usize| P[t]).sum();
+        assert!((kept[1] as f64 / 50_000.0 - expected).abs() < 0.01);
+        assert!(k == 1 || kept[0] > 25_000);
+    }
+}
+
+// min(1, p/q) for a child that was chosen, not drawn: this is why `Fixed` exists.
+#[test]
+#[partial]
+fn the_textbook_rule_is_biased_for_chosen_children() {
+    let p = weights(&[0.5, 0.5]);
+    let q = weights(&[0.9, 0.1]);
+    let mut wrong = [0u64; 2];
+    let mut right = [0u64; 2];
+    let mut draws = Draws::new(8);
+    for _ in 0..50_000 {
+        for (rule, counts) in [(Proposal::Sampled(&q), &mut wrong), (Proposal::Fixed, &mut right)] {
+            match couple(&p, rule, &[0], &mut draws).unwrap() {
+                Coupled::Child(_) => counts[0] += 1,
+                Coupled::Own(token) => counts[token as usize] += 1,
+            }
+        }
+    }
+    assert!((wrong[0] as f64 / 50_000.0 - 5.0 / 9.0).abs() < 0.01);
+    assert!(divergence(&wrong, &[0.5, 0.5]) > 0.004);
+    assert!(divergence(&right, &[0.5, 0.5]) < 0.001);
+}
+
+// A model of 4 tokens whose next one depends on the last two.
+#[partial]
+fn model(before: u32, last: u32) -> Vec<u64> {
+    let mut draws = Draws::new(1000 + 17 * before as u64 + last as u64);
+    (0..4).map(|_| 1 + draws.next() % 1000).collect()
+}
+
+// Two tokens after the root, by whole trees, for each way to verify.
+#[test]
+#[partial]
+fn trees_have_the_target_distribution() {
+    let first = model(0, 1);
+    let mut law = [0.0; 16];
+    for a in 0..4 {
+        for b in 0..4 {
+            law[4 * a + b] = law_of(&first)[a] * law_of(&model(1, a as u32))[b];
+        }
+    }
+    // The drafter: near the target, but not the same.
+    let drafter = |before: u32, last: u32| -> Vec<u64> { model(before, last).iter().map(|w| w / 2 + 200).collect() };
+    let offers = |row: Vec<u64>| {
+        let law = law_of(&row);
+        let mut order: Vec<usize> = (0..4).collect();
+        order.sort_by_key(|&t| std::cmp::Reverse(row[t]));
+        level(1.0, &order.iter().map(|&t| (t as u32, law[t])).collect::<Vec<_>>())
+    };
+    let heap = build(1, &[offers(drafter(0, 1)), offers(drafter(1, 0))], &[], &everything(8)).plan;
+    for way in 0..3 {
+        let mut draws = Draws::new(90 + way);
+        let mut counts = [0u64; 16];
+        let mut kept_nodes = 0;
+        for _ in 0..50_000 {
+            let mut plan = heap;
+            if way == 2 {
+                // Two children of the root and one of each, all drawn.
+                plan = TreePlan::root(1);
+                let (top, n) = draw_children(&drafter(0, 1), 2, &mut draws);
+                for &a in &top[..n] {
+                    let node = plan.push(0, a).unwrap();
+                    let (next, _) = draw_children(&drafter(1, a), 1, &mut draws);
+                    plan.push(node, next[0]).unwrap();
+                }
+            }
+            let n = plan.n_nodes as usize;
+            let before = |i: usize| if i == 0 { 0 } else { plan.tokens[plan.parents[i] as usize] };
+            let rows: Vec<Vec<u64>> = (0..n).map(|i| model(before(i), plan.tokens[i])).collect();
+            let kept = match way {
+                // The target draws once at each node, and the walk matches.
+                0 => {
+                    let mut chosen = Vec::new();
+                    for row in &rows {
+                        let sum: u64 = row.iter().sum();
+                        chosen.push(pick(row, draws.next() % sum).unwrap() as u32);
+                    }
+                    greedy(&plan, &chosen)
+                }
+                1 => verify_coupled(&plan, &rows.concat(), None, 4, &mut draws).unwrap(),
+                _ => {
+                    let q: Vec<u64> = (0..n).flat_map(|i| drafter(before(i), plan.tokens[i])).collect();
+                    verify_coupled(&plan, &rows.concat(), Some(&q), 4, &mut draws).unwrap()
+                }
+            };
+            kept_nodes += kept.len - 1;
+            let mut out: Vec<u32> = kept.nodes[1..kept.len].iter().map(|&i| plan.tokens[i as usize]).collect();
+            out.push(kept.bonus);
+            if out.len() < 2 {
+                let row = model(1, out[0]);
+                let sum: u64 = row.iter().sum();
+                out.push(pick(&row, draws.next() % sum).unwrap() as u32);
+            }
+            counts[(4 * out[0] + out[1]) as usize] += 1;
+        }
+        let kld = divergence(&counts, &law);
+        assert!(kld < 0.001, "way {way}: {kld}");
+        assert!(kept_nodes > 25_000, "way {way} keeps {kept_nodes}");
+    }
+}
+
+#[test]
+#[partial]
+fn bad_rows_are_refused() {
+    let plan = TreePlan::from_parents(&[0, 0], &[1, 2], 2).unwrap();
+    let mut draws = Draws::new(9);
+    assert!(verify_coupled(&plan, &[], None, 4, &mut draws).is_none());
+    assert!(verify_coupled(&plan, &[0; 8], None, 4, &mut draws).is_none(), "no weight at all");
+    assert!(verify_coupled(&plan, &[1; 8], None, usize::MAX, &mut draws).is_none());
+    // A child that the vocabulary does not have is never kept.
+    let far = TreePlan::from_parents(&[0, 0], &[1, 900], 2).unwrap();
+    let kept = verify_coupled(&far, &[1; 8], None, 4, &mut draws).unwrap();
+    assert!(kept.len == 1 && kept.bonus < 4);
+    assert_eq!(pick(&[2, 0, 3], 1), Some(0));
+    assert_eq!(pick(&[2, 0, 3], 2), Some(2));
+    assert_eq!(pick(&[2, 0, 3], 5), None);
+}
+
+// ---------------------------------------------------------------------------
+// All together
+// ---------------------------------------------------------------------------
+
+// Decodes a text by trees from both sources, and gets the text.
+#[test]
+#[partial]
+fn trees_decode_the_same_text() {
+    let mut draws = Draws::new(10);
+    let words: Vec<Vec<u32>> = (0..12).map(|w| (0..9).map(|i| 100 * w + i).collect()).collect();
+    let text: Vec<u32> = (0..500).flat_map(|_| words[(draws.next() % 12) as usize].clone()).collect();
+    let mut index = SuffixIndex::new();
+    index.push(text[0]);
+    let mut out = vec![text[0]];
+    let mut rounds = 0;
+    while out.len() + 80 < text.len() {
+        let at = out.len();
+        // A drafter that is right most of the time.
+        let levels: Vec<Level> = (0..15)
+            .map(|d| {
+                let good = draws.next() % 100 < 70;
+                let entropy = if good { 0.3 } else { 1.5 };
+                let other = (draws.next() % 1200) as u32 + 5000;
+                if good { level(entropy, &[(text[at + d], 0.8), (other, 0.1)]) } else { level(entropy, &[(other, 0.4), (text[at + d], 0.3)]) }
+            })
+            .collect();
+        let found = index.find();
+        let root = out[at - 1];
+        let plan = match spine_plan(root, &found) {
+            Some(wide) => wide,
+            None => build(root, &levels, &found.branches[..found.n], &TreeConfig::new()).plan,
+        };
+        // The target knows the text along the right path, and is lost off it.
+        let n = plan.n_nodes as usize;
+        let target: Vec<u32> = (0..n)
+            .map(|i| {
+                let path = above(&plan.parents, i);
+                let right = path.iter().all(|&j| plan.tokens[j] == text[at - 1 + depth_of(&plan, j)]);
+                if right { text[at + depth_of(&plan, i)] } else { 999_999 }
+            })
+            .collect();
+        let kept = greedy(&plan, &target);
+        let mut emitted: Vec<u32> = kept.nodes[1..kept.len].iter().map(|&i| plan.tokens[i as usize]).collect();
+        emitted.push(kept.bonus);
+        index.observe(&found, &emitted);
+        for &token in &emitted {
+            index.push(token);
+            out.push(token);
+        }
+        rounds += 1;
+    }
+    assert_eq!(out, text[..out.len()]);
+    assert!(out.len() / rounds >= 4, "{} tokens in {rounds} rounds", out.len());
+}

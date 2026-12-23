@@ -1,0 +1,68 @@
+{
+  "schema": "llama-rattle-matched/1",
+  "backend": "gpu",
+  "machine": {
+    "cpu": "AMD Ryzen 9 9950X3D2 16-Core Processor",
+    "gpu": "NVIDIA GeForce RTX 3090"
+  },
+  "config": {
+    "threads": 1,
+    "samples": 3,
+    "prompt_tokens": 19,
+    "generated_tokens": 128,
+    "sampling": "greedy"
+  },
+  "weights": {
+    "identical": false,
+    "files": {
+      "llama.cpp": {
+        "file": "Muse-Glimmer-1.5-30B Q4_K + DFlash-2"
+      },
+      "llama.rattle": {
+        "file": "Muse-Glimmer-1.5-30B W4A8 + DFlash-2"
+      }
+    }
+  },
+  "engines": [
+    {
+      "id": "llama.cpp",
+      "speculative": true,
+      "samples": {
+        "prefill": [
+          342.29300281040565,
+          345.5613553280105,
+          348.64944216089253
+        ],
+        "decode": [
+          109.67459461420019,
+          113.95909137814229,
+          112.31215350153036
+        ]
+      },
+      "median": {
+        "prefill": 345.5613553280105,
+        "decode": 112.31215350153036
+      }
+    },
+    {
+      "id": "llama.rattle",
+      "speculative": true,
+      "samples": {
+        "prefill": [
+          698.6844066805114,
+          697.048900401691,
+          692.4304487324678
+        ],
+        "decode": [
+          334.64066726505865,
+          333.0640436235011,
+          334.20304632392373
+        ]
+      },
+      "median": {
+        "prefill": 697.048900401691,
+        "decode": 334.20304632392373
+      }
+    }
+  ]
+}

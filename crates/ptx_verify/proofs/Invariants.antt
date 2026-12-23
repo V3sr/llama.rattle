@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    List, Some, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+from Rattle.ptx_verify.types use BufCap
+from Rattle.ptx_verify.specs use caps_may_conflict, intervals_disjoint
+from Rattle.ptx_verify.crate.given use kernel_check-check_launch_non_aliasing-given
+
+abbrev pub kernel_check-check_launch_non_aliasing {𝓁} : kernel_check-check_launch_non_aliasing-given {𝓁, _}
+kernel_check-check_launch_non_aliasing = record {
+  loop-i = λ st.
+    (st.i ≤ st.n)
+    × ((a b : ℕ) → (ca cb : BufCap) →
+        a < st.i → b < st.n → a ≢ b →
+        get_elem? st.caps.now a ≡ Some ca → get_elem? st.caps.now b ≡ Some cb →
+        caps_may_conflict ca cb →
+        intervals_disjoint ca.base ca.len cb.base cb.len);
+  loop-i-measure = λ st. st.n - st.i;
+  loop-j = λ st.
+    (st.j ≤ st.n)
+    × ((b : ℕ) → (cb : BufCap) →
+        b < st.j → st.i ≢ b →
+        get_elem? st.caps.now b ≡ Some cb →
+        caps_may_conflict st.ci cb →
+        intervals_disjoint st.ci.base st.ci.len cb.base cb.len);
+  loop-j-measure = λ st. st.n - st.j;
+}

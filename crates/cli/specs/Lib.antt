@@ -1,0 +1,8 @@
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use ltb
+from std.Bool use cond
+
+-- What a request may generate: what it asks for, or the room after its prompt if that is less.
+abbrev pub context_budget : ℕ → ℕ → ℕ → ℕ
+context_budget prompt requested max_ctx =
+    cond (ltb requested (max_ctx - prompt)) requested (max_ctx - prompt)

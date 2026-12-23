@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.meet.specs use at, met, six_met
+from Rattle.meet_vnni.crate.given use meet_six_vnni8-given, meet_vnni8-given
+from Rattle.meet_vnni.specs use dup, dup_six
+from std.Path use ◌≡◌
+
+abbrev pub meet_vnni8 {𝓁} : meet_vnni8-given {𝓁, _}
+meet_vnni8 = record {
+  loop-i = λ now.
+      (now.out.new ≡ now.args.out.new)
+      × ((i : ℕ)
+          → i < now.i
+          → at now.out.old i
+            ≡ met now.args.w.now now.args.x.now (dup now.args.s.now) now.args.out.old i)
+      × ((i : ℕ) → now.i ≤ i → at now.out.old i ≡ at now.args.out.old i);
+  loop-i-measure = λ now. 128 - now.i;
+}
+
+abbrev pub meet_six_vnni8 {𝓁} : meet_six_vnni8-given {𝓁, _}
+meet_six_vnni8 = record {
+  loop-i = λ now.
+      (now.out.new ≡ now.args.out.new)
+      × ((i : ℕ)
+          → i < now.i
+          → at now.out.old i
+            ≡ six_met now.args.w.now now.args.x.now (dup_six now.args.s.now) now.args.out.old i)
+      × ((i : ℕ) → now.i ≤ i → at now.out.old i ≡ at now.args.out.old i);
+  loop-i-measure = λ now. 128 - now.i;
+}

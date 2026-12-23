@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use ℕ, ◌-◌
+
+abbrev pub available : ℕ → ℕ → ℕ → ℕ → ℕ
+available free reserve kv dense = free - reserve - kv - dense

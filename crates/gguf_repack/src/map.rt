@@ -1,0 +1,32 @@
+//! Pure safe container reader backed by `Vec<u8>` (zero FFI, zero unsafe).
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::ops::Deref;
+
+#[derive(Drop)]
+pub struct Container {
+    bytes: Vec<u8>,
+}
+
+impl Container {
+    pub fn open(path: &str) -> Result<Container, String> {
+        let failed = |error: io::Error| format!("can't read `{path}`: {error}");
+        let mut file = File::open(path).map_err(failed)?;
+        let size = file.metadata().map_err(failed)?.len() as usize;
+        if size == 0 {
+            return Err(format!("`{path}` is empty"));
+        }
+        let mut bytes = Vec::with_capacity(size);
+        file.read_to_end(&mut bytes).map_err(failed)?;
+        Ok(Container { bytes })
+    }
+}
+
+impl Deref for Container {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}

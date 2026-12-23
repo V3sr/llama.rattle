@@ -1,0 +1,256 @@
+//! A bounded header and a file per shard. Keep offsets local to each file.
+use crate::directory::Gguf;
+use format::{parse_gguf_header, validate_tensor_range};
+use ggml_quants::{dequantize_row, quant_kind_of_id};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::collections::HashSet;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+struct Shard {
+    file: File,
+    readers: Vec<File>,
+    size: u64,
+    index: Gguf,
+}
+
+impl Shard {
+    fn open(path: &str) -> Result<Self> {
+        let mut file = File::open(path).map_err(|e| format!("opening GGUF: {e}"))?;
+        let size = file.metadata().map_err(|e| format!("GGUF length: {e}"))?.len();
+        let mut head = vec![0u8; size.min(32 << 20) as usize];
+        file.read_exact(&mut head).map_err(|e| format!("reading header: {e}"))?;
+        let header = parse_gguf_header(&head).ok_or("expected GGUF v3")?;
+        if header.tensor_count == 0 { return Err("empty tensor directory".into()); }
+        let index = Gguf::parse_head(&head, size)?;
+        // Rattle File has seek/read but no FileExt::read_exact_at. Open
+        // independent file descriptions so concurrent seeks cannot race.
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| "GGUF metadata")?;
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let reader = File::open(path).map_err(|_| "opening expert reader")?;
+            let other = reader.metadata().map_err(|_| "reader metadata")?;
+            if other.ino() != meta.ino() || other.len() != size || other.mtime() != meta.mtime() {
+                return Err("GGUF changed during open".into());
+            }
+            readers.push(reader);
+        }
+        Ok(Self { file, readers, size, index })
+    }
+}
+
+pub struct Model {
+    shards: Vec<Shard>,
+    pub tensors: usize,
+    pub experts: usize,
+    pub k: usize,
+    pub hidden: usize,
+    pub latent: usize,
+    pub ff: usize,
+    pub layer: usize,
+    pub blocks: Vec<usize>,
+    pub scale: f32,
+    pub eps: f32,
+    pub partial: bool,
+}
+
+impl Model {
+    pub fn open(path: &str, layer: Option<usize>, partial: bool) -> Result<Self> {
+        let mut shards = vec![Shard::open(path)?];
+        let count = shards[0].index.integer("split.count").unwrap_or(1);
+        let mut incomplete = false;
+        if count == 2 {
+            let stem = path.strip_suffix("-00001-of-00002.gguf").ok_or("expected first shard")?;
+            if shards[0].index.integer("split.no") != Some(0) { return Err("wrong shard order".into()); }
+            let second = format!("{stem}-00002-of-00002.gguf");
+            if partial && !std::path::Path::new(&second).exists() {
+                incomplete = true;
+            } else {
+                let next = Shard::open(&second)?;
+                if next.index.integer("split.no") != Some(1) || next.index.integer("split.count") != Some(2)
+                    || next.index.integer("split.tensors.count") != shards[0].index.integer("split.tensors.count") {
+                    return Err("inconsistent split metadata".into());
+                }
+                shards.push(next);
+            }
+        } else if count != 1 { return Err("expected one or two shards".into()); }
+
+        let mut names = HashSet::new();
+        for shard in &shards {
+            for t in &shard.index.tensors {
+                if !names.insert(t.name.clone()) { return Err(format!("duplicate {}", t.name)); }
+            }
+        }
+        let tensors = names.len();
+        let index = &shards[0].index;
+        if count == 2 && !incomplete && index.integer("split.tensors.count") != Some(tensors) {
+            return Err("wrong split tensor count".into());
+        }
+        let mx = index.integer("nemochonk.expert_count").is_some();
+        let prefix = if mx { "nemochonk" } else { "qwen4exp" };
+        let (hidden, latent, ff, experts, k) = if mx { (3072,768,4096,512,10) } else { (2048,2048,512,256,8) };
+        for (key, value) in [("embedding_length",hidden), ("expert_count",experts), ("expert_used_count",k)] {
+            if index.integer(&format!("{prefix}.{key}")) != Some(value) {
+                return Err(format!("unsupported {prefix}.{key}"));
+            }
+        }
+        let layer = layer.unwrap_or(if mx { 3 } else { 0 });
+        let scale = index.float(&format!("{prefix}.expert_weights_scale")).unwrap_or(1.0) as f32;
+        let eps = index.float(&format!("{prefix}.attention.layer_norm_rms_epsilon")).ok_or("missing RMS epsilon")? as f32;
+        if !scale.is_finite() || scale <= 0.0 || !eps.is_finite() || eps <= 0.0 { return Err("invalid metadata".into()); }
+        let m = Self { blocks:vec![layer], shards, tensors, experts, k, hidden, latent, ff, layer, scale, eps, partial: incomplete };
+        for (name, x, y) in [("ffn_up_exps",latent,ff), ("ffn_down_exps",ff,latent), ("ffn_gate_exps",latent,ff)] {
+            if mx && name == "ffn_gate_exps" { continue; }
+            let (_,_,_,kind) = m.locate(&format!("blk.{layer}.{name}.weight"), x, y, experts)?;
+            if (mx && kind != 39) || (!mx && !matches!(kind,12|13|23)) {
+                return Err(format!("unexpected quant {kind} for {name}"));
+            }
+        }
+        Ok(m)
+    }
+
+    pub fn vocabulary(&self) -> Result<moe_gpu::vocab::Vocab> {
+        let index = &self.shards[0].index;
+        let (start,len) = index.token_span.ok_or("missing token table")?;
+        index.vocabulary(&self.read((0,start,len,0),0)?)
+    }
+
+    pub fn mx(&self) -> bool { self.experts == 512 }
+    pub fn width(&self) -> usize { self.latent * self.ff / 32 * if self.mx() { 34 } else { 60 } }
+
+    fn locate(&self, name: &str, x: usize, y: usize, z: usize) -> Result<(usize,usize,usize,u32)> {
+        for (i, s) in self.shards.iter().enumerate() {
+            if let Some(t) = s.index.tensor(name) {
+                for (j, n) in [x,y,z,1].iter().enumerate() {
+                    if t.shape.get(j).copied().unwrap_or(1) != *n as u64 {
+                        return Err(format!("unexpected shape for {name}"));
+                    }
+                }
+                if t.size % z != 0 { return Err("unaligned expert".into()); }
+                return Ok((i,t.offset,t.size/z,t.kind));
+            }
+        }
+        Err(format!("missing {name}"))
+    }
+
+    fn read(&self, at: (usize,usize,usize,u32), page: usize) -> Result<Vec<u8>> {
+        let mut data = vec![0u8;at.2];
+        self.read_into(at,page,&mut data,None)?;
+        Ok(data)
+    }
+
+    fn read_into(&self, at: (usize,usize,usize,u32), page: usize, data: &mut [u8], lane: Option<usize>) -> Result<()> {
+        let (i,offset,len,_) = at;
+        if data.len() != len { return Err("wrong tensor slice size".into()); }
+        let s = &self.shards[i];
+        let mut file = match lane { Some(j) => &s.readers[j], None => &s.file };
+        let span = validate_tensor_range(offset as u64, len.checked_mul(page).ok_or("page overflow")? as u64,
+            len as u64, s.size).ok_or("page out of range")?;
+        file.seek(SeekFrom::Start(span.offset)).map_err(|e| format!("tensor seek: {e}"))?;
+        file.read_exact(data).map_err(|e| format!("tensor read: {e}"))
+    }
+
+    pub fn trunk(&mut self) -> Result<()> {
+        if !self.mx() || self.shards[0].index.integer("nemochonk.block_count") != Some(40) {
+            return Err("full decode requires the 40-block MXFP4 checkpoint".into());
+        }
+        self.blocks.clear();
+        for layer in 0..40 {
+            if self.has(&format!("blk.{layer}.ffn_up_exps.weight")) {
+                for part in ["up","down"] {
+                    let (x,y) = if part == "up" { (768,4096) } else { (4096,768) };
+                    let at = self.locate(&format!("blk.{layer}.ffn_{part}_exps.weight"),x,y,512)?;
+                    if at.3 != 39 { return Err("expected MXFP4".into()); }
+                }
+                self.blocks.push(layer);
+            }
+        }
+        if self.blocks.len() != 28 { return Err("unexpected routed layer count".into()); }
+        Ok(())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.shards.iter().any(|s| s.index.tensor(name).is_some())
+    }
+
+    pub fn matrix(&self, c: &crate::Context, name: &str, x: usize, y: usize) -> Result<(u64,u32)> {
+        let (i,start,len,kind) = self.locate(name,x,y,1)?;
+        let direct = kind == 0 || (matches!(kind,12|14) && x%256 == 0 && y > 1);
+        let row = len/y;
+        let stride = if direct { row } else { x*4 };
+        let ptr = c.alloc(y*stride)?;
+        // Bound both raw and dequantized buffers even for the vocabulary head.
+        let rows = ((4<<20)/row.max(stride)).max(1);
+        let mut first = 0;
+        while first < y {
+            let count = rows.min(y-first);
+            let raw = self.read((i,start+row*first,count*row,kind),0)?;
+            let dest = ptr + (first*stride) as u64;
+            if direct {
+                c.write(dest,&raw)?;
+            } else {
+                let mut out = Vec::with_capacity(count*stride);
+                for v in decode(kind,&raw,x*count)? { out.extend_from_slice(&v.to_le_bytes()); }
+                c.write(dest,&out)?;
+            }
+            first += count;
+        }
+        Ok((ptr,if direct {kind} else {0}))
+    }
+
+    pub fn embeddings(&self, ids: &[usize]) -> Result<Vec<u8>> {
+        let vocab = if self.mx() { 262144 } else { 248320 };
+        let mut at = self.locate("token_embd.weight",self.hidden,vocab,1)?;
+        if at.2 % vocab != 0 { return Err("bad embedding rows".into()); }
+        at.2 /= vocab;
+        let mut out = Vec::new();
+        for &id in ids {
+            if id >= vocab { return Err("token out of range".into()); }
+            let data = self.read(at,id)?;
+            for v in decode(at.3,&data,self.hidden)? { out.extend_from_slice(&v.to_le_bytes()); }
+        }
+        Ok(out)
+    }
+
+    pub fn page(&self, id: usize, page: &mut Vec<u8>, lane: usize) -> Result<()> {
+        let layer = *self.blocks.get(id/self.experts).ok_or("bad page id")?;
+        let id = id % self.experts;
+        if self.mx() { page.resize(self.width(),0); } else { page.clear(); }
+        for (name,x,y) in [("gate",self.latent,self.ff),("up",self.latent,self.ff),("down",self.ff,self.latent)] {
+            if self.mx() && name == "gate" { continue; }
+            let at = self.locate(&format!("blk.{layer}.ffn_{name}_exps.weight"),x,y,self.experts)?;
+            if self.mx() {
+                // Fill both halves directly in the reusable host page.
+                let start = if name == "up" { 0 } else { self.width()/2 };
+                self.read_into(at,id,&mut page[start..start+self.width()/2],Some(lane))?;
+            } else {
+                let mut data = vec![0u8;at.2];
+                self.read_into(at,id,&mut data,Some(lane))?;
+                pack(page,&decode(at.3,&data,x*y)?);
+            }
+        }
+        if page.len() != self.width() { return Err("wrong page width".into()); }
+        Ok(())
+    }
+}
+
+fn decode(kind: u32, data: &[u8], n: usize) -> Result<Vec<f32>> {
+    let mut values = vec![0f32;n];
+    dequantize_row(quant_kind_of_id(kind).ok_or("unsupported quant")?,data,&mut values)
+        .map_err(|_| format!("bad quant block {kind}"))?;
+    Ok(values)
+}
+
+// Match W4 in the device module. Requantization is lossy.
+fn pack(dst: &mut Vec<u8>, values: &[f32]) {
+    for block in values.chunks_exact(32) {
+        let mut peak = 0f32;
+        for &v in block { peak = peak.max(v.abs()); }
+        let scale = peak / 7.0;
+        dst.extend_from_slice(&scale.to_le_bytes());
+        let q = |v: f32| if scale == 0.0 { 8 } else { ((v/scale).round() as i32 + 8).clamp(0,15) as u8 };
+        for j in 0..16 { dst.push(q(block[j]) | (q(block[j+16]) << 4)); }
+    }
+}

@@ -1,0 +1,740 @@
+//! A dense decoder for the models that `cpu_kernels::CpuModel` doesn't cover.
+//!
+//! It adds biases, norms after a block, a sliding window, GELU, capped scores, and any RoPE that turns halves of a head.
+//! It uses the same kernels for the same weights.
+//!
+//! All threads walk through the same steps. In a step, each computes its share into its own slot. Then the first one
+//! joins the shares into the state while the others wait. So nothing is ever written while another thread reads it.
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
+
+use cli_core::budget::has_layers;
+use cpu_kernels::simd_ops::{rmsnorm, softmax_inplace, swiglu_inplace};
+use cpu_kernels::{QuantType, quant};
+use cpu_simd::quantize_row_q8_k;
+
+/// How many tokens of a prompt go through the layers together.
+const BATCH: usize = 32;
+/// Rows that stay in the cache while all tokens of a batch meet them.
+const TILE: usize = 16;
+/// How often a waiting thread looks before it sleeps, which is some tens of microseconds.
+const SPINS: usize = 20_000;
+
+/// Weights in one of the formats that the kernels multiply, row by row.
+pub enum Body {
+    F32(Vec<f32>),
+    Q8_0(Vec<u8>),
+    Q4_0(Vec<u8>),
+    Q4_K(Vec<u8>),
+    Q6_K(Vec<u8>),
+}
+
+pub struct Matrix {
+    pub body: Body,
+    pub rows: usize,
+    pub columns: usize,
+    /// One value for each row, or none.
+    pub bias: Vec<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Activation {
+    Silu,
+    /// With the hyperbolic tangent.
+    Gelu,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shape {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    /// How many tokens the layer sees, with the current one. Without it, all.
+    pub window: Option<usize>,
+    /// What the products of queries and keys are multiplied by.
+    pub score_scale: f32,
+    /// Which of the model's `turns` the layer uses.
+    pub turns: usize,
+}
+
+/// How a head's first values turn with the position: the pair `i` is the values `i` and `frequencies.len() + i`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Turns {
+    pub frequencies: Vec<f32>,
+    pub magnitude: f32,
+}
+
+/// The norms that a model doesn't have are empty.
+pub struct Layer {
+    pub shape: Shape,
+    pub attn_norm: Vec<f32>,
+    pub q: Matrix,
+    pub k: Matrix,
+    pub v: Matrix,
+    pub o: Matrix,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub attn_post_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
+    pub ffn_post_norm: Vec<f32>,
+}
+
+pub struct Dense {
+    pub embedding: Matrix,
+    pub embedding_scale: f32,
+    pub layers: Vec<Layer>,
+    pub turns: Vec<Turns>,
+    pub norm: Vec<f32>,
+    /// Without it, the embedding.
+    pub output: Option<Matrix>,
+    pub epsilon: f32,
+    pub activation: Activation,
+    /// Scores and logits `x` become `cap * tanh(x / cap)`.
+    pub score_cap: Option<f32>,
+    pub logit_cap: Option<f32>,
+    pub context: usize,
+}
+
+// ---- Arithmetic
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = f32x8::splat(0.0);
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        sums = f32x8::from_slice(x).mul_add(f32x8::from_slice(y), sums);
+    }
+    let end = a.len() / 8 * 8;
+    sums.reduce_sum() + a[end..].iter().zip(&b[end..]).map(|(x, y)| x * y).sum::<f32>()
+}
+
+fn add_scaled(out: &mut [f32], x: &[f32], scale: f32) {
+    let end = x.len() / 8 * 8;
+    for (y, a) in out.chunks_exact_mut(8).zip(x.chunks_exact(8)) {
+        f32x8::from_slice(a).mul_add(f32x8::splat(scale), f32x8::from_slice(y)).copy_to_slice(y);
+    }
+    for (y, a) in out[end..].iter_mut().zip(&x[end..]) {
+        *y += a * scale;
+    }
+}
+
+/// `gate * 0.5 * (1 + tanh(y)) * up`, where `y` is the usual cubic of the gate. The middle is `1 / (1 + exp(-2 * y))`.
+fn geglu_inplace(gate: &mut [f32], up: &[f32]) {
+    let scale = -2.0 * core::f32::consts::FRAC_2_PI.sqrt();
+    let end = up.len() / 8 * 8;
+    for (g, u) in gate.chunks_exact_mut(8).zip(up.chunks_exact(8)) {
+        let x = f32x8::from_slice(g);
+        let y = f32x8::splat(scale) * x * (f32x8::splat(1.0) + f32x8::splat(0.044715) * x * x);
+        (x / (f32x8::splat(1.0) + y.exp()) * f32x8::from_slice(u)).copy_to_slice(g);
+    }
+    for (g, u) in gate[end..].iter_mut().zip(&up[end..]) {
+        let y = scale * *g * (1.0 + 0.044715 * *g * *g);
+        *g = *g / (1.0 + y.exp()) * u;
+    }
+}
+
+fn cap_all(values: &mut [f32], cap: Option<f32>) {
+    if let Some(cap) = cap {
+        for value in values {
+            *value = cap * (*value / cap).tanh();
+        }
+    }
+}
+
+/// Replaces each part of `values` as wide as the weights by its norm. Without weights, nothing changes.
+fn norm_inplace(values: &mut [f32], weights: &[f32], epsilon: f32) {
+    if weights.is_empty() {
+        return;
+    }
+    let mut old = vec![0.0; weights.len()];
+    for part in values.chunks_exact_mut(weights.len()) {
+        old.copy_from_slice(part);
+        rmsnorm(part, &old, weights, epsilon);
+    }
+}
+
+fn turn(head: &mut [f32], angles: &[(f32, f32)]) {
+    let (low, rest) = head.split_at_mut(angles.len());
+    for ((a, b), (cos, sin)) in low.iter_mut().zip(rest).zip(angles) {
+        (*a, *b) = (*a * cos - *b * sin, *a * sin + *b * cos);
+    }
+}
+
+/// The part of `total` rows that one of `parts` threads takes, in whole groups of `unit`.
+fn share(total: usize, unit: usize, me: usize, parts: usize) -> Range<usize> {
+    let units = total.div_ceil(unit);
+    let edge = |part: usize| (units * part / parts * unit).min(total);
+    edge(me)..edge(me + 1)
+}
+
+// ---- Matrices
+
+/// What goes into the next matrices, for each token of a batch, in every format that they need.
+#[derive(Default)]
+struct Input {
+    floats: Vec<f32>,
+    q8: Vec<i8>,
+    q8_scales: Vec<f32>,
+    k: Vec<i8>,
+    k_scales: Vec<f32>,
+    k_sums: Vec<i16>,
+}
+
+impl Input {
+    fn prepare(&mut self, matrices: &[&Matrix]) {
+        let size = self.floats.len();
+        if matrices.iter().any(|it| matches!(it.body, Body::Q8_0(_) | Body::Q4_0(_))) {
+            self.q8.resize(size, 0);
+            self.q8_scales.resize(size / 32, 0.0);
+            quant::quantize_f32_to_q8_0(&self.floats, &mut self.q8, &mut self.q8_scales);
+        }
+        if matrices.iter().any(|it| matches!(it.body, Body::Q4_K(_))) {
+            self.k.resize(size, 0);
+            self.k_scales.resize(size / 256, 0.0);
+            self.k_sums.resize(size / 16, 0);
+            quantize_row_q8_k(&self.floats, &mut self.k, &mut self.k_scales, &mut self.k_sums);
+        }
+    }
+}
+
+/// The rows from `first` on, times the token `t`.
+fn multiply_rows(matrix: &Matrix, input: &Input, lut: &[f32], t: usize, first: usize, out: &mut [f32]) {
+    let columns = matrix.columns;
+    let rows = first..first + out.len();
+    let token = t * columns..(t + 1) * columns;
+    let blocks = t * columns / 32..(t + 1) * columns / 32;
+    match &matrix.body {
+        Body::F32(w) => {
+            let x = &input.floats[token];
+            for (y, row) in out.iter_mut().zip(w[rows.start * columns..rows.end * columns].chunks_exact(columns)) {
+                *y = dot(row, x);
+            }
+        }
+        Body::Q8_0(w) => {
+            let stride = QuantType::Q8_0.row_bytes(columns);
+            let w = &w[rows.start * stride..rows.end * stride];
+            quant::gemv_q8_0(out, w, &input.q8[token], &input.q8_scales[blocks], lut, 1);
+        }
+        Body::Q4_0(w) => {
+            let stride = QuantType::Q4_0.row_bytes(columns);
+            let w = &w[rows.start * stride..rows.end * stride];
+            quant::gemv_q4_0(out, w, &input.q8[token], &input.q8_scales[blocks], lut, 1);
+        }
+        Body::Q4_K(w) => {
+            let stride = QuantType::Q4_K.row_bytes(columns);
+            let scales = &input.k_scales[t * columns / 256..(t + 1) * columns / 256];
+            let sums = &input.k_sums[t * columns / 16..(t + 1) * columns / 16];
+            let x = &input.k[token];
+            for (y, row) in out.iter_mut().zip(w[rows.start * stride..rows.end * stride].chunks_exact(stride)) {
+                *y = quant::dot_q4_k_q8_k(row, x, scales, sums, lut);
+            }
+        }
+        Body::Q6_K(w) => {
+            let stride = QuantType::Q6_K.row_bytes(columns);
+            let x = &input.floats[token];
+            let mut decoded = vec![0.0; columns];
+            for (y, row) in out.iter_mut().zip(w[rows.start * stride..rows.end * stride].chunks_exact(stride)) {
+                quant::dequantize_row(QuantType::Q6_K, row, lut, &mut decoded);
+                *y = decoded.iter().zip(x).map(|(&a, &b)| a * b).sum();
+            }
+        }
+    }
+}
+
+impl Matrix {
+    pub fn row(&self, index: usize, lut: &[f32], out: &mut [f32]) {
+        let (kind, bytes) = match &self.body {
+            Body::F32(w) => {
+                out.copy_from_slice(&w[index * self.columns..(index + 1) * self.columns]);
+                return;
+            }
+            Body::Q8_0(w) => (QuantType::Q8_0, w),
+            Body::Q4_0(w) => (QuantType::Q4_0, w),
+            Body::Q4_K(w) => (QuantType::Q4_K, w),
+            Body::Q6_K(w) => (QuantType::Q6_K, w),
+        };
+        let stride = kind.row_bytes(self.columns);
+        quant::dequantize_row(kind, &bytes[index * stride..(index + 1) * stride], lut, out);
+    }
+
+    /// Adds one thread's share of the rows to `out`: all of its rows for the first of `n` tokens, then for the next.
+    fn multiply(&self, input: &Input, lut: &[f32], n: usize, me: usize, parts: usize, out: &mut Vec<f32>) {
+        let rows = share(self.rows, 8, me, parts);
+        let (width, start) = (rows.len(), out.len());
+        out.resize(start + n * width, 0.0);
+        let out = &mut out[start..];
+        for tile in (0..width).step_by(TILE) {
+            let end = (tile + TILE).min(width);
+            for t in 0..n {
+                multiply_rows(self, input, lut, t, rows.start + tile, &mut out[t * width + tile..t * width + end]);
+            }
+        }
+        if !self.bias.is_empty() && width > 0 {
+            for token in out.chunks_exact_mut(width) {
+                add_scaled(token, &self.bias[rows.start..rows.end], 1.0);
+            }
+        }
+    }
+}
+
+/// What the threads left in their slots, matrix by matrix.
+struct Shares<'a> {
+    slots: &'a [Mutex<Vec<f32>>],
+    taken: Vec<usize>,
+}
+
+impl Shares<'_> {
+    /// Puts the next matrix's results for `n` tokens together, each token's as one row of `out`.
+    fn take(&mut self, rows: usize, n: usize, out: &mut [f32]) {
+        let parts = self.slots.len();
+        for (me, (slot, taken)) in self.slots.iter().zip(&mut self.taken).enumerate() {
+            let slot = slot.lock().unwrap();
+            let range = share(rows, 8, me, parts);
+            for t in 0..n {
+                let from = *taken + t * range.len();
+                out[t * rows + range.start..t * rows + range.end].copy_from_slice(&slot[from..from + range.len()]);
+            }
+            *taken += n * range.len();
+        }
+    }
+}
+
+// ---- Threads
+
+/// Lets no thread on before all have come.
+struct Gate {
+    parts: usize,
+    arrived: AtomicUsize,
+    turn: AtomicUsize,
+    /// How many threads sleep.
+    asleep: Mutex<usize>,
+    bell: Condvar,
+    /// A thread has panicked and won't come.
+    is_broken: AtomicBool,
+}
+
+/// Makes the other threads panic too if this one does. They would wait forever.
+struct Alarm<'a>(&'a Gate);
+
+impl Drop for Alarm<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.is_broken.store(true, Ordering::Release);
+            self.0.bell.notify_all();
+        }
+    }
+}
+
+impl Gate {
+    fn new(parts: usize) -> Gate {
+        Gate {
+            parts,
+            arrived: AtomicUsize::new(0),
+            turn: AtomicUsize::new(0),
+            asleep: Mutex::new(0),
+            bell: Condvar::new(),
+            is_broken: AtomicBool::new(false),
+        }
+    }
+
+    fn wait(&self) {
+        let turn = self.turn.load(Ordering::Acquire);
+        if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.parts {
+            self.arrived.store(0, Ordering::Relaxed);
+            // Under the lock, so that nobody falls asleep between looking at the turn and the bell.
+            let asleep = self.asleep.lock().unwrap();
+            self.turn.fetch_add(1, Ordering::Release);
+            if *asleep > 0 {
+                self.bell.notify_all();
+            }
+            return;
+        }
+        for _ in 0..SPINS {
+            if self.turn.load(Ordering::Acquire) != turn {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        let mut asleep = self.asleep.lock().unwrap();
+        *asleep += 1;
+        while self.turn.load(Ordering::Acquire) == turn {
+            assert!(!self.is_broken.load(Ordering::Acquire), "another thread stopped");
+            // The time only matters if the alarm rang just before this.
+            asleep = self.bell.wait_timeout(asleep, Duration::from_millis(100)).unwrap().0;
+        }
+        *asleep -= 1;
+    }
+}
+
+/// The context, and one batch on its way through the layers. Each token's values are together.
+#[derive(Default)]
+pub struct State {
+    /// How many tokens the batch has. Without any, the threads stop.
+    n: usize,
+    start: usize,
+    /// The layers it goes through. After them comes the output, if it `wants_logits`.
+    layers: Range<usize>,
+    wants_logits: bool,
+    x: Vec<f32>,
+    input: Input,
+    queries: Vec<f32>,
+    delta: Vec<f32>,
+    /// The cosine and sine of each pair, for each token, for each of the model's `turns`.
+    angles: Vec<Vec<(f32, f32)>>,
+    /// For each layer, with each position's values together.
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+    logits: Vec<f32>,
+}
+
+#[cfg(test)]
+impl State {
+    /// How many layers it has room for.
+    pub fn layers_held(&self) -> usize {
+        self.keys.iter().filter(|it| !it.is_empty()).count()
+    }
+}
+
+/// A model at work, with threads that wait for its next tokens.
+pub struct Session<'a> {
+    model: &'a Dense,
+    state: &'a RwLock<State>,
+    slots: Vec<Mutex<Vec<f32>>>,
+    gate: Gate,
+    lut: &'a [f32],
+}
+
+impl Dense {
+    pub fn vocab(&self) -> usize {
+        self.embedding.rows
+    }
+
+    pub fn new_state(&self) -> State {
+        self.new_state_for(0..self.layers.len())
+    }
+
+    /// A context that only has room for some of the layers.
+    pub fn new_state_for(&self, layers: Range<usize>) -> State {
+        let caches = |dim: fn(&Shape) -> usize| {
+            let size = |(index, it): (usize, &Layer)| {
+                if layers.contains(&index) { self.context * it.shape.kv_heads * dim(&it.shape) } else { 0 }
+            };
+            self.layers.iter().enumerate().map(|it| vec![0.0; size(it)]).collect()
+        };
+        State {
+            angles: vec![Vec::new(); self.turns.len()],
+            keys: caches(|it| it.key_dim),
+            values: caches(|it| it.value_dim),
+            ..State::default()
+        }
+    }
+
+    /// Starts the threads for as long as `body` runs. `lut` is from `quant::build_f16_lut`.
+    pub fn with_session<R, F>(&self, state: &RwLock<State>, lut: &[f32], threads: usize, body: F) -> R
+    where
+        F: FnOnce(&Session<'_>) -> R,
+    {
+        let slots = (0..threads).map(|_| Mutex::new(Vec::new())).collect();
+        let session = Session { model: self, state, slots, gate: Gate::new(threads), lut };
+        thread::scope(|scope| {
+            let session = &session;
+            for me in 1..threads {
+                scope.spawn(move || session.serve(me));
+            }
+            let _alarm = Alarm(&session.gate);
+            let result = body(session);
+            session.state.write().unwrap().n = 0;
+            session.gate.wait();
+            result
+        })
+    }
+}
+
+impl Session<'_> {
+    fn serve(&self, me: usize) {
+        let _alarm = Alarm(&self.gate);
+        loop {
+            self.gate.wait();
+            if self.state.read().unwrap().n == 0 {
+                return;
+            }
+            self.forward(me);
+        }
+    }
+
+    /// Runs a prompt from an empty context. Afterwards `logits` has those of its last token.
+    pub fn prompt(&self, tokens: &[u32]) {
+        let mut start = 0;
+        for batch in tokens.chunks(BATCH) {
+            self.feed(batch, start, start + batch.len() == tokens.len());
+            start += batch.len();
+        }
+    }
+
+    /// Runs the tokens from the position `start` on, whose earlier tokens the context has.
+    pub fn feed(&self, tokens: &[u32], start: usize, wants_logits: bool) {
+        assert!(!tokens.is_empty() && start + tokens.len() <= self.model.context);
+        self.run(start, 0..self.model.layers.len(), wants_logits, |x| self.embed(tokens, x));
+    }
+
+    /// What goes into the first layer.
+    pub fn embed(&self, tokens: &[u32], out: &mut Vec<f32>) {
+        let (model, hidden) = (self.model, self.model.embedding.columns);
+        out.resize(tokens.len() * hidden, 0.0);
+        for (&token, x) in tokens.iter().zip(out.chunks_exact_mut(hidden)) {
+            model.embedding.row(token as usize, self.lut, x);
+        }
+        if model.embedding_scale != 1.0 {
+            out.iter_mut().for_each(|it| *it *= model.embedding_scale);
+        }
+    }
+
+    /// Runs some of the layers. What goes into the first of them, for tokens from the position `start` on, becomes what
+    /// the last of them makes of it.
+    pub fn run_layer_range(&self, layers: Range<usize>, hidden: &mut Vec<f32>, start: usize) {
+        let width = self.model.embedding.columns;
+        assert!(has_layers(layers.start, layers.end, self.model.layers.len()));
+        assert!(!hidden.is_empty() && hidden.len() % width == 0 && start + hidden.len() / width <= self.model.context);
+        self.run(start, layers, false, |x| std::mem::swap(x, hidden));
+        std::mem::swap(&mut self.state.write().unwrap().x, hidden);
+    }
+
+    /// Makes the logits after the last token, from what the last layer made. `logits_to` has them.
+    pub fn finish_logits(&self, hidden: &[f32]) {
+        let (width, end) = (self.model.embedding.columns, self.model.layers.len());
+        assert!(!hidden.is_empty() && hidden.len() % width == 0);
+        self.run(0, end..end, true, |x| {
+            x.clear();
+            x.extend_from_slice(&hidden[hidden.len() - width..]);
+        });
+    }
+
+    /// Changes places with another context of the same model.
+    pub fn swap_state(&self, other: &mut State) {
+        std::mem::swap(&mut *self.state.write().unwrap(), other);
+    }
+
+    fn run<F: FnOnce(&mut Vec<f32>)>(&self, start: usize, layers: Range<usize>, wants_logits: bool, fill: F) {
+        {
+            let mut state = self.state.write().unwrap();
+            fill(&mut state.x);
+            self.begin(&mut *state, start, layers, wants_logits);
+        }
+        self.gate.wait();
+        self.forward(0);
+    }
+
+    pub fn logits_to(&self, out: &mut Vec<f32>) {
+        out.clear();
+        out.extend_from_slice(&self.state.read().unwrap().logits);
+    }
+
+    /// Starts with what is in `x`.
+    fn begin(&self, s: &mut State, start: usize, layers: Range<usize>, wants_logits: bool) {
+        let first = layers.start;
+        s.n = s.x.len() / self.model.embedding.columns;
+        (s.start, s.layers, s.wants_logits) = (start, layers, wants_logits);
+        for (turns, angles) in self.model.turns.iter().zip(&mut s.angles) {
+            angles.clear();
+            for position in start..start + s.n {
+                angles.extend(turns.frequencies.iter().map(|&frequency| {
+                    let (sin, cos) = (position as f64 * frequency as f64).sin_cos();
+                    (cos as f32 * turns.magnitude, sin as f32 * turns.magnitude)
+                }));
+            }
+        }
+        self.enter(s, first);
+    }
+
+    /// Prepares the input of a layer, or after the last one, of the output.
+    fn enter(&self, s: &mut State, index: usize) {
+        let (model, hidden) = (self.model, self.model.embedding.columns);
+        if index < s.layers.end {
+            let layer = &model.layers[index];
+            self.norm_to_input(s, 0, &layer.attn_norm);
+            s.input.prepare(&[&layer.q, &layer.k, &layer.v]);
+        } else if s.wants_logits {
+            self.norm_to_input(s, (s.n - 1) * hidden, &model.norm);
+            s.input.prepare(&[model.output.as_ref().unwrap_or(&model.embedding)]);
+        }
+    }
+
+    fn norm_to_input(&self, s: &mut State, from: usize, weights: &[f32]) {
+        let x = &s.x[from..];
+        s.input.floats.resize(x.len(), 0.0);
+        for (out, x) in s.input.floats.chunks_exact_mut(weights.len()).zip(x.chunks_exact(weights.len())) {
+            rmsnorm(out, x, weights, self.model.epsilon);
+        }
+    }
+
+    fn step<W, J>(&self, me: usize, work: W, join: J)
+    where
+        W: FnOnce(&State, &mut Vec<f32>),
+        J: FnOnce(&mut State, Shares<'_>),
+    {
+        {
+            let state = self.state.read().unwrap();
+            let mut slot = self.slots[me].lock().unwrap();
+            slot.clear();
+            work(&*state, &mut *slot);
+        }
+        self.gate.wait();
+        if me == 0 {
+            let mut state = self.state.write().unwrap();
+            join(&mut *state, Shares { slots: &self.slots, taken: vec![0; self.slots.len()] });
+        }
+        self.gate.wait();
+    }
+
+    fn forward(&self, me: usize) {
+        let (model, lut, parts) = (self.model, self.lut, self.slots.len());
+        // After the last step, the first thread may already be writing the next batch. Before the first, it can't be.
+        let (layers, wants_logits) = {
+            let state = self.state.read().unwrap();
+            (state.layers.clone(), state.wants_logits)
+        };
+        for index in layers {
+            let layer = &model.layers[index];
+            self.step(
+                me,
+                |s, out| {
+                    for matrix in [&layer.q, &layer.k, &layer.v] {
+                        matrix.multiply(&s.input, lut, s.n, me, parts, out);
+                    }
+                },
+                |s, shares| self.join_projections(s, shares, index),
+            );
+            self.step(
+                me,
+                |s, out| self.attend(s, index, me, out),
+                |s, shares| {
+                    // The threads have whole heads, in order.
+                    s.input.floats.clear();
+                    for slot in shares.slots {
+                        s.input.floats.extend_from_slice(&slot.lock().unwrap());
+                    }
+                    s.input.prepare(&[&layer.o]);
+                },
+            );
+            self.step(
+                me,
+                |s, out| layer.o.multiply(&s.input, lut, s.n, me, parts, out),
+                |s, shares| {
+                    self.add_block(s, shares, &layer.attn_post_norm);
+                    self.norm_to_input(s, 0, &layer.ffn_norm);
+                    s.input.prepare(&[&layer.gate, &layer.up]);
+                },
+            );
+            self.step(
+                me,
+                |s, out| {
+                    layer.gate.multiply(&s.input, lut, s.n, me, parts, out);
+                    let half = out.len();
+                    layer.up.multiply(&s.input, lut, s.n, me, parts, out);
+                    let (gate, up) = out.split_at_mut(half);
+                    match model.activation {
+                        Activation::Silu => swiglu_inplace(gate, up),
+                        Activation::Gelu => geglu_inplace(gate, up),
+                    }
+                    out.truncate(half);
+                },
+                |s, mut shares| {
+                    s.input.floats.resize(s.n * layer.gate.rows, 0.0);
+                    shares.take(layer.gate.rows, s.n, &mut s.input.floats);
+                    s.input.prepare(&[&layer.down]);
+                },
+            );
+            self.step(
+                me,
+                |s, out| layer.down.multiply(&s.input, lut, s.n, me, parts, out),
+                |s, shares| {
+                    self.add_block(s, shares, &layer.ffn_post_norm);
+                    self.enter(s, index + 1);
+                },
+            );
+        }
+        if !wants_logits {
+            return;
+        }
+        let output = model.output.as_ref().unwrap_or(&model.embedding);
+        self.step(
+            me,
+            |s, out| output.multiply(&s.input, lut, 1, me, parts, out),
+            |s, mut shares| {
+                s.logits.resize(output.rows, 0.0);
+                shares.take(output.rows, 1, &mut s.logits);
+                cap_all(&mut s.logits, model.logit_cap);
+            },
+        );
+    }
+
+    /// Adds what an attention or feed-forward block made to the tokens.
+    fn add_block(&self, s: &mut State, mut shares: Shares<'_>, post_norm: &[f32]) {
+        s.delta.resize(s.x.len(), 0.0);
+        shares.take(self.model.embedding.columns, s.n, &mut s.delta);
+        norm_inplace(&mut s.delta, post_norm, self.model.epsilon);
+        add_scaled(&mut s.x, &s.delta, 1.0);
+    }
+
+    fn join_projections(&self, s: &mut State, mut shares: Shares<'_>, index: usize) {
+        let layer = &self.model.layers[index];
+        let shape = layer.shape;
+        let (q_width, k_width, v_width) = (layer.q.rows, layer.k.rows, layer.v.rows);
+        let (from, to) = (s.start, s.start + s.n);
+        let keys = &mut s.keys[index][from * k_width..to * k_width];
+        s.queries.resize(s.n * q_width, 0.0);
+        shares.take(q_width, s.n, &mut s.queries);
+        shares.take(k_width, s.n, keys);
+        shares.take(v_width, s.n, &mut s.values[index][from * v_width..to * v_width]);
+
+        norm_inplace(&mut s.queries, &layer.q_norm, self.model.epsilon);
+        norm_inplace(keys, &layer.k_norm, self.model.epsilon);
+        let pairs = self.model.turns[shape.turns].frequencies.len();
+        for (t, angles) in s.angles[shape.turns].chunks_exact(pairs).enumerate() {
+            for head in s.queries[t * q_width..(t + 1) * q_width].chunks_exact_mut(shape.key_dim) {
+                turn(head, angles);
+            }
+            for head in keys[t * k_width..(t + 1) * k_width].chunks_exact_mut(shape.key_dim) {
+                turn(head, angles);
+            }
+        }
+    }
+
+    /// One thread's share of the heads of all tokens.
+    fn attend(&self, s: &State, index: usize, me: usize, out: &mut Vec<f32>) {
+        let layer = &self.model.layers[index];
+        let shape = layer.shape;
+        let (k_width, v_width) = (layer.k.rows, layer.v.rows);
+        let mut scores = Vec::new();
+        for unit in share(s.n * shape.heads, 1, me, self.slots.len()) {
+            let (t, head) = (unit / shape.heads, unit % shape.heads);
+            let end = s.start + t + 1;
+            let first = shape.window.map_or(0, |it| end.saturating_sub(it));
+            let kv_head = head / (shape.heads / shape.kv_heads);
+            let query = &s.queries[unit * shape.key_dim..(unit + 1) * shape.key_dim];
+
+            let offset = kv_head * shape.key_dim;
+            let keys = s.keys[index][first * k_width..end * k_width].chunks_exact(k_width);
+            scores.clear();
+            scores.extend(keys.map(|it| dot(query, &it[offset..offset + shape.key_dim]) * shape.score_scale));
+            cap_all(&mut scores, self.model.score_cap);
+            softmax_inplace(&mut scores);
+
+            let offset = kv_head * shape.value_dim;
+            let values = s.values[index][first * v_width..end * v_width].chunks_exact(v_width);
+            let start = out.len();
+            out.resize(start + shape.value_dim, 0.0);
+            for (value, &score) in values.zip(&scores) {
+                add_scaled(&mut out[start..], &value[offset..offset + shape.value_dim], score);
+            }
+        }
+    }
+}

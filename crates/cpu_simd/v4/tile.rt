@@ -1,0 +1,33 @@
+//! The tile of `super_blocks`, eight rows times sixteen vectors, in AVX-512 VNNI.
+//!
+//! It adds the numbers that `src/tile.rt` does. `meet_vnni` proves both of its functions against the
+//! contracts of `meet` and `meet_six`, for factors that each row has once.
+
+#![dialect(Rust)]
+
+use core::simd::ToBytes;
+use core::simd::prelude::*;
+
+use meet_vnni::{meet_six_vnni8, meet_vnni8};
+
+/// Adds the products of a block of 256 columns to `out`, which has each vector's eight rows in turn.
+/// Q4_K has its factors in `s`, and Q6_K in `halves`, each of them twice.
+#[inline(always)]
+pub fn add<const SIX: bool>(
+    w: &[[u8; 256]; 8], s: &[[u8; 16]; 8], halves: &[[u16; 32]; 8], x: &[[u8; 512]], out: &mut [u32; 128],
+) {
+    for (((w, x), s), halves) in w.iter().zip(x).zip(s).zip(halves) {
+        if SIX {
+            let mut once = [0i32; 16];
+            for (once, two) in once.chunks_exact_mut(8).zip(halves.chunks_exact(16)) {
+                // The upper of two equal halves, with its sign.
+                let two = i32x8::from_le_bytes(u16x16::from_slice(two).to_le_bytes());
+                (two >> i32x8::splat(16)).copy_to_slice(once);
+            }
+            meet_six_vnni8(w, x, &once, out);
+        } else {
+            let two = u16x8::from_le_bytes(u8x16::from_array(*s));
+            meet_vnni8(w, x, &(two & u16x8::splat(255)).cast::<i32>().to_array(), out);
+        }
+    }
+}

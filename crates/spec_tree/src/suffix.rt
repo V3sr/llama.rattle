@@ -1,0 +1,433 @@
+//! What followed the last time the text ended like this.
+//!
+//! The index holds the last 8,192 tokens, and links the places that end in
+//! the same three. `find` walks those links, measures how far back each place
+//! agrees with the end of the text, and keeps the best runs that differ.
+//! Where one long match stands alone, its run is a spine for one wide verify.
+//! Where matches disagree, all of them are branches for `tree::build`, which
+//! puts them in one tree with the drafter's own candidates.
+//!
+//! How far to trust a match is learned from what the target kept, for each
+//! range of match lengths. New prose has no long matches, so it never pays
+//! for a wide verify.
+
+use crate::mask::{MAX_TREE_NODES, TreePlan};
+use crate::tree::{Branch, MAX_BRANCHES, ONE};
+
+ghost { from native.List use get_elem? as item_at };
+
+/// How many tokens the index remembers.
+pub const WINDOW: usize = 8192;
+/// The longest match that is measured, and the longest run that is given.
+pub const REACH: usize = 64;
+
+const HEADS: usize = 16384;
+/// The most places that one search looks at.
+const LOOKS: usize = 64;
+
+/// How often tokens were kept, of those that were tried.
+#[derive(Copy, Clone)]
+struct Tally {
+    kept: u32,
+    tried: u32,
+}
+
+impl Tally {
+    fn rate(self) -> u32 {
+        if self.tried == 0 {
+            return 0;
+        }
+        let rate = ((self.kept as u64) << 30) / self.tried as u64;
+        if rate > ONE as u64 { ONE } else { rate as u32 }
+    }
+
+    // Old outcomes count for less and less.
+    fn add(self, kept: bool) -> Tally {
+        let old = if self.tried >= 256 { Tally { kept: self.kept / 2, tried: self.tried / 2 } } else { self };
+        Tally { kept: old.kept.saturating_add(if kept { 1 } else { 0 }), tried: old.tried.saturating_add(1) }
+    }
+}
+
+/// The runs that followed the places that end like the text does.
+#[derive(Copy, Clone)]
+pub struct Found {
+    /// The runs, longest match first. They all differ.
+    pub branches: [Branch; 4],
+    /// How many tokens before each run agree with the end of the text.
+    pub matched: [usize; 4],
+    pub n: usize,
+    /// The rows of the wide verify that the best run is worth: 16, 32, 64, or
+    /// 0 if the drafter should have its turn.
+    pub spine: usize,
+}
+
+const EMPTY: Branch = Branch { tokens: [0; 64], len: 0, chance: 0, split: 0 };
+
+/// The rolling index over the text.
+#[derive(Drop)]
+pub struct SuffixIndex {
+    ring: Vec<u32>,
+    // For each place, the place before it with the same hash, plus one.
+    prev: Vec<usize>,
+    heads: Vec<usize>,
+    /// How many tokens were pushed in all.
+    len: usize,
+    // For each range of match lengths, how often the next token of the best
+    // run was right, and of a run that leaves the best one.
+    follow: [Tally; 8],
+    split: [Tally; 8],
+    ghost sized: { (length ring ≡ 8192) × (length prev ≡ 8192) × (length heads ≡ 16384) },
+}
+
+fn bucket(matched: usize) -> usize
+    ensures { result < 8 }
+{
+    if matched < 4 {
+        0
+    } else if matched < 6 {
+        1
+    } else if matched < 8 {
+        2
+    } else if matched < 12 {
+        3
+    } else if matched < 16 {
+        4
+    } else if matched < 24 {
+        5
+    } else if matched < 32 {
+        6
+    } else {
+        7
+    }
+}
+
+fn hash(a: u32, b: u32, c: u32) -> usize
+    ensures { result < 16384 }
+{
+    let mixed = (a as u64)
+        .wrapping_mul(1000003)
+        .wrapping_add(b as u64)
+        .wrapping_mul(1000003)
+        .wrapping_add(c as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed >> 40) % 16384) as usize
+}
+
+impl SuffixIndex {
+    pub fn new() -> SuffixIndex {
+        SuffixIndex {
+            ring: vec![0u32; WINDOW],
+            prev: vec![0usize; WINDOW],
+            heads: vec![0usize; HEADS],
+            len: 0,
+            // Where to start from. The more a range is trusted at first, the
+            // more it takes to change that.
+            follow: [
+                Tally { kept: 2, tried: 8 },
+                Tally { kept: 3, tried: 8 },
+                Tally { kept: 5, tried: 8 },
+                Tally { kept: 7, tried: 8 },
+                Tally { kept: 15, tried: 16 },
+                Tally { kept: 31, tried: 32 },
+                Tally { kept: 62, tried: 64 },
+                Tally { kept: 126, tried: 128 },
+            ],
+            split: [
+                Tally { kept: 1, tried: 8 },
+                Tally { kept: 1, tried: 8 },
+                Tally { kept: 1, tried: 8 },
+                Tally { kept: 2, tried: 8 },
+                Tally { kept: 2, tried: 8 },
+                Tally { kept: 3, tried: 8 },
+                Tally { kept: 3, tried: 8 },
+                Tally { kept: 3, tried: 8 },
+            ],
+        }
+    }
+
+    /// How many tokens were pushed in all.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Forgets the text, but not how far to trust a match.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.heads = vec![0usize; HEADS];
+    }
+
+    // The token at a place of the text, if the place is still in the window.
+    #[inline(always)]
+    fn at(&self, place: usize) -> u32
+        ensures { item_at self.now.ring (place % 8192) ≡ Some result }
+    {
+        self.ring[place % WINDOW]
+    }
+
+    /// Adds the next token of the text. The last one is the pending token,
+    /// which is the root of the next tree.
+    pub fn push(&mut self, token: u32) {
+        let place = self.len;
+        if place >= usize::MAX - 1 {
+            return;
+        }
+        self.ring[place % WINDOW] = token;
+        self.len = place + 1;
+        if place >= 2 {
+            let key = hash(self.at(place - 2), self.at(place - 1), token);
+            let before = self.heads[key];
+            self.prev[place % WINDOW] = before;
+            self.heads[key] = place + 1;
+        }
+    }
+
+    /// How many tokens up to `end` agree with those up to the end of the
+    /// text, of at most 64, and none past the window.
+    fn agreement(&self, end: usize) -> usize
+        requires { end < self.now.len }
+        ensures reach { result ≤ 64 × result ≤ end }
+        ensures same {
+            (k : ℕ) → k < result →
+              item_at self.now.ring ((end - 1 - k) % 8192) ≡ item_at self.now.ring ((self.now.len - 1 - k) % 8192)
+        }
+    {
+        let last = self.len;
+        let mut n = 0usize;
+        'back: while n < REACH && n < end {
+            if last - (end - 1 - n) > WINDOW {
+                return n;
+            }
+            if self.at(end - 1 - n) != self.at(last - 1 - n) {
+                return n;
+            }
+            n += 1;
+        }
+        n
+    }
+
+    // What followed the place `end`. Past the end of the text the run goes on
+    // from its own start, if the match covers a whole period.
+    fn run_from(&self, end: usize, matched: usize) -> Branch
+        requires { end < self.now.len }
+        ensures { result.len ≤ 64 }
+    {
+        let period = self.len - end;
+        let mut out = EMPTY;
+        let mut n = 0usize;
+        'run: while n < REACH {
+            let token = if n < period {
+                self.at(end + n)
+            } else if matched >= period {
+                out.tokens[n - period]
+            } else {
+                break;
+            };
+            out.tokens[n] = token;
+            n += 1;
+        }
+        out.len = n;
+        out
+    }
+
+    /// The best runs for the end of the text.
+    pub fn find(&self) -> Found
+        ensures { result.n ≤ 4 }
+    {
+        let mut found = Found { branches: [EMPTY; 4], matched: [0; 4], n: 0, spine: 0 };
+        let last = self.len;
+        if last < 3 {
+            return found;
+        }
+        let key = hash(self.at(last - 3), self.at(last - 2), self.at(last - 1));
+        // The newest place is the end of the text itself.
+        let mut next = self.heads[key];
+        let mut looks = 0usize;
+        'look: while looks < LOOKS {
+            looks += 1;
+            if next == 0 || next > last || last - next >= WINDOW {
+                break;
+            }
+            let end = next;
+            next = self.prev[(end - 1) % WINDOW];
+            if next >= end {
+                next = 0;
+            }
+            if end < last {
+                let matched = self.agreement(end);
+                if matched >= 3 {
+                    keep(&mut found, self.run_from(end, matched), matched);
+                }
+            }
+        }
+        let mut i = 0usize;
+        'rates: while i < 4 {
+            let range = bucket(found.matched[i]);
+            found.branches[i].chance = self.follow[range].rate();
+            found.branches[i].split = self.split[range].rate();
+            i += 1;
+        }
+        found.spine = spine_for(&found);
+        found
+    }
+
+    /// Learns from a verify: `emitted` is what the target put after the root,
+    /// with the bonus.
+    pub fn observe(&mut self, found: &Found, emitted: &[u32]) {
+        if found.n == 0 {
+            return;
+        }
+        let range = bucket(found.matched[0]);
+        let mut d = 0usize;
+        'lead: while d < emitted.len() && d < found.branches[0].len && d < REACH {
+            let kept = found.branches[0].tokens[d] == emitted[d];
+            // Where another run leaves it, the outcome is that run's to learn.
+            if !leaves_at(found, d) {
+                self.follow[range] = self.follow[range].add(kept);
+            }
+            if !kept {
+                break;
+            }
+            d += 1;
+        }
+        let mut b = 1usize;
+        'others: while b < MAX_BRANCHES && b < found.n {
+            let fork = shared(&found.branches[0], &found.branches[b]);
+            // Only where the target went as far as the fork is there a verdict.
+            if fork <= d && fork < REACH && fork < found.branches[b].len && fork < emitted.len() {
+                let range = bucket(found.matched[b]);
+                self.split[range] = self.split[range].add(found.branches[b].tokens[fork] == emitted[fork]);
+            }
+            b += 1;
+        }
+    }
+}
+
+// How many tokens two runs have in common at their start.
+fn shared(one: &Branch, other: &Branch) -> usize
+    ensures { result ≤ 64 }
+{
+    let mut n = 0usize;
+    'same: while n < REACH && n < one.len && n < other.len {
+        if one.tokens[n] != other.tokens[n] {
+            return n;
+        }
+        n += 1;
+    }
+    n
+}
+
+// Whether another run parts from the best one at this depth.
+fn leaves_at(found: &Found, depth: usize) -> bool {
+    let mut b = 1usize;
+    'others: while b < MAX_BRANCHES && b < found.n {
+        if shared(&found.branches[0], &found.branches[b]) == depth {
+            return true;
+        }
+        b += 1;
+    }
+    false
+}
+
+// Puts a run among the best four, by the length of its match. Of two as long
+// the newer one, which comes first, stays ahead. A run that is the start of
+// one that is kept says nothing new.
+fn keep(found: &mut Found, run: Branch, matched: usize)
+    requires { found.old.n ≤ 4 }
+    ensures { found.new.n ≤ 4 }
+{
+    if run.len == 0 {
+        return;
+    }
+    let mut i = 0usize;
+    'known: while i < found.n && i < MAX_BRANCHES {
+        let same = shared(&found.branches[i], &run);
+        if same >= run.len || same >= found.branches[i].len {
+            if matched <= found.matched[i] {
+                return;
+            }
+            // The same run after a longer match: this one takes its place.
+            let mut j = i;
+            'close: while j + 1 < found.n && j + 1 < MAX_BRANCHES {
+                found.branches[j] = found.branches[j + 1];
+                found.matched[j] = found.matched[j + 1];
+                j += 1;
+            }
+            found.n -= 1;
+            break;
+        }
+        i += 1;
+    }
+    let mut spot = 0usize;
+    'spot: while spot < found.n && spot < MAX_BRANCHES && found.matched[spot] >= matched {
+        spot += 1;
+    }
+    if spot >= MAX_BRANCHES {
+        return;
+    }
+    let mut j = MAX_BRANCHES - 1;
+    'shift: while j > spot {
+        found.branches[j] = found.branches[j - 1];
+        found.matched[j] = found.matched[j - 1];
+        j -= 1;
+    }
+    found.branches[spot] = run;
+    found.matched[spot] = matched;
+    if found.n < MAX_BRANCHES {
+        found.n += 1;
+    }
+}
+
+// The gate for a wide verify. A run must follow a long enough match, matches
+// like it must have held, and no other match may disagree within the rows.
+fn spine_for(found: &Found) -> usize
+    ensures { result ≤ 64 }
+{
+    if found.n == 0 {
+        return 0;
+    }
+    let matched = found.matched[0];
+    let rate = found.branches[0].chance;
+    let mut agreed = found.branches[0].len;
+    let mut b = 1usize;
+    'others: while b < MAX_BRANCHES && b < found.n {
+        // Only a match of half the length or more has a say.
+        if found.matched[b] >= matched / 2 {
+            let fork = shared(&found.branches[0], &found.branches[b]);
+            if fork < agreed {
+                agreed = fork;
+            }
+        }
+        b += 1;
+    }
+    if matched >= 32 && rate >= ONE / 100 * 97 && agreed >= 63 {
+        64
+    } else if matched >= 16 && rate >= ONE / 100 * 93 && agreed >= 31 {
+        32
+    } else if matched >= 8 && rate >= ONE / 100 * 80 && agreed >= 15 {
+        16
+    } else {
+        0
+    }
+}
+
+/// The chain of the pending token and the best run, with `found.spine` nodes.
+/// None if the gate is shut.
+pub fn spine_plan(token: u32, found: &Found) -> Option<TreePlan> {
+    if found.spine == 0 {
+        return None;
+    }
+    Some(chain(token, &found.branches[0], found.spine))
+}
+
+/// A tree without branches: the token, and up to `rows - 1` tokens of a run.
+pub fn chain(token: u32, run: &Branch, rows: usize) -> TreePlan
+    ensures { result.n_nodes ≤ rows ⊎ result.n_nodes ≡ 1 }
+{
+    let mut plan = TreePlan::root(token);
+    let mut i = 0usize;
+    'nodes: while i < REACH && i < run.len && i + 1 < rows && i + 1 < MAX_TREE_NODES {
+        let _ = plan.push(i, run.tokens[i]);
+        i += 1;
+    }
+    plan
+}

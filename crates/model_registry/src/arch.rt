@@ -1,0 +1,785 @@
+//! Reads a model's family and shape from the metadata of its GGUF file.
+//!
+//! The keys, defaults and per-layer rules are those of llama.cpp's loaders. A
+//! file that breaks one of them is refused, never patched up.
+#![dialect(Rust)]
+
+use crate::rope::{RopeConfig, RopeLayout, RopeMode, yarn_magnitude};
+
+/// llama.cpp's `LLAMA_MAX_LAYERS`.
+const MAX_LAYERS: u64 = 512;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MetaValue {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    /// An array of integers or of booleans.
+    Integers(Vec<i64>),
+}
+
+/// A GGUF file's key-value pairs. Those that this crate doesn't read can be left out.
+#[derive(Clone, Debug, Default)]
+pub struct Metadata {
+    entries: Vec<(String, MetaValue)>,
+}
+
+impl Metadata {
+    pub fn new() -> Metadata {
+        Metadata { entries: Vec::new() }
+    }
+
+    /// Adds a pair, in place of an earlier one with the same key.
+    pub fn set(&mut self, key: &str, value: MetaValue) {
+        self.entries.retain(|(name, _)| name != key);
+        self.entries.push((String::from(key), value));
+    }
+
+    pub fn get(&self, key: &str) -> Option<&MetaValue> {
+        self.entries.iter().find(|(name, _)| name == key).map(|(_, value)| value)
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        match self.get(key) {
+            Some(MetaValue::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchError {
+    MissingKey(String),
+    BadValue(String),
+    UnknownArchitecture(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelFamily {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Mistral,
+    Gemma2,
+    Gemma3,
+    Gemma4,
+    Phi3,
+    Phi4,
+    MuseGlimmer,
+    Qwen3Next,
+    Qwen35,
+    Qwen38,
+    Qwen4,
+    NemotronH,
+    Qwen3Moe,
+    Qwen35Moe,
+    Qwen4Moe,
+    NemotronHMoe,
+    NemoChonk,
+    Cascade,
+    DeepSeek2,
+    DeepSeek3,
+    DeepSeek4,
+    Mixtral,
+    GptOss,
+    Glm4Moe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyClass {
+    Dense,
+    /// Recurrent layers between the attention layers.
+    Hybrid,
+    /// Mixture of experts. Its layers can be hybrid too: see `LayerConfig::mixer`.
+    Moe,
+}
+
+impl ModelFamily {
+    pub fn class(self) -> FamilyClass {
+        use ModelFamily::*;
+        match self {
+            Llama | Qwen2 | Qwen3 | Mistral | Gemma2 | Gemma3 | Gemma4 | Phi3 | Phi4 | MuseGlimmer => FamilyClass::Dense,
+            Qwen3Next | Qwen35 | Qwen38 | Qwen4 | NemotronH => FamilyClass::Hybrid,
+            Qwen3Moe | Qwen35Moe | Qwen4Moe | NemotronHMoe | NemoChonk | Cascade | DeepSeek2 | DeepSeek3 | DeepSeek4
+            | Mixtral | GptOss | Glm4Moe => FamilyClass::Moe,
+        }
+    }
+
+    fn has_gated_delta_net(self) -> bool {
+        use ModelFamily::*;
+        matches!(self, Qwen3Next | Qwen35 | Qwen38 | Qwen4 | Qwen35Moe | Qwen4Moe)
+    }
+
+    fn has_mamba(self) -> bool {
+        use ModelFamily::*;
+        matches!(self, NemotronH | NemotronHMoe | NemoChonk | Cascade)
+    }
+}
+
+/// Finds the family from `general.architecture`. Several families share one
+/// architecture name, and are told apart by the model's name, its experts or
+/// its tokenizer. `mistral`, `mixtral`, `phi4`, `qwen38`, `qwen4`, `qwen4moe`,
+/// `cascade` and `deepseek3` aren't llama.cpp names, but are read if they occur.
+pub fn detect_family(metadata: &Metadata) -> Result<ModelFamily, ArchError> {
+    use ModelFamily::*;
+    let arch = metadata.text("general.architecture").ok_or_else(|| missing("general.architecture"))?;
+    let name = [metadata.text("general.name"), metadata.text("general.basename")]
+        .iter()
+        .flatten()
+        .map(|part| part.to_lowercase())
+        .collect::<Vec<String>>()
+        .join(" ");
+    let named = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+    let count = |key: &str| match metadata.get(&format!("{arch}.{key}")) {
+        Some(MetaValue::Unsigned(value)) => *value,
+        Some(MetaValue::Signed(value)) => u64::try_from(*value).unwrap_or(0),
+        _ => 0,
+    };
+    let has_experts = count("expert_count") > 0;
+    Ok(match arch {
+        "llama" if has_experts => Mixtral,
+        "llama" if named(&["mistral", "ministral", "devstral", "codestral", "magistral"]) => Mistral,
+        "llama" if metadata.text("tokenizer.ggml.pre") == Some("tekken") => Mistral,
+        "llama" => Llama,
+        "mistral" | "mistral3" => Mistral,
+        "mixtral" => Mixtral,
+        "qwen2" => Qwen2,
+        "qwen3" => Qwen3,
+        "qwen3moe" => Qwen3Moe,
+        "qwen3next" => Qwen3Next,
+        "qwen35" => Qwen35,
+        "qwen35moe" => Qwen35Moe,
+        "qwen38" => Qwen38,
+        "qwen4exp" if named(&["qwen3.8", "qwen-3.8", "qwen38"]) => Qwen38,
+        "qwen4" | "qwen4exp" if has_experts => Qwen4Moe,
+        "qwen4" | "qwen4exp" => Qwen4,
+        "qwen4moe" => Qwen4Moe,
+        "gemma2" => Gemma2,
+        "gemma3" => Gemma3,
+        "gemma4" => Gemma4,
+        "phi3" if named(&["phi-4", "phi4", "phi 4"]) => Phi4,
+        "phi3" => Phi3,
+        "phi4" => Phi4,
+        "muse-glimmer" => MuseGlimmer,
+        "nemotron_h" => NemotronH,
+        "nemotron_h_moe" if named(&["cascade"]) => Cascade,
+        "nemotron_h_moe" if named(&["nemochonk"]) => NemoChonk,
+        "nemotron_h_moe" => NemotronHMoe,
+        "nemochonk" => NemoChonk,
+        "cascade" => Cascade,
+        "deepseek2" if count("block_count") == 61 || named(&["deepseek-v3", "deepseek v3", "deepseek-r1", "deepseek r1"]) => {
+            DeepSeek3
+        }
+        "deepseek2" => DeepSeek2,
+        "deepseek3" | "deepseek32" => DeepSeek3,
+        "deepseek4" => DeepSeek4,
+        "gpt-oss" => GptOss,
+        "glm4moe" | "glm-dsa" => Glm4Moe,
+        _ => return Err(ArchError::UnknownArchitecture(String::from(arch))),
+    })
+}
+
+/// What a layer mixes its tokens with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mixer {
+    Attention,
+    /// Attention over the last `ArchConfig::sliding_window` tokens.
+    SlidingAttention,
+    /// Attention over the blocks that an indexer picks, each of `block` tokens.
+    SparseAttention { block: usize },
+    GatedDeltaNet,
+    Mamba,
+    /// Only a feed-forward part.
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerConfig {
+    pub mixer: Mixer,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub key_length: usize,
+    pub value_length: usize,
+    /// The width of the dense feed-forward part, or 0.
+    pub ff_length: usize,
+    /// The width of one expert, or 0 if the layer has none.
+    pub expert_ff_length: usize,
+    pub experts_used: usize,
+    pub rope: RopeConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertConfig {
+    pub count: usize,
+    pub shared_count: usize,
+    pub shared_ff_length: usize,
+    /// The width that experts work at if it isn't the embedding's, or 0.
+    pub latent_length: usize,
+    /// llama.cpp's `expert_gating_func`: 1 softmax, 2 sigmoid, 4 sqrt-softplus.
+    /// It is 0 if the file doesn't say.
+    pub gating: usize,
+    pub weights_scale: f64,
+    pub weights_norm: bool,
+}
+
+/// The recurrent layers' shape, for the Gated DeltaNet and for Mamba.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsmConfig {
+    pub conv_kernel: usize,
+    pub inner_size: usize,
+    pub state_size: usize,
+    pub time_step_rank: usize,
+    pub group_count: usize,
+}
+
+/// The indexer of sparse attention (QSA and DSA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerConfig {
+    pub heads: usize,
+    pub key_length: usize,
+    pub top_k: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HyperConnections {
+    pub count: usize,
+    /// The rank of the mixing matrices, or 0 if they're full.
+    pub low_rank: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchConfig {
+    pub family: ModelFamily,
+    pub arch: String,
+    pub context_length: usize,
+    pub embedding_length: usize,
+    pub rms_epsilon: f64,
+    /// 0 if no layer slides.
+    pub sliding_window: usize,
+    /// The model's own layers, without the blocks for multi-token prediction.
+    pub layers: Vec<LayerConfig>,
+    pub mtp_layers: usize,
+    pub experts: Option<ExpertConfig>,
+    pub ssm: Option<SsmConfig>,
+    pub indexer: Option<IndexerConfig>,
+    pub hyper_connections: Option<HyperConnections>,
+}
+
+impl ArchConfig {
+    pub fn from_metadata(metadata: &Metadata) -> Result<ArchConfig, ArchError> {
+        let family = detect_family(metadata)?;
+        let keys = Keys { metadata, arch: metadata.text("general.architecture").unwrap_or("") };
+        let blocks = keys.need("block_count")?;
+        let mtp_layers = keys.count("nextn_predict_layers", 0)?;
+        if blocks > MAX_LAYERS as usize || mtp_layers >= blocks {
+            return Err(keys.bad("block_count"));
+        }
+        let shape = Shape { family, blocks, n_layers: blocks - mtp_layers };
+        let embedding_length = keys.need("embedding_length")?;
+        let context_length = keys.need("context_length")?;
+        let rms_epsilon = match keys.float("attention.layer_norm_rms_epsilon")? {
+            Some(epsilon) => epsilon,
+            None if family.has_mamba() => keys
+                .float("attention.layer_norm_epsilon")?
+                .ok_or_else(|| keys.missing("attention.layer_norm_rms_epsilon"))?,
+            None => return Err(keys.missing("attention.layer_norm_rms_epsilon")),
+        };
+        if !(rms_epsilon.is_finite() && rms_epsilon > 0.0) {
+            return Err(keys.bad("attention.layer_norm_rms_epsilon"));
+        }
+
+        let experts = read_experts(&keys, family)?;
+        let ssm = if family.has_gated_delta_net() || family.has_mamba() { Some(read_ssm(&keys)?) } else { None };
+        let indexer = read_indexer(&keys, family)?;
+        let hyper_connections = read_hyper_connections(&keys)?;
+        let (sliding_window, slides) = read_window(&keys, shape)?;
+        let layers = read_layers(&keys, shape, embedding_length, context_length, experts.is_some(), &slides)?;
+        Ok(ArchConfig {
+            family,
+            arch: String::from(keys.arch),
+            context_length,
+            embedding_length,
+            rms_epsilon,
+            sliding_window,
+            layers,
+            mtp_layers,
+            experts,
+            ssm,
+            indexer,
+            hyper_connections,
+        })
+    }
+}
+
+fn missing(key: &str) -> ArchError {
+    ArchError::MissingKey(String::from(key))
+}
+
+/// The keys that start with the architecture's name.
+#[derive(Clone, Copy)]
+struct Keys<'a> {
+    metadata: &'a Metadata,
+    arch: &'a str,
+}
+
+impl Keys<'_> {
+    fn name(&self, key: &str) -> String {
+        format!("{}.{key}", self.arch)
+    }
+
+    fn missing(&self, key: &str) -> ArchError {
+        ArchError::MissingKey(self.name(key))
+    }
+
+    fn bad(&self, key: &str) -> ArchError {
+        ArchError::BadValue(self.name(key))
+    }
+
+    fn get(&self, key: &str) -> Option<&MetaValue> {
+        self.metadata.get(&self.name(key))
+    }
+
+    /// A number that fits llama.cpp's `uint32_t`.
+    fn number(&self, key: &str, value: i64) -> Result<usize, ArchError> {
+        u32::try_from(value).map(|value| value as usize).map_err(|_| self.bad(key))
+    }
+
+    fn maybe(&self, key: &str) -> Result<Option<usize>, ArchError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(MetaValue::Unsigned(value)) => {
+                self.number(key, i64::try_from(*value).map_err(|_| self.bad(key))?).map(Some)
+            }
+            Some(MetaValue::Signed(value)) => self.number(key, *value).map(Some),
+            Some(_) => Err(self.bad(key)),
+        }
+    }
+
+    fn count(&self, key: &str, default: usize) -> Result<usize, ArchError> {
+        Ok(self.maybe(key)?.unwrap_or(default))
+    }
+
+    /// A number that has to be there, and that can't be 0.
+    fn need(&self, key: &str) -> Result<usize, ArchError> {
+        match self.maybe(key)? {
+            Some(0) => Err(self.bad(key)),
+            Some(value) => Ok(value),
+            None => Err(self.missing(key)),
+        }
+    }
+
+    fn float(&self, key: &str) -> Result<Option<f64>, ArchError> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(MetaValue::Float(value)) if value.is_finite() => Ok(Some(*value)),
+            Some(_) => Err(self.bad(key)),
+        }
+    }
+
+    fn flag(&self, key: &str) -> Result<bool, ArchError> {
+        match self.get(key) {
+            None => Ok(false),
+            Some(MetaValue::Bool(value)) => Ok(*value),
+            Some(_) => Err(self.bad(key)),
+        }
+    }
+
+    /// One number for each layer, from an array or from one number for all. An
+    /// array has a value for each block, or for each block but the MTP ones.
+    fn per_layer(&self, key: &str, shape: Shape) -> Result<Option<Vec<usize>>, ArchError> {
+        let Some(MetaValue::Integers(values)) = self.get(key) else {
+            return Ok(self.maybe(key)?.map(|value| vec![value; shape.n_layers]));
+        };
+        if values.len() != shape.blocks && values.len() != shape.n_layers {
+            return Err(self.bad(key));
+        }
+        values.iter().take(shape.n_layers).map(|&value| self.number(key, value)).collect::<Result<_, _>>().map(Some)
+    }
+
+    fn sections(&self) -> Result<Option<[usize; 4]>, ArchError> {
+        let key = "rope.dimension_sections";
+        let Some(value) = self.get(key) else { return Ok(None) };
+        let MetaValue::Integers(values) = value else { return Err(self.bad(key)) };
+        if values.len() > 4 {
+            return Err(self.bad(key));
+        }
+        let mut sections = [0; 4];
+        for (section, &value) in sections.iter_mut().zip(values) {
+            *section = self.number(key, value)?;
+        }
+        Ok(Some(sections))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    family: ModelFamily,
+    blocks: usize,
+    n_layers: usize,
+}
+
+fn read_experts(keys: &Keys, family: ModelFamily) -> Result<Option<ExpertConfig>, ArchError> {
+    let count = keys.count("expert_count", 0)?;
+    if count == 0 {
+        return if family.class() == FamilyClass::Moe { Err(keys.missing("expert_count")) } else { Ok(None) };
+    }
+    Ok(Some(ExpertConfig {
+        count,
+        shared_count: keys.count("expert_shared_count", 0)?,
+        shared_ff_length: keys.count("expert_shared_feed_forward_length", 0)?,
+        latent_length: keys.count("moe_latent_size", 0)?,
+        gating: keys.count("expert_gating_func", 0)?,
+        weights_scale: keys.float("expert_weights_scale")?.unwrap_or(1.0),
+        weights_norm: keys.flag("expert_weights_norm")?,
+    }))
+}
+
+fn read_ssm(keys: &Keys) -> Result<SsmConfig, ArchError> {
+    Ok(SsmConfig {
+        conv_kernel: keys.need("ssm.conv_kernel")?,
+        inner_size: keys.need("ssm.inner_size")?,
+        state_size: keys.need("ssm.state_size")?,
+        time_step_rank: keys.need("ssm.time_step_rank")?,
+        group_count: keys.need("ssm.group_count")?,
+    })
+}
+
+fn read_indexer(keys: &Keys, family: ModelFamily) -> Result<Option<IndexerConfig>, ArchError> {
+    let is_needed = matches!(family, ModelFamily::DeepSeek4) || matches!(keys.arch, "qwen4exp" | "deepseek32" | "nemochonk");
+    if !is_needed && keys.get("attention.indexer.top_k").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(IndexerConfig {
+        heads: keys.need("attention.indexer.head_count")?,
+        key_length: keys.need("attention.indexer.key_length")?,
+        top_k: keys.need("attention.indexer.top_k")?,
+    }))
+}
+
+fn read_hyper_connections(keys: &Keys) -> Result<Option<HyperConnections>, ArchError> {
+    let is_needed = matches!(keys.arch, "qwen4exp" | "deepseek4" | "nemochonk");
+    if !is_needed && keys.get("hyper_connection.count").is_none() {
+        return Ok(None);
+    }
+    let count = keys.need("hyper_connection.count")?;
+    // With a count of 1 there is nothing to mix.
+    if count == 1 {
+        return Err(keys.bad("hyper_connection.count"));
+    }
+    let low_rank = match keys.arch {
+        "qwen4exp" => keys.need("hyper_connection.low_rank")?,
+        _ => keys.count("hyper_connection.low_rank", 0)?,
+    };
+    Ok(Some(HyperConnections { count, low_rank }))
+}
+
+/// The window, and which layers slide over it.
+fn read_window(keys: &Keys, shape: Shape) -> Result<(usize, Vec<bool>), ArchError> {
+    let window_key = "attention.sliding_window";
+    let pattern_key = "attention.sliding_window_pattern";
+    // Every `period`th layer sees all tokens. With 0, none does.
+    let (window, period) = match shape.family {
+        ModelFamily::Gemma2 => (keys.count(window_key, 4096)?, 2),
+        ModelFamily::Gemma3 => (keys.count(window_key, 0)?, 6),
+        ModelFamily::Gemma4 => match keys.get(pattern_key) {
+            Some(MetaValue::Integers(_)) => (keys.need(window_key)?, 0),
+            Some(_) => return Err(keys.bad(pattern_key)),
+            None => return Err(keys.missing(pattern_key)),
+        },
+        ModelFamily::MuseGlimmer => (keys.need(window_key)?, 4),
+        ModelFamily::GptOss => (keys.need(window_key)?, 2),
+        ModelFamily::DeepSeek4 => return Ok((keys.need(window_key)?, vec![true; shape.n_layers])),
+        // Other files can have the key, and llama.cpp doesn't use it there.
+        _ => (0, 0),
+    };
+    if window == 0 {
+        return Ok((0, vec![false; shape.n_layers]));
+    }
+    if let Some(MetaValue::Integers(_)) = keys.get(pattern_key) {
+        let pattern = keys.per_layer(pattern_key, shape)?.unwrap_or_default();
+        return Ok((window, pattern.iter().map(|&slides| slides != 0).collect()));
+    }
+    let period = keys.count(pattern_key, period)?;
+    let slides = (0..shape.n_layers).map(|layer| period == 0 || layer % period < period - 1).collect();
+    Ok((window, slides))
+}
+
+/// Which layers are recurrent, for the families with a Gated DeltaNet.
+fn read_recurrent(keys: &Keys, shape: Shape) -> Result<Vec<bool>, ArchError> {
+    if let Some(layers) = keys.per_layer("attention.recurrent_layers", shape)? {
+        return Ok(layers.iter().map(|&recurrent| recurrent != 0).collect());
+    }
+    let interval = keys.count("full_attention_interval", 4)?;
+    if interval == 0 {
+        return Err(keys.bad("full_attention_interval"));
+    }
+    Ok((0..shape.n_layers).map(|layer| (layer + 1) % interval != 0).collect())
+}
+
+/// How many tokens each layer's indexer takes together, or 0 for no indexer.
+fn read_sparse_blocks(keys: &Keys, shape: Shape, has_qsa: bool) -> Result<Vec<usize>, ArchError> {
+    let key = "attention.compress_ratios";
+    let ratios = match keys.get(key) {
+        // The array of DeepSeek 4 can be longer than its blocks.
+        Some(MetaValue::Integers(values)) if values.len() > shape.blocks => {
+            values.iter().take(shape.n_layers).map(|&value| keys.number(key, value)).collect::<Result<_, _>>()?
+        }
+        None if shape.family == ModelFamily::DeepSeek4 => return Err(keys.missing(key)),
+        _ => keys.per_layer(key, shape)?.unwrap_or_else(|| vec![0; shape.n_layers]),
+    };
+    if has_qsa {
+        let block = ratios.iter().copied().find(|&ratio| ratio != 0).unwrap_or(0);
+        let top_k = keys.count("attention.indexer.top_k", 0)?;
+        let is_shared = ratios.iter().all(|&ratio| ratio == 0 || ratio == block);
+        if !is_shared || block == 1 || (block > 1 && top_k % block != 0) {
+            return Err(keys.bad(key));
+        }
+    }
+    Ok(ratios)
+}
+
+fn read_layers(
+    keys: &Keys,
+    shape: Shape,
+    embedding_length: usize,
+    context_length: usize,
+    has_experts: bool,
+    slides: &[bool],
+) -> Result<Vec<LayerConfig>, ArchError> {
+    let family = shape.family;
+    let zeros = || vec![0; shape.n_layers];
+    let heads = keys.per_layer("attention.head_count", shape)?.ok_or_else(|| keys.missing("attention.head_count"))?;
+    let kv_heads = keys.per_layer("attention.head_count_kv", shape)?.unwrap_or_else(|| heads.clone());
+    let ff_lengths = keys.per_layer("feed_forward_length", shape)?.unwrap_or_else(zeros);
+    let expert_lengths = keys.per_layer("expert_feed_forward_length", shape)?;
+    let experts_used = keys.per_layer("expert_used_count", shape)?.unwrap_or_else(zeros);
+    let dense_lead = keys.count("leading_dense_block_count", 0)?;
+    let recurrent = if family.has_gated_delta_net() { read_recurrent(keys, shape)? } else { vec![false; shape.n_layers] };
+    let has_qsa = matches!(family, ModelFamily::Qwen38 | ModelFamily::Qwen4 | ModelFamily::Qwen4Moe);
+    let blocks = if has_qsa || family == ModelFamily::DeepSeek4 { read_sparse_blocks(keys, shape, has_qsa)? } else { zeros() };
+
+    // llama.cpp takes the first layer that has heads for the default width.
+    let first_heads = heads.iter().copied().find(|&count| count > 0).ok_or_else(|| keys.bad("attention.head_count"))?;
+    let key_length = keys.count("attention.key_length", embedding_length / first_heads)?;
+    let value_length = keys.count("attention.value_length", embedding_length / first_heads)?;
+    let ropes = Ropes::read(keys, family, key_length, context_length)?;
+
+    let mut layers = Vec::with_capacity(shape.n_layers);
+    for layer in 0..shape.n_layers {
+        let is_recurrent = match family {
+            ModelFamily::NemoChonk => kv_heads[layer] == 0,
+            _ if family.has_mamba() => kv_heads[layer] == 0 && ff_lengths[layer] == 0,
+            _ => recurrent[layer],
+        };
+        let mixer = if is_recurrent {
+            if family.has_mamba() { Mixer::Mamba } else { Mixer::GatedDeltaNet }
+        } else if kv_heads[layer] == 0 {
+            if !family.has_mamba() {
+                return Err(keys.bad("attention.head_count_kv"));
+            }
+            Mixer::None
+        } else if blocks[layer] > 0 {
+            Mixer::SparseAttention { block: blocks[layer] }
+        } else if slides[layer] {
+            Mixer::SlidingAttention
+        } else {
+            Mixer::Attention
+        };
+        let is_attention = !matches!(mixer, Mixer::None | Mixer::Mamba | Mixer::GatedDeltaNet);
+        // Multi-query attention of any grouping needs whole groups.
+        if is_attention && (heads[layer] == 0 || heads[layer] % kv_heads[layer] != 0) {
+            return Err(keys.bad("attention.head_count_kv"));
+        }
+
+        let mut ff_length = ff_lengths[layer];
+        let mut expert_ff_length = 0;
+        let has_ff = match family {
+            // Their attention and Mamba layers have no feed-forward part.
+            ModelFamily::NemotronHMoe | ModelFamily::Cascade => ff_length > 0,
+            _ => true,
+        };
+        if has_experts && has_ff && layer >= dense_lead {
+            let used = experts_used[layer];
+            expert_ff_length = match &expert_lengths {
+                Some(lengths) => lengths[layer],
+                None if family == ModelFamily::Mixtral => ff_length,
+                None if used > 0 => ff_length / used,
+                None => 0,
+            };
+            if expert_ff_length > 0 {
+                if used == 0 || used > keys.count("expert_count", 0)? {
+                    return Err(keys.bad("expert_used_count"));
+                }
+                // Gemma 4 adds its experts to a dense part. The others have one or the other.
+                if family != ModelFamily::Gemma4 {
+                    ff_length = 0;
+                }
+            }
+        }
+        let is_swa = slides[layer];
+        layers.push(LayerConfig {
+            mixer,
+            heads: heads[layer],
+            kv_heads: kv_heads[layer],
+            key_length: if is_swa { keys.count("attention.key_length_swa", key_length)? } else { key_length },
+            value_length: if is_swa { keys.count("attention.value_length_swa", value_length)? } else { value_length },
+            ff_length,
+            expert_ff_length,
+            experts_used: if expert_ff_length > 0 { experts_used[layer] } else { 0 },
+            rope: if is_attention { ropes.of_layer(is_swa, blocks[layer] > 0) } else { RopeConfig::nope(key_length) },
+        });
+    }
+    Ok(layers)
+}
+
+/// A model's rotary positions, for each kind of attention layer that it has.
+struct Ropes {
+    global: RopeConfig,
+    sliding: RopeConfig,
+    sparse: RopeConfig,
+}
+
+impl Ropes {
+    fn of_layer(&self, is_swa: bool, is_sparse: bool) -> RopeConfig {
+        if is_sparse {
+            self.sparse
+        } else if is_swa {
+            self.sliding
+        } else {
+            self.global
+        }
+    }
+
+    fn read(keys: &Keys, family: ModelFamily, key_length: usize, context_length: usize) -> Result<Ropes, ArchError> {
+        use ModelFamily::*;
+        let sliding_length = keys.count("attention.key_length_swa", key_length)?;
+        if family.has_mamba() {
+            let nope = RopeConfig::nope(key_length);
+            return Ok(Ropes { global: nope, sliding: nope, sparse: nope });
+        }
+        let sections = keys.sections()?;
+        let layout = match family {
+            Qwen35 | Qwen38 | Qwen4 | Qwen35Moe | Qwen4Moe => {
+                let sections = sections.ok_or_else(|| keys.missing("rope.dimension_sections"))?;
+                RopeLayout::Sections { sections, interleaved: true }
+            }
+            Glm4Moe if keys.arch == "glm-dsa" => RopeLayout::Neighbours,
+            Glm4Moe => match sections {
+                Some(sections) if sections != [0; 4] => RopeLayout::Sections { sections, interleaved: false },
+                _ => RopeLayout::Halves,
+            },
+            Llama | Mistral | Mixtral | MuseGlimmer | DeepSeek2 | DeepSeek3 | DeepSeek4 => RopeLayout::Neighbours,
+            _ => RopeLayout::Halves,
+        };
+
+        let base_key = "rope.freq_base";
+        let freq_base = keys.float(base_key)?.unwrap_or(10000.0);
+        let factor = match keys.float("rope.scaling.factor")? {
+            Some(factor) => factor,
+            None => keys.float("rope.scale_linear")?.unwrap_or(0.0),
+        };
+        // llama.cpp reads 0 as no scaling.
+        let factor = if factor == 0.0 { 1.0 } else { factor };
+        let type_key = "rope.scaling.type";
+        let scaling = match keys.get(type_key) {
+            None => "linear",
+            Some(MetaValue::Text(text)) => text.as_str(),
+            Some(_) => return Err(keys.bad(type_key)),
+        };
+        let original_context = keys.count("rope.scaling.original_context_length", context_length)?;
+        let magnitude = keys.float("rope.scaling.attn_factor")?.unwrap_or(1.0);
+
+        let rotated_dims = keys.count("rope.dimension_count", key_length)?;
+        // llama.cpp refuses this too.
+        if keys.arch == "llama" && rotated_dims != key_length {
+            return Err(keys.bad("rope.dimension_count"));
+        }
+        let plain = |head_dims: usize, rotated_dims: usize, freq_base: f64| RopeConfig {
+            mode: if rotated_dims < head_dims { RopeMode::PartialRope } else { RopeMode::Standard },
+            layout,
+            head_dims,
+            rotated_dims,
+            freq_base,
+            magnitude,
+        };
+        let scale = |rope: RopeConfig| -> Result<RopeConfig, ArchError> {
+            let (mode, magnitude) = match scaling {
+                // LongRoPE's factors are tensors: see `inverse_frequencies_with`.
+                "none" | "longrope" => (rope.mode, magnitude),
+                "linear" if factor == 1.0 => (rope.mode, magnitude),
+                "linear" => (RopeMode::Linear { factor }, magnitude),
+                "yarn" => {
+                    let mut log_multiplier = keys.float("rope.scaling.yarn_log_multiplier")?.unwrap_or(0.0);
+                    // DeepSeek's converter has already multiplied it by 0.1.
+                    if matches!(family, DeepSeek2 | DeepSeek3) {
+                        log_multiplier /= 0.1;
+                    }
+                    let mode = RopeMode::Yarn {
+                        factor,
+                        original_context,
+                        beta_fast: keys.float("rope.scaling.yarn_beta_fast")?.unwrap_or(32.0),
+                        beta_slow: keys.float("rope.scaling.yarn_beta_slow")?.unwrap_or(1.0),
+                        ext_factor: 1.0,
+                    };
+                    // DeepSeek 4's graph cancels YaRN's own magnitude.
+                    let own = if family == DeepSeek4 { 1.0 } else { yarn_magnitude(factor, log_multiplier) };
+                    (mode, own * magnitude)
+                }
+                "llama3" => (llama3_mode(factor, original_context), magnitude),
+                _ => return Err(keys.bad(type_key)),
+            };
+            Ok(RopeConfig { mode, magnitude, ..rope })
+        };
+
+        let mut global = scale(plain(key_length, rotated_dims, freq_base))?;
+        if family == Llama && global.mode == RopeMode::Standard {
+            if let Some(factor) = llama3_factor(keys, freq_base, context_length)? {
+                global.mode = llama3_mode(factor, 8192);
+            }
+        }
+        let sliding_dims = keys.count("rope.dimension_count_swa", rotated_dims)?;
+        let sliding_base = keys.float("rope.freq_base_swa")?;
+        let sliding = match family {
+            Gemma2 | GptOss => scale(plain(sliding_length, sliding_dims, sliding_base.unwrap_or(freq_base)))?,
+            MuseGlimmer => plain(sliding_length, sliding_dims, sliding_base.unwrap_or(freq_base)),
+            Gemma3 | Gemma4 => plain(sliding_length, sliding_dims, sliding_base.unwrap_or(10000.0)),
+            // Its layers without an indexer turn at the plain base, unscaled.
+            DeepSeek4 => RopeConfig { magnitude: 1.0, ..plain(key_length, rotated_dims, freq_base) },
+            _ => global,
+        };
+        let sparse = if family == DeepSeek4 {
+            let key = "attention.compress_rope_freq_base";
+            let base = keys.float(key)?.ok_or_else(|| keys.missing(key))?;
+            scale(plain(key_length, rotated_dims, base))?
+        } else {
+            global
+        };
+        // Muse Glimmer has positions only in the layers that slide.
+        if family == MuseGlimmer {
+            global = RopeConfig::nope(key_length);
+        }
+        for rope in [global, sliding, sparse] {
+            if !rope.is_valid() {
+                return Err(keys.bad(base_key));
+            }
+        }
+        Ok(Ropes { global, sliding, sparse })
+    }
+}
+
+fn llama3_mode(factor: f64, original_context: usize) -> RopeMode {
+    RopeMode::Llama3Scaled { factor, low_freq_factor: 1.0, high_freq_factor: 4.0, original_context }
+}
+
+/// Llama 3.1, 3.2 and 3.3 scale their frequencies, and their files say so only
+/// with the tensor `rope_freqs.weight`. This knows them by their base and
+/// context, and 3.2's text models by their 16 or 28 layers. A caller that has
+/// the tensor uses it instead: see `RopeConfig::inverse_frequencies_with`.
+fn llama3_factor(keys: &Keys, freq_base: f64, context_length: usize) -> Result<Option<f64>, ArchError> {
+    if freq_base != 500000.0 || context_length != 131072 {
+        return Ok(None);
+    }
+    Ok(Some(if matches!(keys.count("block_count", 0)?, 16 | 28) { 32.0 } else { 8.0 }))
+}

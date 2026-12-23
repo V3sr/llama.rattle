@@ -1,0 +1,467 @@
+use crate::{Backend,Context};
+use crate::index::{Model,Result};
+use moe_gpu::{cache::Policy,dma::Pipeline,moe_cache_fit_slots,scheduler::Scheduler};
+use std::time::Instant;
+
+#[derive(Default,Clone,Copy)]
+struct Matrix {
+    addr: u64,
+    kind: u64,
+    x: usize,
+    y: usize,
+}
+
+impl Matrix {
+    fn load(c: &Context, model: &mut Model, name: &str, x: usize, y: usize) -> Result<Self> {
+        let (addr,kind) = model.matrix(c,name,x,y)?;
+        Ok(Self { addr,kind:kind as u64,x,y })
+    }
+}
+
+#[derive(Default)]
+struct Block {
+    att: u64, amix: u64, awrite: u64, anorm: u64,
+    q: Matrix, k: Matrix, v: Matrix, o: Matrix,
+    gate: Matrix, alpha: Matrix, beta: Matrix, decay: u64, dt: u64,
+    conv: u64, norm: u64, history: u64, state: u64,
+    ffn: u64, fmix: u64, fwrite: u64, fnorm: u64,
+    shortcut: u64, pre: u64, post: u64,
+    router: Matrix, bias: u64, reduce: Matrix, expand: Matrix,
+    up: Matrix, down: Matrix, shared_gate: Matrix, shared_score: Matrix,
+    routed: Option<usize>,
+}
+
+impl Block {
+    fn load(c: &Context, m: &mut Model, layer: usize, np: usize, capacity: usize, full: bool) -> Result<Self> {
+        let mut b = Self::default();
+        let (h,f,mx) = (m.hidden,m.ff,m.mx());
+        b.routed = m.blocks.iter().position(|&i| i == layer);
+        let recurrent = m.has(&format!("blk.{layer}.ssm_a.weight"));
+        let has_ff = m.has(&format!("blk.{layer}.ffn_norm.weight"));
+        let experts = m.experts;
+        let mut load = |name: &str,x: usize,y: usize| Matrix::load(c,m,&format!("blk.{layer}.{name}"),x,y);
+        if full {
+            b.att = load("hc_attn_read.weight",3,1)?.addr;
+            b.amix = load("hc_attn_mix.weight",3,3)?.addr;
+            b.awrite = load("hc_attn_write.weight",3,1)?.addr;
+            b.anorm = load("attn_norm.weight",h,1)?.addr;
+            let (q,k,v,o) = if recurrent { (3072,9216,4608,1536) } else { (4096,256,256,4096) };
+            b.q = load("attn_q.weight",h,q)?;
+            b.k = load("attn_k.weight",h,k)?;
+            b.v = load("attn_v.weight",h,v)?;
+            b.o = load("attn_output.weight",o,h)?;
+            if recurrent {
+                b.gate = load("attn_gate.weight",h,1536)?;
+                b.alpha = load("ssm_alpha.weight",h,24)?;
+                b.beta = load("ssm_beta.weight",h,72)?;
+                b.decay = load("ssm_a.weight",24,1)?.addr;
+                b.dt = load("ssm_dt.bias",24,1)?.addr;
+                b.conv = load("ssm_conv1d.weight",4,16896)?.addr;
+                b.norm = load("ssm_norm.weight",1536,1)?.addr;
+                b.history = c.alloc(np*16896*3*4)?;
+                b.state = c.alloc(np*1536*128*4)?;
+            } else {
+                b.history = c.alloc(np*16*capacity*512*4)?;
+            }
+            if !has_ff { return Ok(b); }
+            b.ffn = load("hc_ffn_read.weight",3,1)?.addr;
+            b.fmix = load("hc_ffn_mix.weight",3,3)?.addr;
+            b.fwrite = load("hc_ffn_write.weight",3,1)?.addr;
+            if b.routed.is_none() {
+                b.up = load("ffn_up.weight",h,12288)?;
+                b.down = load("ffn_down.weight",12288,h)?;
+            }
+        }
+        if mx { b.fnorm = load("ffn_norm.weight",h,1)?.addr; }
+        if b.routed.is_some() {
+            b.router = load("ffn_gate_inp.weight",h,experts)?;
+            b.up = load("ffn_up_shexp.weight",h,f)?;
+            b.down = load("ffn_down_shexp.weight",f,h)?;
+            if mx {
+                b.bias = load("exp_probs_b.bias",experts,1)?.addr;
+                b.reduce = load("ffn_latent_down.weight",h,768)?;
+                b.expand = load("ffn_latent_up.weight",768,h)?;
+                b.pre = load("ffn_pre_exp_norm.weight",h,1)?.addr;
+                b.post = load("ffn_routed_norm.weight",768,1)?.addr;
+                b.shortcut = load("hc_moe_read.weight",3,1)?.addr;
+            } else {
+                b.shared_gate = load("ffn_gate_shexp.weight",h,f)?;
+                b.shared_score = load("ffn_gate_inp_shexp.weight",h,1)?;
+            }
+        }
+        Ok(b)
+    }
+}
+
+pub(crate) struct Graph {
+    np: usize, capacity: usize, eps: u64, full: bool,
+    blocks: Vec<Block>, head: Matrix, readout: u64, final_norm: u64,
+    argmax: u64, partial: u64, reply: u64, resume: u64,
+    dense: u64, norm: u64, route: u64, scatter: u64, pack: u64,
+    hc: u64, conv: u64, delta: u64, attention: u64,
+    streams: u64, x: u64, shortcut: u64, out: u64, mid: u64, aux: u64,
+    shared: u64, logits: u64, weights: u64, latent: u64,
+    q: u64, k: u64, v: u64, gate: u64, alpha: u64, beta: u64,
+}
+
+impl Graph {
+    fn new(c: &Context, m: &mut Model, np: usize, capacity: usize, full: bool) -> Result<Self> {
+        let mut blocks = Vec::new();
+        let mut head = Matrix::default();
+        let mut readout = 0;
+        let mut final_norm = 0;
+        if full {
+            m.trunk()?;
+            for i in 0..40 { blocks.push(Block::load(c,m,i,np,capacity,true)?); }
+            head = Matrix::load(c,m,"output.weight",3072,262144)?;
+            readout = Matrix::load(c,m,"hc_head_read.weight",3,1)?.addr;
+            final_norm = Matrix::load(c,m,"output_norm.weight",3072,1)?.addr;
+        } else {
+            let layer = m.layer;
+            blocks.push(Block::load(c,m,layer,np,capacity,false)?);
+        }
+        let buf = |width: usize| c.alloc(4*np*width);
+        Ok(Self {
+            np,capacity,eps:m.eps.to_bits() as u64,full,blocks,head,readout,final_norm,
+            argmax:c.symbol(b"moe_argmax_f32\0")?, partial:buf(256*3)?, reply:buf(3+2)?,
+            resume:c.symbol(b"moe_resume\0")?,
+            dense:c.symbol(b"moe_dense\0")?, norm:c.symbol(b"moe_norm\0")?,
+            route:c.symbol(b"moe_topk_route_f32\0")?, scatter:c.symbol(b"moe_weighted_scatter_add\0")?,
+            pack:c.symbol(b"moe_pack_a8\0")?, hc:c.symbol(b"moe_hc\0")?,
+            conv:c.symbol(b"moe_conv\0")?, delta:c.symbol(b"moe_delta\0")?,
+            attention:c.symbol(b"moe_attention\0")?,
+            streams:buf(9216)?,x:buf(3073)?,shortcut:buf(3072)?,out:buf(3072)?,
+            mid:buf(16896)?,aux:buf(4096)?,shared:buf(3072)?,
+            logits:buf(if full {262144} else {512})?,weights:buf(10)?,latent:buf(768)?,
+            q:buf(4096)?,k:buf(9216)?,v:buf(4608)?,gate:buf(1536)?,alpha:buf(24)?,beta:buf(72)?,
+        })
+    }
+
+    fn mm(&self,c: &Context,m: Matrix,x: u64,y: u64,mode: u64,other: u64) -> Result<()> {
+        let tile = if self.np%4 == 0 { 4 } else { 1 };
+        c.launch(self.dense,(m.y+7)/8,self.np/tile,256,&[m.addr,x,y,m.y as u64,m.x as u64,mode,other,m.kind,tile as u64])
+    }
+
+    fn rms(&self,c: &Context,x: u64,w: u64,y: u64,width: usize,groups: usize) -> Result<()> {
+        c.launch(self.norm,self.np*groups,1,32,&[x,w,y,width as u64,self.eps,groups as u64])
+    }
+
+    fn mix(&self,c: &Context,x: u64,w: u64,mix: u64) -> Result<()> {
+        c.launch(self.hc,self.np*12,1,256,&[self.streams,x,w,mix])
+    }
+
+    fn attend(&self,c: &Context,b: &Block,pos: u64) -> Result<()> {
+        self.mix(c,self.x,b.att,0)?;
+        self.rms(c,self.x,b.anorm,self.x,3072,1)?;
+        self.mm(c,b.q,self.x,self.q,0,0)?;
+        self.mm(c,b.k,self.x,self.k,0,0)?;
+        self.mm(c,b.v,self.x,self.v,0,0)?;
+        if b.conv != 0 {
+            self.mm(c,b.gate,self.x,self.gate,0,0)?;
+            self.mm(c,b.alpha,self.x,self.alpha,0,0)?;
+            self.mm(c,b.beta,self.x,self.beta,0,0)?;
+            c.launch(self.conv,66,self.np,256,&[self.q,self.k,self.v,b.conv,b.history,self.mid,pos])?;
+            c.launch(self.delta,1536,self.np,32,&[self.mid,self.alpha,self.beta,b.decay,b.dt,b.state,
+                self.gate,self.aux,pos])?;
+            self.rms(c,self.aux,b.norm,self.aux,64,24)?;
+        } else {
+            c.launch(self.attention,16,self.np,256,&[self.q,self.k,self.v,b.history,self.aux,pos,self.capacity as u64])?;
+        }
+        self.mm(c,b.o,self.aux,self.out,0,0)?;
+        self.mix(c,self.out,b.awrite,b.amix)
+    }
+
+    fn moe(&self,pipe: &mut Pipeline<Backend>,b: &Block,layer: usize,probe: bool) -> Result<()> {
+        let d = pipe.driver();
+        let (m,c) = (&d.model,&d.c);
+        let n = self.np*m.k;
+        self.mm(c,b.router,self.shortcut,self.logits,0,0)?;
+        c.launch(self.route,self.np,1,32,&[self.logits,d.ids,self.weights,m.experts as u64,
+            m.k as u64,m.mx() as u64,b.bias,m.scale.to_bits() as u64])?;
+        // The shared branch is independent of the DMA stream.
+        if m.mx() {
+            self.mm(c,b.reduce,self.shortcut,d.input,0,0)?;
+            self.mm(c,b.up,self.x,self.mid,1,0)?;
+            self.mm(c,b.down,self.mid,self.shared,0,0)?;
+        } else {
+            c.launch(self.pack,self.np*m.hidden/32,1,32,&[self.x,d.input])?;
+            self.mm(c,b.up,self.x,self.mid,0,0)?;
+            self.mm(c,b.shared_gate,self.x,self.aux,2,self.mid)?;
+            self.mm(c,b.shared_score,self.x,self.gate,0,0)?;
+            self.mm(c,b.down,self.aux,self.shared,3,self.gate)?;
+            c.zeros(d.output,n*m.latent*4)?;
+        }
+        self.project(pipe,b,layer,probe)
+    }
+
+    fn project(&self,pipe: &mut Pipeline<Backend>,b: &Block,layer: usize,probe: bool) -> Result<()> {
+        let d = pipe.driver();
+        let k = d.model.k;
+        if probe {
+            d.grouped_mx(layer,true)?;
+        } else {
+            let n = self.np*k;
+            let raw = d.c.read(d.ids,n*4)?;
+            let mut ids = Vec::new();
+            for chunk in raw.chunks_exact(4) {
+                ids.push(i32::from_le_bytes([chunk[0],chunk[1],chunk[2],chunk[3]]));
+            }
+            pipe.driver_mut().route_reads += 1;
+            pipe.submit(layer,k,&ids).map_err(|e| format!("dispatch {layer}: {e:?}"))?;
+        }
+        let d = pipe.driver();
+        let (m,c) = (&d.model,&d.c);
+        let dst = if m.mx() { self.latent } else { self.out };
+        c.zeros(dst,self.np*m.latent*4)?;
+        c.launch(self.scatter,(m.latent+255)/256,self.np,256,&[dst,d.output,self.weights,
+            if m.mx() {0} else {self.shared},m.latent as u64,k as u64])?;
+        if m.mx() {
+            self.rms(c,self.latent,b.post,self.latent,768,1)?;
+            self.mm(c,b.expand,self.latent,self.out,4,self.shared)?;
+        }
+        Ok(())
+    }
+
+    // On a fault the current block's attention is already committed.
+    // Preserve its streams, shared output, latent input, ids and weights.
+    // Only service the failed projection and then run the remaining blocks.
+    fn enqueue(&self,pipe: &mut Pipeline<Backend>,probe: bool,resume: Option<usize>) -> Result<()> {
+        let pos = self.x + (self.np*3072*4) as u64;
+        let mut first = 0;
+        if let Some(layer) = resume {
+            let i = self.blocks.iter().position(|b| b.routed == Some(layer)).ok_or("bad fault")?;
+            let b = &self.blocks[i];
+            self.project(pipe,b,layer,false)?;
+            self.mix(&pipe.driver().c,self.out,b.fwrite,b.fmix)?;
+            first = i+1;
+        } else if self.full { self.mix(&pipe.driver().c,self.x,0,0)?; }
+        for b in &self.blocks[first..] {
+            let d = pipe.driver();
+            let c = &d.c;
+            if self.full {
+                if b.shortcut != 0 { self.mix(c,self.shortcut,b.shortcut,0)?; }
+                self.attend(c,b,pos)?;
+                if b.ffn == 0 { continue; }
+                self.mix(c,self.x,b.ffn,0)?;
+            }
+            let h = d.model.hidden;
+            if b.routed.is_some() {
+                self.rms(c,if self.full { self.shortcut } else { self.x },b.pre,self.shortcut,h,1)?;
+            }
+            self.rms(c,self.x,b.fnorm,self.x,h,1)?;
+            if let Some(layer) = b.routed {
+                self.moe(pipe,b,layer,probe)?;
+            } else {
+                self.mm(c,b.up,self.x,self.mid,1,0)?;
+                self.mm(c,b.down,self.mid,self.out,0,0)?;
+            }
+            if self.full { self.mix(&pipe.driver().c,self.out,b.fwrite,b.fmix)?; }
+        }
+        let d = pipe.driver();
+        let c = &d.c;
+        let (ptr,width) = if self.full {
+            self.mix(c,self.x,self.readout,0)?;
+            self.rms(c,self.x,self.final_norm,self.x,3072,1)?;
+            self.mm(c,self.head,self.x,self.logits,0,0)?;
+            (self.logits,262144)
+        } else { (self.out,d.model.hidden) };
+        c.launch(self.argmax,256,self.np,256,&[ptr,self.partial,self.reply,width as u64,0])?;
+        c.launch(self.argmax,1,self.np,256,&[ptr,self.partial,self.reply,256,1])
+    }
+
+    pub(crate) fn forward(&self,pipe: &mut Pipeline<Backend>,ids: &[usize],pos: &[u16]) -> Result<(Vec<usize>,Vec<f32>)> {
+        if ids.len() != self.np || pos.len() != self.np || pos.iter().any(|&p| p as usize >= self.capacity) {
+            return Err("bad input positions".into());
+        }
+        let d = pipe.driver_mut();
+        let mut data = d.embedding_rows(ids)?;
+        if self.full {
+            for p in pos { data.extend_from_slice(&p.to_le_bytes()); }
+        }
+        d.c.write(self.x,&data)?;
+        let probe = self.full && d.probe;
+        let before = d.misses;
+        // No host mutation or Copy work while the graph is outstanding.
+        // The reply fence precedes every possible eviction or slot refill.
+        let sample = probe && d.sample && pos[0] == 6;
+        if sample {
+            d.sample = false;
+            let mut events = Vec::new();
+            for _ in 0..1200 { events.push((d.c.event(true)?,d.c.event(true)?)); }
+            d.c.profile = Some(std::cell::RefCell::new(crate::Profile {
+                events,calls:Vec::new(),functions:[self.dense,self.conv,self.delta,d.mx],
+            }));
+        }
+        let started = Instant::now();
+        if sample {
+            d.c.launch(self.resume,1,1,1,&[1])?;
+            self.enqueue(pipe,true,None)?;
+        } else if probe {
+            if d.c.replay == 0 {
+                d.c.begin()?;
+                d.c.launch(self.resume,1,1,1,&[1])?;
+                self.enqueue(pipe,true,None)?;
+                pipe.driver_mut().c.end()?;
+            }
+            pipe.driver().c.replay_step()?;
+        } else { self.enqueue(pipe,false,None)?; }
+        let mut bytes = pipe.driver().c.read(self.reply,8+self.np*12)?;
+        if let Some(profile) = pipe.driver_mut().c.profile.take() {
+            profile.borrow().report(started.elapsed().as_nanos() as u64)?;
+        }
+        let word = |r: &[u8]| u32::from_le_bytes([r[0],r[1],r[2],r[3]]) as usize;
+        let fault = word(&bytes);
+        if probe {
+            pipe.driver_mut().groups += word(&bytes[4..]);
+            if fault > 0 {
+                pipe.driver().c.launch(self.resume,1,1,1,&[1])?;
+                self.enqueue(pipe,false,Some(fault-1))?;
+                bytes = pipe.driver().c.read(self.reply,8+self.np*12)?;
+            }
+        }
+        if word(&bytes) != 0 { return Err("unserviced expert".into()); }
+        let d = pipe.driver_mut();
+        d.probe = d.misses == before;
+        let mut winners = Vec::new();
+        let mut peaks = Vec::new();
+        for row in bytes[8..].chunks_exact(12) {
+            let peak = f32::from_bits(word(&row[4..]) as u32);
+            if word(&row[8..]) != 0 || !peak.is_finite() { return Err("nonfinite output".into()); }
+            winners.push(word(row));
+            peaks.push(peak);
+        }
+        Ok((winners,peaks))
+    }
+}
+
+fn arg(args: &[String], i: usize) -> Result<usize> {
+    args.get(i).ok_or("missing argument")?.parse::<usize>().map_err(|_| "expected integer".into())
+}
+
+pub fn execute() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut path = "";
+    let (mut np,mut steps,mut limit,mut seed,mut recycle) = (1,3,0,42,0);
+    let (mut partial,mut index_only,mut fit) = (false,false,false);
+    let mut host_limit = None;
+    let mut warmup = false;
+    let mut layer = None;
+    let mut prompts = Vec::new();
+    let mut tokens = None;
+    let mut receipt = None;
+    let mut repeats = 1;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = &args[i];
+        i += 1;
+        match flag.as_str() {
+            "-p" | "--prompt" => prompts.push(args.get(i).ok_or("missing prompt")?.as_str()),
+            "--tokens" => tokens = Some(args.get(i).ok_or("missing tokens")?.as_str()),
+            "--receipt" => receipt = Some(args.get(i).ok_or("missing receipt path")?.as_str()),
+            "-m" | "--model" => path = args.get(i).ok_or("missing model")?,
+            "-np" => np = arg(&args,i)?,
+            "-n" | "--n-predict" => steps = arg(&args,i)?,
+            "--repeat" => repeats = arg(&args,i)?,
+            "--layer" => layer = Some(arg(&args,i)?),
+            "--token" => seed = arg(&args,i)?,
+            "--recycle" => recycle = arg(&args,i)?,
+            "--cache-mib" => limit = arg(&args,i)?,
+            "--warmup" => { warmup = true; continue; }
+            "--disk-stream" | "--host-cache-mib" => {
+                if host_limit.is_some() { return Err("choose one host cache option".into()); }
+                if flag == "--disk-stream" { host_limit = Some(0); continue; }
+                host_limit = Some(arg(&args,i)?);
+            }
+            "--allow-partial" => { partial = true; continue; }
+            "--index-only" => { index_only = true; continue; }
+            "--moe-cache-fit" => { fit = true; continue; }
+            _ => return Err(format!("unknown flag {flag}")),
+        }
+        i += 1;
+    }
+    if !prompts.is_empty() && !args.iter().any(|a| a == "-n" || a == "--n-predict") {
+        if let Some(value) = tokens.take() {
+            steps = value.parse::<usize>().map_err(|_| "with a prompt --tokens is a count")?;
+        }
+    }
+    if path.is_empty() || !(1..=8).contains(&np) || !(1..=256).contains(&steps) || seed >= 262144 || limit > 65536 || !(1..=32).contains(&repeats) || recycle > 256 {
+        return Err("usage: -m MODEL (-p TEXT | --tokens ID,ID | --layer N) [-np 1..8] [-n 1..256] [--moe-cache-fit] [--cache-mib N] [--host-cache-mib N | --disk-stream] [--warmup] [--receipt FILE]".into());
+    }
+    if !prompts.is_empty() || tokens.is_some() || receipt.is_some() {
+        if layer.is_some() || partial || repeats != 1 || recycle != 0 {
+            return Err("generation and block benchmark options cannot be combined".into());
+        }
+        let config = crate::MoeCliConfig {
+            model:path,prompt:prompts.first().copied(),tokens,n:steps,np,cache_mib:limit,receipt,
+        };
+        return crate::generate::generate(config,&prompts,index_only,host_limit,warmup);
+    }
+    if warmup { return Err("--warmup requires generation".into()); }
+    let m = Model::open(path,layer,partial)?;
+    println!("tensors={} partial={} experts={} top_k={} page_bytes={}",m.tensors,m.partial,m.experts,m.k,m.width());
+    if index_only { return Ok(()); }
+    if !fit { return Err("pass --moe-cache-fit to run".into()); }
+    let full = layer.is_none();
+    if full && !m.mx() { return Err("Qwen requires --layer for a block benchmark".into()); }
+    let (graph,mut pipe,_,_) = prepare(m,np,steps,full,limit,host_limit.or(Some(0)))?;
+    for pass in 0..repeats {
+        decode(&graph,&mut pipe,np,steps,seed,recycle,pass)?;
+    }
+    pipe.finish().map_err(|e| format!("finish: {e:?}"))
+}
+
+pub(crate) fn prepare(mut m: Model,np: usize,steps: usize,full: bool,limit: usize,host_limit: Option<usize>)
+    -> Result<(Graph,Pipeline<Backend>,usize,usize)> {
+    let c = Context::open()?;
+    let before = c.free()?;
+    let graph = Graph::new(&c,&mut m,np,steps,full)?;
+    let (layers,e,width) = (m.blocks.len(),m.experts,m.width());
+    let d = Backend::new(c,m,np,host_limit)?;
+    let free = d.c.free()?;
+    // Weights, KV and scratch were allocated before querying free memory.
+    let budget = if limit == 0 { free.saturating_sub(4<<30) } else { free.saturating_sub(4<<30).min(limit<<20) };
+    let slots = moe_cache_fit_slots(free,free-budget,0,0,width,layers*e);
+    if slots == 0 { return Err("cache budget below one page".into()); }
+    let pipe = Pipeline::new(d,layers,e,slots,width,Policy::Lfu).map_err(|e| format!("cache: {e:?}"))?;
+    println!("full={full} np={np} slots={slots} free={free} cache_bytes={} pin_bytes={} host_cache_bytes={}",slots*width,pipe.driver().staging.len()*width,pipe.driver().host_bytes());
+    let used = before.saturating_sub(pipe.driver().c.free()?);
+    Ok((graph,pipe,used,slots*width))
+}
+
+fn decode(graph: &Graph,pipe: &mut Pipeline<Backend>,np: usize,steps: usize,seed: usize,recycle: usize,pass: usize) -> Result<()> {
+    let mut scheduler = Scheduler::new(np,steps).ok_or("scheduler")?;
+    let mut ids = Vec::new();
+    for j in 0..np {
+        scheduler.admit(0).ok_or("admission")?;
+        ids.push(seed+j);
+    }
+    for turn in 0..steps {
+        let start = Instant::now();
+        let batch = scheduler.batch();
+        if batch.len() != np { return Err("missing sequence".into()); }
+        let mut pos = vec![0u16;np];
+        for step in &batch { pos[step.ticket.slot] = step.position as u16; }
+        let d = pipe.driver();
+        let (old_groups,old_misses,old_reads) = (d.groups,d.misses,d.reads);
+        let (result,_) = graph.forward(pipe,&ids,&pos)?;
+        for step in batch {
+            if !scheduler.commit(step) { return Err("failed to commit step".into()); }
+            let j = step.ticket.slot;
+            if graph.full { ids[j] = result[j]; }
+            if recycle > 0 && step.position+1 == recycle+j && turn+1 < steps {
+                if !scheduler.release(step.ticket) || scheduler.admit(0).ok_or("readmission")?.slot != j {
+                    return Err("slot reuse failed".into());
+                }
+                ids[j] = seed+np+turn;
+            }
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        let d = pipe.driver();
+        let groups = d.groups-old_groups;
+        let copies = d.misses-old_misses;
+        let reads = d.reads-old_reads;
+        let copy_ns = d.copy_ns(old_misses)?;
+        println!("pass={pass} step={turn} copy_ns={copy_ns} ns={ns} groups={groups} hits={} copies={copies} reads={reads} output={result:?}",groups-copies);
+    }
+    Ok(())
+}

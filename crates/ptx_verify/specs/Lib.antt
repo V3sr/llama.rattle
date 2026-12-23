@@ -1,0 +1,174 @@
+-- Formal specification of core PTX 9.0 memory safety, alignment, barrie
+-- uniformity, double-buffer cp.async parity, and two-thread race freedom.
+-- Hand-auditable TCB specification: zero axioms, pure Nat arithmetic.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, inl, inr, leb, length, ltb, max, min, not,
+    refl, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from Rattle.ptx_verify.types use BufCap
+
+-- ---------------------------------------------------------------------------
+-- Constants: access modes and uniformity lattice
+-- ---------------------------------------------------------------------------
+
+-- Buffer capability mode: 0 = RO (read-only), 1 = RW (read-write).
+abbrev pub mode_ro : ℕ
+mode_ro = 0
+
+abbrev pub mode_rw : ℕ
+mode_rw = 1
+
+-- Uniformity lattice: 0 = Uniform (CTA-uniform), 1 = WarpUniform, 2 = Varying.
+abbrev pub taint_uniform : ℕ
+taint_uniform = 0
+
+abbrev pub taint_warp : ℕ
+taint_warp = 1
+
+abbrev pub taint_varying : ℕ
+taint_varying = 2
+
+-- Monotone join on the uniformity lattice.
+abbrev pub taint_join : ℕ → ℕ → ℕ
+taint_join a b = max a b
+
+-- ---------------------------------------------------------------------------
+-- Byte intervals & disjointness
+-- ---------------------------------------------------------------------------
+
+-- Two half-open byte intervals [o1, o1 + w1) and [o2, o2 + w2) are disjoint.
+abbrev pub intervals_disjoint : ℕ → ℕ → ℕ → ℕ → Type 0
+intervals_disjoint o1 w1 o2 w2 = (o1 + w1 ≤ o2) ⊎ (o2 + w2 ≤ o1)
+
+-- Computable check for half-open interval disjointness.
+abbrev pub intervals_disjoint_b : ℕ → ℕ → ℕ → ℕ → Bool
+intervals_disjoint_b o1 w1 o2 w2 = leb (o1 + w1) o2 || leb (o2 + w2) o1
+
+-- ---------------------------------------------------------------------------
+-- Bounds, alignment, and capability mode safety
+-- ---------------------------------------------------------------------------
+
+-- Access of width `w` bytes at offset `off` fits inside a region of `limit` bytes.
+abbrev pub access_bounds : ℕ → ℕ → ℕ → Type 0
+access_bounds off w limit = (0 < w) × (off + w ≤ limit)
+
+-- Offset `off` is naturally aligned to width `w` bytes.
+abbrev pub access_aligned : ℕ → ℕ → Type 0
+access_aligned off w = (0 < w) × (off % w ≡ 0)
+
+-- Write permission: stores require RW mode.
+abbrev pub mode_permits : Bool → ℕ → Type 0
+mode_permits is_write mode = is_write ≡ true → mode ≡ mode_rw
+
+-- Full global memory access safety relative to a buffer capability (base, len, mode).
+abbrev pub global_access_safe : ℕ → ℕ → ℕ → ℕ → Bool → ℕ → Type 0
+global_access_safe base off w len is_write mode =
+  (0 < w)
+  × (base % w ≡ 0)
+  × (off % w ≡ 0)
+  × (off + w ≤ len)
+  × (base + len ≤ 2 ^ 64)
+  × mode_permits is_write mode
+
+-- Computable spec for global memory access safety.
+abbrev pub global_access_safe_b : ℕ → ℕ → ℕ → ℕ → Bool → ℕ → Bool
+global_access_safe_b base off w len is_write mode =
+  ltb 0 w
+  && eqb (base % w) 0
+  && eqb (off % w) 0
+  && leb (off + w) len
+  && leb (base + len) (2 ^ 64)
+  && (not is_write || eqb mode mode_rw)
+
+-- Full shared memory access safety inside a CTA's static+dynamic shared memory.
+abbrev pub shared_access_safe : ℕ → ℕ → ℕ → Type 0
+shared_access_safe off w smem_bytes =
+  (0 < w) × (off % w ≡ 0) × (off + w ≤ smem_bytes)
+
+-- Computable spec for shared memory access safety.
+abbrev pub shared_access_safe_b : ℕ → ℕ → ℕ → Bool
+shared_access_safe_b off w smem_bytes =
+  ltb 0 w && eqb (off % w) 0 && leb (off + w) smem_bytes
+
+-- ---------------------------------------------------------------------------
+-- Host launch capability separation (non-aliasing)
+-- ---------------------------------------------------------------------------
+
+-- Two buffer capabilities conflict if either is writable (RW).
+abbrev pub caps_may_conflict : BufCap → BufCap → Type 0
+caps_may_conflict a b = (a.mode ≡ mode_rw) ⊎ (b.mode ≡ mode_rw)
+
+-- Every pair of distinct buffer capabilities where at least one is RW is
+-- physically disjoint in device virtual address space.
+abbrev pub launch_non_aliasing : List BufCap → Type 0
+launch_non_aliasing caps =
+  (i j : ℕ) → (a b : BufCap) →
+    i < length caps → j < length caps → i ≢ j →
+    get_elem? caps i ≡ Some a → get_elem? caps j ≡ Some b →
+    caps_may_conflict a b →
+    intervals_disjoint a.base a.len b.base b.len
+
+-- ---------------------------------------------------------------------------
+-- Thread coordinates, affine addressing & mixed-radix injectivity
+-- ---------------------------------------------------------------------------
+
+-- 1D linear global thread index: cta * block_x + tid.
+abbrev pub linear_tid : ℕ → ℕ → ℕ → ℕ
+linear_tid cta bx tid = cta * bx + tid
+
+-- 1D affine offset: base_off + i * stride.
+abbrev pub affine_1d : ℕ → ℕ → ℕ → ℕ
+affine_1d base_off i stride = base_off + i * stride
+
+-- 2D mixed-radix affine offset: base_off + i * s_i + j * s_j.
+abbrev pub affine_2d : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+affine_2d base_off i j s_i s_j = base_off + i * s_i + j * s_j
+
+-- 3D mixed-radix affine offset: base_off + i * s_i + j * s_j + k * s_k.
+abbrev pub affine_3d : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+affine_3d base_off i j k s_i s_j s_k = base_off + i * s_i + j * s_j + k * s_k
+
+-- Computable mixed-radix 2D disjointness precondition.
+abbrev pub mixed_radix_2d_ok : ℕ → ℕ → ℕ → ℕ → Bool
+mixed_radix_2d_ok w s_j n_j s_i =
+  ltb 0 w && leb w s_j && ltb 0 n_j && leb (n_j * s_j) s_i
+
+-- Computable mixed-radix 3D disjointness precondition.
+abbrev pub mixed_radix_3d_ok : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+mixed_radix_3d_ok w s_k n_k s_j n_j s_i =
+  ltb 0 w && leb w s_k && ltb 0 n_k && leb (n_k * s_k) s_j && ltb 0 n_j && leb (n_j * s_j) s_i
+
+-- Computable 1D linear grid safety precondition (no 32-bit index wrap,
+-- stride >= width, stride aligned to width, n * stride <= len).
+abbrev pub linear_1d_grid_ok : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+linear_1d_grid_ok gx bx n stride w len =
+  ltb 0 gx && ltb 0 bx
+  && ltb (gx * bx) 4294967296
+  && ltb 0 w && leb w stride
+  && eqb (stride % w) 0
+  && leb (n * stride) len
+
+-- ---------------------------------------------------------------------------
+-- cp.async double-buffer stage parity & barrier uniformity
+-- ---------------------------------------------------------------------------
+
+-- Byte offset of stage `s` in a 2-stage double-buffered shared memory region.
+abbrev pub cp_stage_off : ℕ → ℕ → ℕ
+cp_stage_off s stage_bytes = (s % 2) * stage_bytes
+
+-- Computable double-buffer cp.async safety check.
+abbrev pub cp_async_double_buf_ok : ℕ → ℕ → Bool → Bool
+cp_async_double_buf_ok stage_bytes smem_bytes wait_before_read =
+  ltb 0 stage_bytes && eqb (stage_bytes % 16) 0
+  && leb (2 * stage_bytes) smem_bytes
+  && wait_before_read
+
+-- Barrier control predicate is CTA-uniform.
+abbrev pub barrier_uniform : ℕ → Type 0
+barrier_uniform ctrl_taint = ctrl_taint ≡ taint_uniform
+
+-- Quotient-uniformity side condition: 0 < block_x and limit % block_x == 0.
+abbrev pub quotient_uniform_ok : ℕ → ℕ → Bool
+quotient_uniform_ok bx limit = ltb 0 bx && eqb (limit % bx) 0

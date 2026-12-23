@@ -1,0 +1,383 @@
+//! Kernels over activations that are rounded once per vector, to 16 bits with one scale. Those for
+//! Q4_K and Q6_K round to eight bits and are in `super_blocks`, but a caller finds them here too.
+//!
+//! A row has one accumulator of eight floats and adds its blocks to it in order. So a row gives
+//! the same bits alone, next to three others, or against eight vectors at once, and a caller may
+//! split a matrix in any way.
+
+#![dialect(Rust)]
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+use crate::super_blocks::{self, BytePanel, ByteTile, Bytes};
+use crate::lanes::{pairs, small_floats, sums_eight, sums_four};
+
+/// The largest activation. A lane of a Q8_0 block then has at most 4 * 128 * 8191 < 2^22.
+pub const PEAK: f32 = 8191.0;
+
+/// The vectors in a panel.
+pub const PANEL: usize = 8;
+
+/// Binary16 as `f32`, for each bit pattern.
+pub type Halves = [f32; 65536];
+
+/// A format whose rows these kernels read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Packed {
+    Q8_0,
+    Q4_0,
+    Q4_K,
+    Q6_K,
+}
+
+// 1.5 * 2^23. Adding it to a small float leaves the nearest integer in the fraction.
+const BIAS: f32 = 12582912.0;
+
+#[inline(always)]
+pub(crate) fn nearest(x: f32x8) -> i32x8 {
+    let f = (x + f32x8::splat(BIAS)).to_array();
+    i32x8::from_array([
+        f[0].to_bits() as i32, f[1].to_bits() as i32, f[2].to_bits() as i32, f[3].to_bits() as i32,
+        f[4].to_bits() as i32, f[5].to_bits() as i32, f[6].to_bits() as i32, f[7].to_bits() as i32,
+    ]) - i32x8::splat(0x4B40_0000)
+}
+
+#[inline(always)]
+fn join(a: i32x8, b: i32x8) -> i16x16 {
+    simd_swizzle!(a, b, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]).cast::<i16>()
+}
+
+/// Rounds a vector to 16 bits and returns its scale. A length that isn't a multiple of 32 panics.
+pub fn round_wide(x: &[f32], out: &mut [i16x16]) -> f32 {
+    assert!(x.len() % 32 == 0 && out.len() == x.len() / 16);
+    let mut most = f32x8::splat(0.0);
+    for v in x.chunks_exact(8) {
+        most = most.simd_max(f32x8::from_slice(v).abs());
+    }
+    let peak = most.to_array().into_iter().fold(0.0f32, f32::max);
+    let scale = peak / PEAK;
+    // The inverse of a scale below this may not be finite.
+    if !(scale > 1e-36) {
+        out.fill(i16x16::splat(0));
+        return 0.0;
+    }
+    let inverse = f32x8::splat(1.0 / scale);
+    let (low, high) = (f32x8::splat(-PEAK), f32x8::splat(PEAK));
+    let round = |x: &[f32]| nearest((f32x8::from_slice(x) * inverse).simd_min(high).simd_max(low));
+    for (x, out) in x.chunks_exact(16).zip(out) {
+        *out = join(round(&x[..8]), round(&x[8..]));
+    }
+    scale
+}
+
+#[inline(always)]
+pub(crate) fn half(b: &[u8], at: usize, lut: &Halves) -> f32 {
+    lut[u16::from_le_bytes([b[at], b[at + 1]]) as usize]
+}
+
+#[inline(always)]
+pub(crate) fn sixteen(b: &[u8]) -> i16x16 {
+    u8x16::from_slice(b).cast::<i16>()
+}
+
+/// A block of 32 weights as two halves, and their scale.
+#[inline(always)]
+fn block8(b: &[u8], lut: &Halves) -> (i16x16, i16x16, f32x8) {
+    let l = u8x16::from_slice(&b[2..18]).cast_signed().cast::<i16>();
+    let h = u8x16::from_slice(&b[18..34]).cast_signed().cast::<i16>();
+    (l, h, f32x8::splat(half(b, 0, lut)))
+}
+
+#[inline(always)]
+fn block4(b: &[u8], lut: &Halves) -> (i16x16, i16x16, f32x8) {
+    let packed = sixteen(&b[2..18]);
+    let eight = i16x16::splat(8);
+    ((packed & i16x16::splat(15)) - eight, (packed >> i16x16::splat(4)) - eight, f32x8::splat(half(b, 0, lut)))
+}
+
+#[inline(always)]
+fn meet(l: i16x16, h: i16x16, x: &[i16x16]) -> i32x8 {
+    pairs(l, x[0]) + pairs(h, x[1])
+}
+
+/// The scales and minimums of a Q4_K block's eight groups, six bits each.
+#[inline(always)]
+pub(crate) fn params(b: &[u8]) -> (u64, u64) {
+    let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let (s, m, rest) = (word(4), word(8), word(12));
+    let s2 = (rest & 0x0F0F_0F0F) | ((s >> 2) & 0x3030_3030);
+    let m2 = ((rest >> 4) & 0x0F0F_0F0F) | ((m >> 2) & 0x3030_3030);
+    let low = 0x3F3F_3F3Fu32;
+    ((s & low) as u64 | (s2 as u64) << 32, (m & low) as u64 | (m2 as u64) << 32)
+}
+
+#[inline(always)]
+pub(crate) fn eight_lanes(word: u64) -> i32x8 {
+    let b = word.to_le_bytes();
+    u8x8::from_array(b).cast::<i32>()
+}
+
+#[inline(always)]
+fn as_floats(n: i32x8) -> f32x8 {
+    let b = n.cast_unsigned().to_array();
+    f32x8::from_array([
+        f32::from_bits(b[0]), f32::from_bits(b[1]), f32::from_bits(b[2]), f32::from_bits(b[3]),
+        f32::from_bits(b[4]), f32::from_bits(b[5]), f32::from_bits(b[6]), f32::from_bits(b[7]),
+    ])
+}
+
+/// Any integers as the nearest floats. The high half is the fraction of 1.5 * 2^39, whose last bit
+/// counts 2^16, and the low half that of 2^23. So only the last sum rounds.
+#[inline(always)]
+pub(crate) fn floats(n: i32x8) -> f32x8 {
+    let high = as_floats((n >> i32x8::splat(16)) + i32x8::splat(0x5340_0000));
+    let low = as_floats((n & i32x8::splat(0xFFFF)) | i32x8::splat(0x4B00_0000));
+    // 1.5 * 2^39 + 2^23
+    (high - f32x8::splat(824642109440.0)) + low
+}
+
+macro_rules! rows {
+    ($one:ident, $four:ident, $block:ident, $bytes:expr) => {
+        #[inline(never)]
+        fn $one(row: &[u8], x: &[i16x16], lut: &Halves) -> f32x4 {
+            let mut acc = f32x8::splat(0.0);
+            for (b, x) in row.chunks_exact($bytes).zip(x.chunks_exact(2)) {
+                let (l, h, scale) = $block(b, lut);
+                acc = small_floats(meet(l, h, x)).mul_add(scale, acc);
+            }
+            sums_four([acc; 4])
+        }
+
+        #[inline(never)]
+        fn $four(rows: [&[u8]; 4], x: &[i16x16], lut: &Halves) -> f32x4 {
+            let zero = f32x8::splat(0.0);
+            let (mut a, mut b, mut c, mut d) = (zero, zero, zero, zero);
+            let ab = rows[0].chunks_exact($bytes).zip(rows[1].chunks_exact($bytes));
+            let cd = rows[2].chunks_exact($bytes).zip(rows[3].chunks_exact($bytes));
+            for (((r0, r1), (r2, r3)), x) in ab.zip(cd).zip(x.chunks_exact(2)) {
+                let (l, h, scale) = $block(r0, lut);
+                a = small_floats(meet(l, h, x)).mul_add(scale, a);
+                let (l, h, scale) = $block(r1, lut);
+                b = small_floats(meet(l, h, x)).mul_add(scale, b);
+                let (l, h, scale) = $block(r2, lut);
+                c = small_floats(meet(l, h, x)).mul_add(scale, c);
+                let (l, h, scale) = $block(r3, lut);
+                d = small_floats(meet(l, h, x)).mul_add(scale, d);
+            }
+            sums_four([a, b, c, d])
+        }
+    };
+}
+
+rows!(one_q8, four_q8, block8, 34);
+rows!(one_q4, four_q4, block4, 18);
+
+// Blocks of 32 columns that a tile takes at once. Eight vectors of them fill a third of the cache
+// next to the core, and stay there for all rows of the tile.
+const SPAN: usize = 32;
+
+/// 32 columns of a panel against each of `w`'s pairs. Every block of `w` has its own scale.
+#[inline(never)]
+fn meet_blocks(w: &[i16x16], scales: &[f32], x: &[i16x16], acc: &mut [f32x8; PANEL]) {
+    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = *acc;
+    for ((w, x), scale) in w.chunks_exact(2).zip(x.chunks_exact(16)).zip(scales) {
+        let (l, h, scale) = (w[0], w[1], f32x8::splat(*scale));
+        s0 = small_floats(meet(l, h, &x[..2])).mul_add(scale, s0);
+        s1 = small_floats(meet(l, h, &x[2..4])).mul_add(scale, s1);
+        s2 = small_floats(meet(l, h, &x[4..6])).mul_add(scale, s2);
+        s3 = small_floats(meet(l, h, &x[6..8])).mul_add(scale, s3);
+        s4 = small_floats(meet(l, h, &x[8..10])).mul_add(scale, s4);
+        s5 = small_floats(meet(l, h, &x[10..12])).mul_add(scale, s5);
+        s6 = small_floats(meet(l, h, &x[12..14])).mul_add(scale, s6);
+        s7 = small_floats(meet(l, h, &x[14..16])).mul_add(scale, s7);
+    }
+    *acc = [s0, s1, s2, s3, s4, s5, s6, s7];
+}
+
+impl Packed {
+    /// Whether its blocks have 256 columns. `super_blocks` has the kernels of those.
+    pub fn is_super(self) -> bool {
+        matches!(self, Packed::Q4_K | Packed::Q6_K)
+    }
+
+    /// The bytes of a row of `cols` weights, which are whole blocks.
+    pub fn stride(self, cols: usize) -> usize {
+        let (lanes, bytes) = match self {
+            Packed::Q8_0 => (32, 34),
+            Packed::Q4_0 => (32, 18),
+            Packed::Q4_K => (256, 144),
+            Packed::Q6_K => (256, 210),
+        };
+        assert!(cols > 0 && cols % lanes == 0);
+        cols / lanes * bytes
+    }
+}
+
+/// Four sums of eight lanes.
+#[inline(always)]
+pub fn sums(rows: [f32x8; 4]) -> f32x4 {
+    sums_four(rows)
+}
+
+/// A vector from `round_wide`, and from `super_blocks::round_bytes` for Q4_K and Q6_K. One that no row reads may be
+/// empty.
+#[derive(Clone, Copy)]
+pub struct Rounded<'a> {
+    pub x: &'a [i16x16],
+    pub scale: f32,
+    pub bytes: Bytes<'a>,
+}
+
+// Four rows from distant parts of the matrix keep four of the core's prefetchers busy. One core
+// then reads memory half again as fast as with one walk. Close together they'd only compete.
+const FAR: usize = 128 << 10;
+
+/// The rows of `w` times a vector. It panics if the sizes disagree.
+pub fn project(kind: Packed, out: &mut [f32], w: &[u8], x: Rounded, lut: &Halves) {
+    if kind.is_super() {
+        return super_blocks::project(kind == Packed::Q6_K, out, w, x.bytes, lut);
+    }
+    let stride = kind.stride(x.x.len() * 16);
+    assert!(w.len() == out.len() * stride);
+    let quarter = out.len() / 4;
+    let mut done = 0;
+    if quarter * stride >= FAR {
+        let (a, rest) = w.split_at(quarter * stride);
+        let (b, rest) = rest.split_at(quarter * stride);
+        let (c, rest) = rest.split_at(quarter * stride);
+        let ab = a.chunks_exact(stride).zip(b.chunks_exact(stride));
+        let cd = c.chunks_exact(stride).zip(rest.chunks_exact(stride));
+        for (i, ((a, b), (c, d))) in ab.zip(cd).take(quarter).enumerate() {
+            let y = match kind {
+                Packed::Q8_0 => four_q8([a, b, c, d], x.x, lut),
+                _ => four_q4([a, b, c, d], x.x, lut),
+            };
+            for (j, y) in (y * f32x4::splat(x.scale)).to_array().into_iter().enumerate() {
+                out[i + j * quarter] = y;
+            }
+        }
+        done = quarter * 4;
+    }
+    for (y, row) in out[done..].iter_mut().zip(w[done * stride..].chunks_exact(stride)) {
+        let sum = match kind {
+            Packed::Q8_0 => one_q8(row, x.x, lut),
+            _ => one_q4(row, x.x, lut),
+        };
+        *y = sum.to_array()[0] * x.scale;
+    }
+}
+
+/// Eight vectors, interleaved by 32 columns.
+#[derive(Drop)]
+pub struct Panel {
+    x: Vec<i16x16>,
+    scales: [f32; PANEL],
+    bytes: BytePanel,
+}
+
+impl Panel {
+    pub fn new() -> Panel {
+        Panel { x: Vec::new(), scales: [0.0; PANEL], bytes: BytePanel::new() }
+    }
+
+    /// Makes vector `t` of the panel this one. All of them have the same length.
+    pub fn set(&mut self, t: usize, x: Rounded) {
+        let n = x.x.len();
+        assert!(t < PANEL && n % 2 == 0);
+        self.x.resize(n * PANEL, i16x16::splat(0));
+        for (src, dst) in x.x.chunks_exact(2).zip(self.x.chunks_exact_mut(2 * PANEL)) {
+            dst[2 * t] = src[0];
+            dst[2 * t + 1] = src[1];
+        }
+        self.scales[t] = x.scale;
+        self.bytes.set(t, x.bytes);
+    }
+
+    /// The rows of `w` times all eight vectors: eight results for each row. Those of vectors that
+    /// weren't set mean nothing. It panics if the sizes disagree.
+    pub fn project(&self, kind: Packed, out: &mut [f32], w: &[u8], lut: &Halves) {
+        Tile::new().project(kind, out, w, &[self], lut);
+    }
+}
+
+/// Room for a few rows of weights on their way through many panels.
+#[derive(Drop)]
+pub struct Tile {
+    // Some columns of each row, one row after the other: the weights as 16 bits, and a scale for
+    // each block.
+    w: Vec<i16x16>,
+    scales: Vec<f32>,
+    // For each panel, for each row, a sum for each vector.
+    acc: Vec<[f32x8; PANEL]>,
+    bytes: ByteTile,
+}
+
+impl Tile {
+    pub fn new() -> Tile {
+        Tile { w: Vec::new(), scales: Vec::new(), acc: Vec::new(), bytes: ByteTile::new() }
+    }
+
+    /// Says that the next panels aren't those of the last `project`.
+    pub fn renew(&mut self) {
+        self.bytes.renew();
+    }
+
+    // Unpacks whole blocks of row `r`, which are the same columns for each row.
+    fn unpack(&mut self, kind: Packed, r: usize, b: &[u8], spans: usize, lut: &Halves) {
+        let w = &mut self.w[r * 2 * SPAN..][..spans * 2];
+        let bytes = if kind == Packed::Q8_0 { 34 } else { 18 };
+        let scales = &mut self.scales[r * SPAN..];
+        for ((b, w), scale) in b.chunks_exact(bytes).zip(w.chunks_exact_mut(2)).zip(scales) {
+            let (l, h, _) = if kind == Packed::Q8_0 { block8(b, lut) } else { block4(b, lut) };
+            w[0] = l;
+            w[1] = h;
+            *scale = half(b, 0, lut);
+        }
+    }
+
+    /// The rows of `w` times the vectors of all panels, which have the same length. Panels must be
+    /// those of the last call unless `renew` came between, since a tile keeps a copy. `out` has for
+    /// each panel, for each row, eight results. Those of vectors that weren't set mean nothing. It
+    /// panics if the sizes disagree.
+    pub fn project(&mut self, kind: Packed, out: &mut [f32], w: &[u8], panels: &[&Panel], lut: &Halves) {
+        if kind.is_super() {
+            // No batch has more panels than this.
+            let mut bytes = [&panels[0].bytes; 16];
+            for (it, panel) in bytes.iter_mut().zip(panels) {
+                *it = &panel.bytes;
+            }
+            return self.bytes.project(kind == Packed::Q6_K, out, w, &bytes[..panels.len()], lut);
+        }
+        let spans = panels[0].x.len() / PANEL / 2;
+        let stride = kind.stride(spans * 32);
+        let rows = w.len() / stride;
+        assert!(w.len() == rows * stride && out.len() == rows * panels.len() * PANEL);
+        assert!(panels.iter().all(|it| it.x.len() == spans * 2 * PANEL));
+        super_blocks::fetch(w);
+        self.w.resize(rows * 2 * SPAN, i16x16::splat(0));
+        self.scales.resize(rows * SPAN, 0.0);
+        self.acc.clear();
+        self.acc.resize(rows * panels.len(), [f32x8::splat(0.0); PANEL]);
+        for from in (0..spans).step_by(SPAN) {
+            let count = SPAN.min(spans - from);
+            let bytes = stride / spans;
+            for (r, row) in w.chunks_exact(stride).enumerate() {
+                self.unpack(kind, r, &row[from * bytes..(from + count) * bytes], count, lut);
+            }
+            for (panel, acc) in panels.iter().zip(self.acc.chunks_exact_mut(rows)) {
+                let x = &panel.x[from * 2 * PANEL..(from + count) * 2 * PANEL];
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    let w = &self.w[r * 2 * SPAN..][..count * 2];
+                    meet_blocks(w, &self.scales[r * SPAN..][..count], x, acc);
+                }
+            }
+        }
+        for ((panel, acc), out) in panels.iter().zip(self.acc.chunks_exact(rows)).zip(out.chunks_exact_mut(rows * PANEL)) {
+            let scales = f32x8::from_array(panel.scales);
+            for (a, y) in acc.iter().zip(out.chunks_exact_mut(PANEL)) {
+                (sums_eight([a[0], a[1], a[2], a[3]], [a[4], a[5], a[6], a[7]]) * scales).copy_to_slice(y);
+            }
+        }
+    }
+}

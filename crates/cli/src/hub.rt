@@ -1,0 +1,81 @@
+//! Models that are named as `owner/repo:quant`, as `-hf` has them.
+//!
+//! These programs have no network code. `scripts/llama-rattle-hf.sh` downloads a model into a cache folder, and this
+//! finds it there.
+
+use hf_fetch::download::{cached_files, cached_path};
+use hf_fetch::{HfSpec, cache_root, parse_listing, select_files};
+
+use crate::options::Options;
+
+pub const MODEL: [&str; 2] = ["-m", "--model"];
+pub const REPO: [&str; 3] = ["-hf", "-hfr", "--hf-repo"];
+const SCRIPT: &str = "scripts/llama-rattle-hf.sh";
+
+/// The model's file, from `-m` or from what `-hf` has downloaded.
+pub fn model_path(options: &Options) -> Result<String, String> {
+    match (options.any(&MODEL), options.any(&REPO)) {
+        (Some(path), None) => Ok(String::from(path)),
+        (None, Some(name)) => find(&cache_root()?, name),
+        (Some(_), Some(_)) => Err(String::from("give either `-m` or `-hf`")),
+        (None, None) => Err(String::from("`-m` or `-hf` is required, so see `help`")),
+    }
+}
+
+fn find(root: &str, name: &str) -> Result<String, String> {
+    let spec = HfSpec::parse(name)?;
+    let quant = spec.quant_tag.as_ref().map_or(String::new(), |it| format!(":{it}"));
+    // Every part of the name has passed the checks of `HfSpec`, so a shell can take it as it is.
+    let name = format!("{}/{}{quant}", spec.owner, spec.repo);
+    let missing = || format!("`{name}` isn't downloaded. This program has no network code, so fetch it with\n    bash {SCRIPT} {name}");
+
+    let listing = cached_path(root, &spec, &format!("{}.listing", spec.revision)).ok_or_else(missing)?;
+    let listing = std::fs::read_to_string(listing).map_err(|_| missing())?;
+    let files = select_files(&spec, &parse_listing(&listing)?)?;
+    let paths = cached_files(root, &spec, &files).ok_or_else(missing)?;
+    // `shards` finds the other files of a split model by the name of the first.
+    paths.first().cloned().ok_or_else(missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_what_the_script_downloaded() {
+        let root = format!("{}/hub-{}", std::env::temp_dir().display(), std::process::id());
+        let folder = format!("{root}/some--repo-GGUF");
+        let missing = find(&root, "some/repo-GGUF:Q8_0").unwrap_err();
+        assert!(missing.ends_with("\n    bash scripts/llama-rattle-hf.sh some/repo-GGUF:Q8_0"), "{missing}");
+
+        std::fs::create_dir_all(&folder).unwrap();
+        let entry = |path: &str, size: usize| {
+            format!("{{\"type\":\"file\",\"path\":\"{path}\",\"size\":{size},\"oid\":\"0123456789abcdef0123456789abcdef01234567\"}}")
+        };
+        let files = [entry("m-Q8_0.gguf", 3), entry("m-Q4_0-00001-of-00002.gguf", 1), entry("m-Q4_0-00002-of-00002.gguf", 1)];
+        std::fs::write(format!("{folder}/main.listing"), format!("[{}]", files.join(","))).unwrap();
+        // Listed, but not there or not whole.
+        assert!(find(&root, "some/repo-GGUF:Q8_0").is_err());
+        std::fs::write(format!("{folder}/m-Q8_0.gguf"), "ab").unwrap();
+        assert!(find(&root, "some/repo-GGUF:Q8_0").is_err());
+        std::fs::write(format!("{folder}/m-Q8_0.gguf"), "abc").unwrap();
+        assert!(find(&root, "some/repo-GGUF:Q8_0") == Ok(format!("{folder}/m-Q8_0.gguf")));
+
+        for part in 1..3 {
+            std::fs::write(format!("{folder}/m-Q4_0-0000{part}-of-00002.gguf"), "a").unwrap();
+        }
+        assert!(find(&root, "some/repo-GGUF:Q4_0") == Ok(format!("{folder}/m-Q4_0-00001-of-00002.gguf")));
+        assert!(find(&root, "some/repo-GGUF:Q2_K").is_err() && find(&root, "../x").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn takes_one_model() {
+        let read = |line: &str| {
+            let words: Vec<String> = line.split(' ').map(|it| String::from(it)).collect();
+            model_path(&Options::parse(&words, &["-m", "-hf", "-x"], &[]).unwrap())
+        };
+        assert!(read("-m a.gguf") == Ok(String::from("a.gguf")));
+        assert!(read("-m a.gguf -hf a/b").is_err() && read("-x a").is_err() && read("-hf a").is_err());
+    }
+}

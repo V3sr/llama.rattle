@@ -1,0 +1,56 @@
+//! Where a packed matrix keeps its parts, each function with a contract.
+//!
+//! A W4A8 matrix is cut into tiles of 8 rows by 256 columns. A tile is 256 words of 4 bytes, which 32 lanes of a GPU
+//! warp read 4 words at a time.
+
+#![dialect(Rattle)]
+
+/// The place of the tile at `row` and `group` of a matrix of `rows` by `groups` tiles. None if it has no such tile.
+#[total]
+pub fn pack_tile_index(row: usize, group: usize, rows: usize, groups: usize) -> Option<usize>
+    ensures value { (index : ℕ) → result ≡ Some index → index ≡ specs.tile_index row group groups }
+    ensures inside { (index : ℕ) → result ≡ Some index → index < rows * groups }
+{
+    if rows > 4294967295 || groups > 4294967295 {
+        return None;
+    }
+    if row >= rows || group >= groups {
+        return None;
+    }
+    Some(row * groups + group)
+}
+
+/// Where in its tile a lane's word is: `lane` is one of 32 and `word` one of 8.
+#[total]
+pub fn tile_word(lane: u8, word: u8) -> usize
+    ensures value { result ≡ specs.tile_word lane word }
+    ensures inside { lane < 32 → word < 8 → result < 256 }
+{
+    ((word / 4) as usize * 32 + lane as usize) * 4 + (word % 4) as usize
+}
+
+/// The bytes of a Q4_K row, which has 144 for each 256 weights. None if the row isn't whole blocks.
+#[total]
+pub fn q4k_row_bytes(width: usize) -> Option<usize>
+    ensures value { (bytes : ℕ) → result ≡ Some bytes → bytes ≡ specs.q4k_row_bytes width }
+    ensures whole { (bytes : ℕ) → result ≡ Some bytes → bytes * 16 ≡ width * 9 }
+{
+    if width % 256 != 0 {
+        return None;
+    }
+    let blocks = width / 256;
+    if blocks > 128102389400760775 {
+        return None;
+    }
+    Some(blocks * 144)
+}
+
+/// The row of a GGUF attention head that has row `row` of the head's 128 in the container. llama.cpp keeps the two
+/// halves of a rotary pair next to each other for some models, and the engine keeps them 64 rows apart.
+#[total]
+pub fn rotary_row(row: usize) -> usize
+    ensures value { result ≡ specs.rotary_row row }
+    ensures inside { row < 128 → result < 128 }
+{
+    row % 64 * 2 + row / 64 % 2
+}

@@ -1,0 +1,361 @@
+#![targets("x86_64-linux")]
+
+//! Model file formats: little-endian words, the GGUF v3 header, and the
+//! compact W4A8 container header. Every function is total, and every index
+//! and every sum is proved in range, so nothing is tested twice at run time.
+//!
+//! The shape of the crate: one function reads a byte (`byte_at`), one family
+//! joins bytes into words (`le_u16_of`, `le_u32_of`, `le_u64_of`), and one
+//! function compares a span with a limit (`span_fits`). Each parser is a few
+//! calls of those, with a `return` for each way out.
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// The fixed part of a GGUF v3 file: 24 bytes.
+#[derive(Copy, Clone)]
+pub struct GgufHeader {
+    pub version: u32,
+    pub tensor_count: u64,
+    pub kv_count: u64,
+}
+
+/// A tensor's bytes in a file: `offset` counts from the start of the file.
+#[derive(Copy, Clone)]
+pub struct TensorRange {
+    pub offset: u64,
+    pub nbytes: u64,
+}
+
+/// Which model a W4A8 container holds, and how its layers are stored.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum W4A8Kind {
+    TargetHybrid,
+    TargetDense,
+    DraftHybrid,
+    DraftDense,
+}
+
+/// The fixed part of a W4A8 container: 8 bytes of magic, then the length of
+/// the JSON table of contents. The tensor data starts at `data_offset`.
+#[derive(Copy, Clone)]
+pub struct W4A8Header {
+    pub kind: W4A8Kind,
+    pub json_len: u64,
+    pub data_offset: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Bytes and words
+// ---------------------------------------------------------------------------
+
+// The one index of the crate. Every other function reads through it, so the
+// step from an element of a slice to `specs.byte` is proved once.
+#[inline(always)]
+#[total]
+fn byte_at(buf: &[u8], index: usize) -> u8
+    requires { index < length buf.now }
+    ensures { result ≡ specs.byte buf.now index }
+{
+    buf[index]
+}
+
+// Words from bytes, least significant first. A product by a power of two is a
+// shift in the machine code, and a linear fact in the proof.
+#[inline(always)]
+#[total]
+fn le_u16_of(b0: u8, b1: u8) -> u16
+    ensures { result ≡ specs.le16 b0 b1 }
+{
+    (b0 as u16) + (b1 as u16) * 256
+}
+
+#[inline(always)]
+#[total]
+fn le_u32_of(b0: u8, b1: u8, b2: u8, b3: u8) -> u32
+    ensures { result ≡ specs.le32 b0 b1 b2 b3 }
+{
+    (b0 as u32) + (b1 as u32) * 256 + (b2 as u32) * 65536 + (b3 as u32) * 16777216
+}
+
+#[inline(always)]
+#[total]
+fn le_u64_of(lo: u32, hi: u32) -> u64
+    ensures { result ≡ specs.le64 lo hi }
+{
+    (lo as u64) + (hi as u64) * 4294967296
+}
+
+/// The little-endian u16 at `off`.
+#[inline(always)]
+#[total]
+pub fn le_u16_at(buf: &[u8], off: usize) -> u16
+    requires { off + 2 ≤ length buf.now }
+    ensures { result ≡ specs.le_u16 buf.now off }
+{
+    let b0 = byte_at(buf, off);
+    let b1 = byte_at(buf, off + 1);
+    le_u16_of(b0, b1)
+}
+
+/// The little-endian u32 at `off`.
+#[inline(always)]
+#[total]
+pub fn le_u32_at(buf: &[u8], off: usize) -> u32
+    requires { off + 4 ≤ length buf.now }
+    ensures { result ≡ specs.le_u32 buf.now off }
+{
+    let b0 = byte_at(buf, off);
+    let b1 = byte_at(buf, off + 1);
+    let b2 = byte_at(buf, off + 2);
+    let b3 = byte_at(buf, off + 3);
+    le_u32_of(b0, b1, b2, b3)
+}
+
+/// The little-endian u64 at `off`.
+#[inline(always)]
+#[total]
+pub fn le_u64_at(buf: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length buf.now }
+    ensures { result ≡ specs.le_u64 buf.now off }
+{
+    let lo = le_u32_at(buf, off);
+    let hi = le_u32_at(buf, off + 4);
+    le_u64_of(lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Spans
+// ---------------------------------------------------------------------------
+
+// Whether `base + off + len` is within `limit`. Nothing is added: each test
+// compares a part with the room that the parts before it left, so no sum can
+// wrap around.
+#[inline(always)]
+#[total]
+fn span_fits(base: u64, off: u64, len: u64, limit: u64) -> bool
+    ensures value { result ≡ specs.span_fits base off len limit }
+    ensures inside { result ≡ true → base + off + len ≤ limit }
+    ensures outside { result ≡ false → limit < base + off + len }
+{
+    if base > limit {
+        return false;
+    }
+    let room = limit - base;
+    if off > room {
+        return false;
+    }
+    let left = room - off;
+    if len > left {
+        return false;
+    }
+    true
+}
+
+/// `val` rounded up to a multiple of `align`. None if `align` is 0 or the
+/// result does not fit a u64.
+#[total]
+pub fn align_up(val: u64, align: u64) -> Option<u64>
+    ensures spec { result ≡ specs.align_up_spec val align }
+    ensures aligned {
+        (up : ℕ) → result ≡ Some up →
+          (0 < align) × (val ≤ up) × (up < val + align) × (up % align ≡ 0)
+    }
+{
+    if align == 0 {
+        return None;
+    }
+    let rem = val % align;
+    if rem == 0 {
+        return Some(val);
+    }
+    let pad = align - rem;
+    let room = 18446744073709551615 - val;
+    if pad > room {
+        return None;
+    }
+    Some(val + pad)
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3
+// ---------------------------------------------------------------------------
+
+/// Reads the 24 bytes of a GGUF v3 header: the magic "GGUF", version 3, the
+/// tensor count and the count of key-value pairs. The magic is compared as
+/// one word: 0x46554747 is the bytes 0x47, 0x47, 0x55, 0x46, first to last.
+#[total]
+pub fn parse_gguf_header(buf: &[u8]) -> Option<GgufHeader>
+    ensures { result ≡ specs.parse_gguf_spec buf.now }
+{
+    if buf.len() < 24 {
+        return None;
+    }
+    let magic = le_u32_at(buf, 0);
+    if magic != 1179993927 {
+        return None;
+    }
+    let version = le_u32_at(buf, 4);
+    if version != 3 {
+        return None;
+    }
+    let tensor_count = le_u64_at(buf, 8);
+    let kv_count = le_u64_at(buf, 16);
+    Some(GgufHeader { version: version, tensor_count: tensor_count, kv_count: kv_count })
+}
+
+/// A GGUF string at `off` is a u64 count and then that many bytes. Returns
+/// where the bytes start and end, if the count and all of the bytes are
+/// inside `buf`.
+#[total]
+pub fn read_gguf_string_bounds(buf: &[u8], off: usize) -> Option<(usize, usize)>
+    ensures spec { result ≡ specs.gguf_string_bounds buf.now off }
+    ensures inside {
+        (start stop : ℕ) → result ≡ Some (start, stop) →
+          (start ≡ off + 8) × (start ≤ stop) × (stop ≤ length buf.now)
+    }
+{
+    let n = buf.len();
+    if n < 8 {
+        return None;
+    }
+    if off > n - 8 {
+        return None;
+    }
+    let count = le_u64_at(buf, off);
+    let start = off + 8;
+    let room = (n - start) as u64;
+    if count > room {
+        return None;
+    }
+    let stop = start + (count as usize);
+    Some((start, stop))
+}
+
+/// Checks that a tensor of `nbytes` bytes, `offset` bytes after `data_base`,
+/// ends within a file of `file_len` bytes. The range that it returns counts
+/// from the start of the file.
+#[total]
+pub fn validate_tensor_range(data_base: u64, offset: u64, nbytes: u64, file_len: u64) -> Option<TensorRange>
+    ensures spec { result ≡ specs.tensor_range_spec data_base offset nbytes file_len }
+    ensures inside {
+        (range : _) → result ≡ Some range →
+          (range.offset ≡ data_base + offset) × (range.nbytes ≡ nbytes)
+          × (data_base + offset + nbytes ≤ file_len)
+    }
+{
+    if !span_fits(data_base, offset, nbytes, file_len) {
+        return None;
+    }
+    let start = data_base + offset;
+    Some(TensorRange { offset: start, nbytes: nbytes })
+}
+
+// ---------------------------------------------------------------------------
+// The compact W4A8 container
+// ---------------------------------------------------------------------------
+
+// The four magics, each the eight ASCII bytes of its name as one
+// little-endian word:
+//   "GLIM4001" = 0x313030344D494C47    "GLIM4D01" = 0x313044344D494C47
+//   "GLIM4002" = 0x323030344D494C47    "GLIM4D02" = 0x323044344D494C47
+#[inline(always)]
+#[total]
+fn is_w4a8_magic(magic: u64) -> bool
+    ensures { result ≡ specs.is_w4a8_magic magic }
+{
+    if magic == 3544385907933662279 {
+        return true;
+    }
+    if magic == 3616443501971590215 {
+        return true;
+    }
+    if magic == 3544407898166217799 {
+        return true;
+    }
+    if magic == 3616465492204145735 {
+        return true;
+    }
+    false
+}
+
+// The kind that a magic names. Only `parse_w4a8_header` calls it, after
+// `is_w4a8_magic`, so the last line is reached by "GLIM4D02" alone.
+#[inline(always)]
+#[total]
+fn w4a8_kind_of(magic: u64) -> W4A8Kind
+    ensures { result ≡ specs.w4a8_kind magic }
+{
+    if magic == 3544385907933662279 {
+        return W4A8Kind::TargetHybrid;
+    }
+    if magic == 3616443501971590215 {
+        return W4A8Kind::TargetDense;
+    }
+    if magic == 3544407898166217799 {
+        return W4A8Kind::DraftHybrid;
+    }
+    W4A8Kind::DraftDense
+}
+
+// Whether a table of contents of `json_len` bytes is allowed: not empty, at
+// most 2 MiB, and wholly inside the file after the 16 bytes of the header.
+#[inline(always)]
+#[total]
+fn w4a8_toc_fits(json_len: u64, file_len: u64) -> bool
+    ensures { result ≡ specs.w4a8_toc_fits json_len file_len }
+{
+    if json_len == 0 {
+        return false;
+    }
+    if json_len > 2097152 {
+        return false;
+    }
+    if file_len < 16 {
+        return false;
+    }
+    if json_len > file_len - 16 {
+        return false;
+    }
+    true
+}
+
+/// Reads the 16 bytes of a W4A8 container header from the start of a file of
+/// `file_len` bytes: one of the four magics, and the length of the JSON
+/// table of contents. The tensor data starts right after that table.
+#[total]
+pub fn parse_w4a8_header(buf: &[u8], file_len: u64) -> Option<W4A8Header>
+    ensures spec { result ≡ specs.parse_w4a8_spec buf.now file_len }
+    ensures sound {
+        (header : _) → result ≡ Some header →
+          (0 < header.json_len) × (header.json_len ≤ 2097152)
+          × (header.data_offset ≡ 16 + header.json_len) × (header.data_offset ≤ file_len)
+    }
+{
+    if buf.len() < 16 {
+        return None;
+    }
+    let magic = le_u64_at(buf, 0);
+    if !is_w4a8_magic(magic) {
+        return None;
+    }
+    let json_len = le_u64_at(buf, 8);
+    if !w4a8_toc_fits(json_len, file_len) {
+        return None;
+    }
+    let kind = w4a8_kind_of(magic);
+    let data_offset = 16 + json_len;
+    Some(W4A8Header { kind: kind, json_len: json_len, data_offset: data_offset })
+}
+
+/// Whether an entry of the table of contents, `nbytes` bytes at `rel_off`
+/// after `data_offset`, ends within a file of `file_len` bytes.
+#[total]
+pub fn validate_toc_entry(data_offset: u64, rel_off: u64, nbytes: u64, file_len: u64) -> bool
+    ensures value { result ≡ specs.span_fits data_offset rel_off nbytes file_len }
+    ensures inside { result ≡ true → data_offset + rel_off + nbytes ≤ file_len }
+    ensures outside { result ≡ false → file_len < data_offset + rel_off + nbytes }
+{
+    span_fits(data_offset, rel_off, nbytes, file_len)
+}

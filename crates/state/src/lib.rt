@@ -1,0 +1,363 @@
+#![targets("x86_64-linux")]
+
+//! Inference state: where a token's keys and values live, how a prompt is
+//! cut into chunks, and how a speculative draft is checked and committed.
+//! Every function is total, and every index, sum and product is proved in
+//! range, so nothing is tested twice at run time.
+//!
+//! The shape of the crate: each function that multiplies or indexes is a few
+//! lines with its own contract (`kv_row`, `kv_scale`, `agreeing_prefix`), and
+//! each public function is tests with a `return` for each way out, then calls
+//! of those.
+
+ghost { from native.List use get_elem? as item_at };
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// The shape of a key-value cache: `max_ctx` positions for the layers that
+/// keep everything, and a ring of `swa_win + ring_pad` positions for the
+/// layers that keep a sliding window.
+#[derive(Copy, Clone)]
+pub struct KvGeometry {
+    pub max_ctx: usize,
+    pub swa_win: usize,
+    pub ring_pad: usize,
+}
+
+/// How far decoding has got: `committed_len` tokens are final, out of at most
+/// `max_ctx`.
+#[derive(Copy, Clone)]
+pub struct SpecState {
+    pub committed_len: usize,
+    pub max_ctx: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Key-value geometry
+// ---------------------------------------------------------------------------
+
+/// The slot of a position in a ring of `ring_len` slots.
+#[inline(always)]
+#[total]
+pub fn swa_ring_slot(position: usize, ring_len: usize) -> usize
+    requires { 0 < ring_len }
+    ensures value { result ≡ position % ring_len }
+    ensures bound { result < ring_len }
+{
+    position % ring_len
+}
+
+/// How many of the `left` tokens that remain to take next, when `off` tokens
+/// are already in the window. A chunk is 128 tokens, or 64 when 128 would run
+/// past the 64 slots of padding after the window, or all that is left when
+/// that is less than 64.
+#[total]
+pub fn prefill_chunk_size(off: usize, left: usize, swa_win: usize) -> usize
+    requires nonempty { 0 < left }
+    requires window { 64 ≤ swa_win }
+    ensures value { result ≡ specs.prefill_chunk_spec off left swa_win }
+    ensures nonzero { 1 ≤ result }
+    ensures within { result ≤ left }
+    ensures capped { result ≤ 128 }
+    ensures ring_safe { result ≡ 128 → off + 128 ≤ swa_win + 64 }
+{
+    if left < 64 {
+        return left;
+    }
+    if left < 128 {
+        return 64;
+    }
+    if off > swa_win - 64 {
+        return 64;
+    }
+    128
+}
+
+// The row of a position of a layer, in a table of n_layers * max_ctx rows.
+// The product is at most that of the table, which `fits` says is a usize.
+#[inline(always)]
+#[total]
+fn kv_row(layer: usize, position: usize, n_layers: usize, max_ctx: usize) -> usize
+    requires layer_inside { layer < n_layers }
+    requires position_inside { position < max_ctx }
+    requires fits { n_layers * max_ctx < 2 ^ usize_bits }
+    ensures value { result ≡ layer * max_ctx + position }
+    ensures bound { result < n_layers * max_ctx }
+{
+    layer * max_ctx + position
+}
+
+// Where a row starts, in a table of rows * stride elements. The whole row is
+// inside the table.
+#[inline(always)]
+#[total]
+fn kv_scale(row: usize, rows: usize, stride: usize) -> usize
+    requires inside { row < rows }
+    requires fits { rows * stride < 2 ^ usize_bits }
+    ensures value { result ≡ row * stride }
+    ensures bound { result + stride ≤ rows * stride }
+{
+    row * stride
+}
+
+/// Where the `stride` elements of a position of a layer start, in a table of
+/// `n_layers * max_ctx * stride` elements. None if the layer or the position
+/// is outside, or the size of the table is not a usize.
+#[total]
+pub fn kv_slot_offset(layer: usize, position: usize, n_layers: usize, max_ctx: usize, stride: usize) -> Option<usize>
+    ensures spec { result ≡ specs.kv_slot_spec (2 ^ usize_bits) layer position n_layers max_ctx stride }
+    ensures inside {
+        (slot : ℕ) → result ≡ Some slot →
+          (layer < n_layers) × (position < max_ctx)
+          × (slot ≡ (layer * max_ctx + position) * stride)
+          × (slot + stride ≤ n_layers * max_ctx * stride)
+    }
+{
+    if layer >= n_layers {
+        return None;
+    }
+    if position >= max_ctx {
+        return None;
+    }
+    let Some(rows) = n_layers.checked_mul(max_ctx) else {
+        return None
+    };
+    let Some(_elements) = rows.checked_mul(stride) else {
+        return None
+    };
+    let row = kv_row(layer, position, n_layers, max_ctx);
+    Some(kv_scale(row, rows, stride))
+}
+
+/// The packed bytes of one position's keys (or values): `kv_heads` heads of
+/// `head_dim` elements at 16 bits (FP16), 8 (Q8) or 4 (Q4_1), rounded up to a
+/// whole byte. This is the payload alone: block scales and zero points are
+/// stored apart. None for another width, or if the size in bits is no usize.
+#[total]
+pub fn kv_quant_row_bytes(head_dim: usize, kv_heads: usize, bits: usize) -> Option<usize>
+    ensures spec { result ≡ specs.kv_quant_row_spec (2 ^ usize_bits) head_dim kv_heads bits }
+    ensures tight {
+        (bytes : ℕ) → result ≡ Some bytes →
+          (head_dim * kv_heads * bits ≤ bytes * 8) × (bytes * 8 < head_dim * kv_heads * bits + 8)
+    }
+{
+    if bits != 16 && bits != 8 && bits != 4 {
+        return None;
+    }
+    let Some(elements) = head_dim.checked_mul(kv_heads) else {
+        return None
+    };
+    let Some(total) = elements.checked_mul(bits) else {
+        return None
+    };
+    if total % 8 == 0 {
+        return Some(total / 8);
+    }
+    Some(total / 8 + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Recurrent state of Gated DeltaNet layers
+// ---------------------------------------------------------------------------
+
+/// Where the live recurrent state of a Gated DeltaNet layer starts, in a
+/// buffer of `2 * n_gdn_layers` states: the live ones first, then a rollback
+/// snapshot of each. The snapshot is `n_gdn_layers * state_bytes` further on
+/// (`gdn_snapshot_offset`), and both are proved to lie inside the buffer and
+/// apart. None if the layer is outside, a state is empty, or the size of the
+/// buffer is no usize.
+#[total]
+pub fn gdn_state_offset(layer: usize, n_gdn_layers: usize, state_bytes: usize) -> Option<usize>
+    ensures spec { result ≡ specs.gdn_state_spec (2 ^ usize_bits) layer n_gdn_layers state_bytes }
+    ensures inside {
+        (offset : ℕ) → result ≡ Some offset →
+          (layer < n_gdn_layers)
+          × (offset ≡ layer * state_bytes)
+          × (offset + state_bytes ≤ n_gdn_layers * state_bytes)
+          × (offset < n_gdn_layers * state_bytes)
+          × (n_gdn_layers * state_bytes + offset + state_bytes ≤ 2 * (n_gdn_layers * state_bytes))
+    }
+{
+    if layer >= n_gdn_layers {
+        return None;
+    }
+    if state_bytes == 0 {
+        return None;
+    }
+    let Some(live) = n_gdn_layers.checked_mul(state_bytes) else {
+        return None
+    };
+    let Some(_buffer) = live.checked_mul(2) else {
+        return None
+    };
+    Some(kv_scale(layer, n_gdn_layers, state_bytes))
+}
+
+/// Where the rollback snapshot of that layer starts: past every live state,
+/// and whole inside the buffer.
+#[total]
+pub fn gdn_snapshot_offset(layer: usize, n_gdn_layers: usize, state_bytes: usize) -> Option<usize>
+    ensures inside {
+        (offset : ℕ) → result ≡ Some offset →
+          (offset ≡ n_gdn_layers * state_bytes + layer * state_bytes)
+          × (n_gdn_layers * state_bytes ≤ offset)
+          × (offset + state_bytes ≤ 2 * (n_gdn_layers * state_bytes))
+    }
+{
+    let Some(live) = gdn_state_offset(layer, n_gdn_layers, state_bytes) else {
+        return None
+    };
+    let Some(half) = n_gdn_layers.checked_mul(state_bytes) else {
+        return None
+    };
+    half.checked_add(live)
+}
+
+// ---------------------------------------------------------------------------
+// Speculative decoding
+// ---------------------------------------------------------------------------
+
+// The smaller of two lengths.
+#[inline(always)]
+#[total]
+fn shorter(a: usize, b: usize) -> usize
+    ensures { result ≡ min a b }
+{
+    if a < b {
+        return a;
+    }
+    b
+}
+
+// How many of the first `cap` tokens of a draft are the target's. Both
+// slices have at least `cap` tokens, so no index is tested at run time.
+#[inline(always)]
+#[total]
+fn agreeing_prefix(draft: &[u32], target_argmax: &[u32], cap: usize) -> usize
+    requires in_draft { cap ≤ length draft.now }
+    requires in_target { cap ≤ length target_argmax.now }
+    ensures within { result ≤ cap }
+    ensures pointwise { (j : ℕ) → j < result → item_at draft.now j ≡ item_at target_argmax.now j }
+    ensures maximal { result < cap → item_at draft.now result ≢ item_at target_argmax.now result }
+{
+    let mut k = 0;
+    'scan: while k < cap {
+        if draft[k] != target_argmax[k] {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// How many tokens of a draft to accept: the length of the longest prefix
+/// on which the draft is what the target model picks.
+#[total]
+pub fn verify_draft_prefix(draft: &[u32], target_argmax: &[u32]) -> usize
+    ensures within_draft { result ≤ length draft.now }
+    ensures within_target { result ≤ length target_argmax.now }
+    ensures pointwise { (j : ℕ) → j < result → item_at draft.now j ≡ item_at target_argmax.now j }
+    ensures maximal {
+        result < length draft.now → result < length target_argmax.now →
+          item_at draft.now result ≢ item_at target_argmax.now result
+    }
+{
+    let cap = shorter(draft.len(), target_argmax.len());
+    agreeing_prefix(draft, target_argmax, cap)
+}
+
+// The token that the target model adds after the accepted ones.
+#[inline(always)]
+#[total]
+fn bonus_count(bonus_token: bool) -> usize
+    ensures { result ≡ specs.bonus bonus_token }
+{
+    if bonus_token {
+        return 1;
+    }
+    0
+}
+
+/// Commits `accepted` tokens of a draft, and one more if `bonus_token`, and
+/// rolls back the rest: after it, the key-value cache is valid up to the new
+/// `committed_len` and no further. None, with nothing changed, if that would
+/// pass `max_ctx`.
+#[total]
+pub fn apply_commit_rollback(st: SpecState, accepted: usize, bonus_token: bool) -> Option<SpecState>
+    ensures spec { result ≡ specs.commit_spec st accepted bonus_token }
+    ensures sound {
+        (next : _) → result ≡ Some next →
+          (next.max_ctx ≡ st.max_ctx)
+          × (next.committed_len ≡ st.committed_len + accepted + specs.bonus bonus_token)
+          × (next.committed_len ≤ st.max_ctx)
+          × (specs.valid_kv_len next ≡ next.committed_len)
+    }
+{
+    if st.committed_len > st.max_ctx {
+        return None;
+    }
+    let room = st.max_ctx - st.committed_len;
+    if accepted > room {
+        return None;
+    }
+    let extra = bonus_count(bonus_token);
+    if extra > room - accepted {
+        return None;
+    }
+    let committed = st.committed_len + accepted + extra;
+    Some(SpecState { committed_len: committed, max_ctx: st.max_ctx })
+}
+
+/// Settles one round of speculative decoding. `history` is every token so
+/// far, the last of which the model has not been fed; `draft` is what was
+/// guessed to come next; `picks` is what the target model picks after the
+/// history and after each token of the draft, from one batched pass. Adds the
+/// accepted tokens and the one that the model picks after them to the
+/// history, and gives how many were accepted.
+///
+/// `lossless` and `continues` are the guarantee. For every model, given as
+/// its greedy pick `next` after a list of tokens: if the picks are what it
+/// picks one token at a time (that premise is about floating-point kernels,
+/// and it is tested, not proved), then the history is exactly what ordinary
+/// greedy decoding gives, however good or bad the draft. `continues` says it
+/// of a whole run, `start` being the prompt: it holds before the first round
+/// with n = 0, and each round keeps it.
+pub fn settle_round(history: &mut Vec<u32>, draft: &[u32], picks: &[u32]) -> usize
+    ensures within { result ≤ length draft.now }
+    ensures appends { history.new ≡ history.old ++ take (result + 1) picks.now }
+    ensures lossless {
+        (next : List ℕ → ℕ) → picks.now ≡ specs.rows_after next history.old draft.now →
+          history.new ≡ history.old ++ specs.greedy_after next history.old (result + 1)
+    }
+    ensures continues {
+        (next : List ℕ → ℕ) (start : List ℕ) (n : ℕ) →
+          history.old ≡ start ++ specs.greedy_after next start n →
+          picks.now ≡ specs.rows_after next history.old draft.now →
+          history.new ≡ start ++ specs.greedy_after next start (n + result + 1)
+    }
+{
+    let accepted = verify_draft_prefix(draft, picks);
+    let mut kept = 0;
+    'keep: while kept <= accepted && kept < picks.len() {
+        history.push(picks[kept]);
+        kept += 1;
+    }
+    accepted
+}
+
+/// The width of the window of suffix tokens to score: what was asked for,
+/// or all of the scratch space if that is less.
+#[inline(always)]
+#[total]
+pub fn suffix_window_width(requested: usize, max_scratch: usize) -> usize
+    ensures value { result ≡ min requested max_scratch }
+    ensures bound { result ≤ max_scratch }
+    ensures within { result ≤ requested }
+{
+    if requested > max_scratch {
+        return max_scratch;
+    }
+    requested
+}

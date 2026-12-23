@@ -1,0 +1,5030 @@
+{
+  "target": "sm_80",
+  "address_bits": 64,
+  "modules": {
+    "sm86_w4a8_imma.ptx": {
+      "quantize_act_int8": [
+        {
+          "name": "x_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "K",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 8
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "scale_f16_out",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "group_x_sum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
+      ],
+      "w4a8_gemv": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "w4a8_gemv_split": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "lm_head_one": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "ids",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "softcap",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        },
+        {
+          "name": "logits",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 80
+        }
+      ],
+      "w4a8_swiglu_one": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "ff",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "dst",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "sc",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "total",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "w4a8_swiglu16": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "weights",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "metadata",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "width",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "ff",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "dst",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "dst_scale",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "dst_sum",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "w4a8_imma": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "w4a8_imma_4096": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "w4a8_imma_split": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "w4a8_persistent64_split": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        }
+      ],
+      "lm_head_block": [
+        {
+          "name": "codes",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sums",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "packed",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "so",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "ids",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "softcap",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "logits",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        }
+      ],
+      "lm_head_reduce": [
+        {
+          "name": "ws_vals",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "ws_ids",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "n_chunks",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "out_argmax",
+          "type": "int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        }
+      ],
+      "reduce_splitk": [
+        {
+          "name": "partials",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        }
+      ],
+      "w4a8_prefill64": [
+        {
+          "name": "a_q",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "a_scale_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "a_group_sum",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "b_packed_u4",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "b_so_u32",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "c_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "N",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "K",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 56
+        }
+      ],
+      "w4a8_prefill128": [
+        {
+          "name": "a_q",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "a_scale_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "a_group_sum",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "b_packed_u4",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "b_so_u32",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "c_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "N",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "K",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 56
+        }
+      ],
+      "draft_top16": [
+        {
+          "name": "a_q",
+          "type": "const int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "a_scale_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "a_group_sum",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "b_packed_u4",
+          "type": "const uint4*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "b_so_u32",
+          "type": "const uint32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "N",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "K",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "out_vals",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "out_ids",
+          "type": "int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "draft_top16_reduce": [
+        {
+          "name": "in_vals",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "in_ids",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "n_chunks",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "cand_ids",
+          "type": "int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "cand_unary",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
+      ]
+    },
+    "sm86_dense_gqa.ptx": {
+      "qk_norm_rope_kv_store": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "qw",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "kw",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "q",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "k",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "v",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "heads",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 56
+        },
+        {
+          "name": "kv",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 60
+        },
+        {
+          "name": "mode",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "window",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 68
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 72
+        },
+        {
+          "name": "theta",
+          "type": "double",
+          "ptx": ".f64",
+          "bytes": 8,
+          "offset": 80
+        },
+        {
+          "name": "hybrid",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 88
+        },
+        {
+          "name": "valid",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 96
+        },
+        {
+          "name": "rotation",
+          "type": "float2*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 104
+        }
+      ],
+      "direct_attention_quant": [
+        {
+          "name": "q_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "k_cache_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "v_cache_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "k_noise_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "v_noise_f16",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "positions",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "nq",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "nkv",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 56
+        },
+        {
+          "name": "max_ctx",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 60
+        },
+        {
+          "name": "scale",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "gates",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        },
+        {
+          "name": "stride",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 80
+        },
+        {
+          "name": "codes",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 88
+        },
+        {
+          "name": "scales",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 96
+        },
+        {
+          "name": "sums",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 104
+        }
+      ],
+      "flashdecode_split": [
+        {
+          "name": "q_f16",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "k_cache",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "v_cache",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "swa_window",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "n_splits",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "fixed_k_per",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "split_workspace",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "kv_flashdecode_split": [
+        {
+          "name": "query",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "keys",
+          "type": "const unsigned char*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "values",
+          "type": "const unsigned char*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "bytes",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "splits",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "flashdecode_gate_quant": [
+        {
+          "name": "split_workspace",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "qkvg_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "n_head_q",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "n_splits",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 20
+        },
+        {
+          "name": "qkvg_stride",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "gate_offset",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "act_q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "act_scale_f16_out",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "act_gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        }
+      ],
+      "kv_pack": [
+        {
+          "name": "src",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "dst",
+          "type": "unsigned char*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "heads",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "bytes",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        }
+      ],
+      "kv_flashdecode": [
+        {
+          "name": "query",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "keys",
+          "type": "const unsigned char*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "values",
+          "type": "const unsigned char*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "heads",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "kv",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "bytes",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "gated",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ]
+    },
+    "sm86_glimmer_fused.ptx": {
+      "embed_lookup": [
+        {
+          "name": "tokens",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "packed",
+          "type": "const uint8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "so",
+          "type": "const half2*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "width",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "vocab",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
+      ],
+      "embed_prenorm_quant": [
+        {
+          "name": "token_ids",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "embed_packed",
+          "type": "const uint8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "embed_so",
+          "type": "const __half2*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "l0_attn_norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "H",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "rms_eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "residual_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "act_q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "act_scale_f16_out",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "act_gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "post_res_quant": [
+        {
+          "name": "sublayer_out_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "post_norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "next_pre_norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "residual_io",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "H",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "post_eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "pre_eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "act_q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "act_scale_f16_out",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "act_gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        },
+        {
+          "name": "tap",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        },
+        {
+          "name": "stride",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 80
+        }
+      ],
+      "res_rms_quant": [
+        {
+          "name": "res_io",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "branch",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "tap_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "tap_offset_h",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "tap_stride_h",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "H",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "sc_out",
+          "type": "uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        },
+        {
+          "name": "gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        }
+      ],
+      "swiglu_quant": [
+        {
+          "name": "gate_up",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 8
+        },
+        {
+          "name": "FF",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 12
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "sc_out",
+          "type": "uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
+      ]
+    },
+    "sm86_dflash2.ptx": {
+      "setup_noise": [
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "mask",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 8
+        },
+        {
+          "name": "tokens",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        }
+      ],
+      "f16_projection": [
+        {
+          "name": "x_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "w_h2",
+          "type": "const __half2*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "y_f32",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "M",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "N",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "K",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        }
+      ],
+      "conv_quant": [
+        {
+          "name": "hidden_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "dyn_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "base_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "total_rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "K_block",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "H",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "group_size",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "sc_out",
+          "type": "uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        }
+      ],
+      "conv_res_quant": [
+        {
+          "name": "sub_out_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "dyn_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "base_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "next_norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "K_block",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "H",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "group_size",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "res_io",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "norm_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        },
+        {
+          "name": "sc_out",
+          "type": "uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        },
+        {
+          "name": "gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 80
+        }
+      ],
+      "draft_norm_quant": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "H",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 20
+        },
+        {
+          "name": "y_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "sc_out",
+          "type": "uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "draft_store": [
+        {
+          "name": "qkv_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "q_norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "k_norm_w",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "positions",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "d_n_valid",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "K_block",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "n_head_q",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "n_head_kv",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "head_dim",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "rms_eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 56
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 60
+        },
+        {
+          "name": "swa_window",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "is_inject",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 68
+        },
+        {
+          "name": "q_out_f16",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 72
+        },
+        {
+          "name": "k_dst_f16",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 80
+        },
+        {
+          "name": "v_dst_f16",
+          "type": "__half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 88
+        }
+      ],
+      "draft_split": [
+        {
+          "name": "q_noise",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "k_cache",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "v_cache",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "k_noise",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "v_noise",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "d_step_args",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "swa_window",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "noise_rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "ws_attn",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        }
+      ],
+      "draft_combine_quant": [
+        {
+          "name": "ws_attn",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "q_out",
+          "type": "int8_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "sc_out",
+          "type": "uint16_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "gsum_out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        }
+      ],
+      "selector_walk": [
+        {
+          "name": "gate_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "pred_codebook",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "succ_codebook",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "cand_ids",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "cand_unary",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "noise_toks",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "K_block",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "draft_tokens_out",
+          "type": "int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "selector_scores",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "advance_greedy": [
+        {
+          "name": "step",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "reply",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "slot",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "ring",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 20
+        }
+      ],
+      "verify_greedy": [
+        {
+          "name": "predictions",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "tokens",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "vocab",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 20
+        },
+        {
+          "name": "reply",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
+      ]
+    },
+    "sm86_hybrid_gdn.ptx": {
+      "gdn_ba": [
+        {
+          "name": "codes",
+          "type": "const signed char*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "scales",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "weights",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "ba",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        }
+      ],
+      "gdn_conv": [
+        {
+          "name": "x",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "weights",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "history",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        }
+      ],
+      "gdn_delta": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "ba",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "log_a",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "bias",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "norm",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "state",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "gdn_filter": [
+        {
+          "name": "x",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "weights",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "state",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "journal",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        }
+      ],
+      "gdn_verify": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "ba",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "log_a",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "bias",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "state",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "journal",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 56
+        }
+      ],
+      "gdn_gate": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "norm",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        }
+      ],
+      "gdn_commit": [
+        {
+          "name": "state",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "journal",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "reply",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "rows",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        }
+      ],
+      "gdn_checkpoint": [
+        {
+          "name": "src",
+          "type": "const unsigned int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "dst",
+          "type": "unsigned int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        }
+      ],
+      "hybrid_rope": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "qw",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "kw",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "query",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "keys",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "values",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "hybrid_qsa": [
+        {
+          "name": "query",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "keys",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "values",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "selected",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "blocks",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        }
+      ],
+      "hc_residual": [
+        {
+          "name": "residual",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "branch",
+          "type": "const __nv_bfloat16*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "gate",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "width",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        }
+      ],
+      "qsa_rank": [
+        {
+          "name": "queries",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "block_keys",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "heads",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "dim",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 20
+        },
+        {
+          "name": "scores",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        }
+      ],
+      "qsa_select": [
+        {
+          "name": "scores",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "count",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 8
+        },
+        {
+          "name": "budget",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 12
+        },
+        {
+          "name": "selected",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        }
+      ],
+      "hc_normalize": [
+        {
+          "name": "residual",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "weight",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "normalized",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        }
+      ],
+      "hc_project": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "down",
+          "type": "const __nv_bfloat16*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "inject",
+          "type": "const __nv_bfloat16*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "streams",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "rank",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "low",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "gates",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        }
+      ],
+      "hc_mix": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "low",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "up",
+          "type": "const __nv_bfloat16*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "streams",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 24
+        },
+        {
+          "name": "rank",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 28
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
+      ]
+    }
+  },
+  "inline": {
+    "vec_add_f32": [
+      {
+        "name": "x",
+        "type": "const float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 0
+      },
+      {
+        "name": "y",
+        "type": "const float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 8
+      },
+      {
+        "name": "dst",
+        "type": "float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 16
+      },
+      {
+        "name": "n",
+        "type": "unsigned int",
+        "ptx": ".u32",
+        "bytes": 4,
+        "offset": 24
+      }
+    ],
+    "argmax_f32": [
+      {
+        "name": "x",
+        "type": "const float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 0
+      },
+      {
+        "name": "ids",
+        "type": "unsigned int*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 8
+      },
+      {
+        "name": "cols",
+        "type": "unsigned int",
+        "ptx": ".u32",
+        "bytes": 4,
+        "offset": 16
+      }
+    ],
+    "rmsnorm_f32": [
+      {
+        "name": "x",
+        "type": "const float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 0
+      },
+      {
+        "name": "weight",
+        "type": "const float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 8
+      },
+      {
+        "name": "dst",
+        "type": "float*",
+        "ptx": ".u64",
+        "bytes": 8,
+        "offset": 16
+      },
+      {
+        "name": "cols",
+        "type": "unsigned int",
+        "ptx": ".u32",
+        "bytes": 4,
+        "offset": 24
+      },
+      {
+        "name": "eps",
+        "type": "float",
+        "ptx": ".f32",
+        "bytes": 4,
+        "offset": 28
+      }
+    ]
+  },
+  "resources": {
+    "sm_80": {
+      "sm86_w4a8_imma.ptx": {
+        "quantize_act_int8": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv": {
+          "registers": 63,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv_split": {
+          "registers": 62,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu16": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_4096": {
+          "registers": 60,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_split": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_persistent64_split": {
+          "registers": 173,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_block": {
+          "registers": 72,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_reduce": {
+          "registers": 25,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "reduce_splitk": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill64": {
+          "registers": 126,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill128": {
+          "registers": 134,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16": {
+          "registers": 116,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16_reduce": {
+          "registers": 42,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dense_gqa.ptx": {
+        "qk_norm_rope_kv_store": {
+          "registers": 38,
+          "stack_bytes": 40,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "direct_attention_quant": {
+          "registers": 54,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_gate_quant": {
+          "registers": 38,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_pack": {
+          "registers": 17,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_glimmer_fused.ptx": {
+        "embed_lookup": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "embed_prenorm_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "post_res_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "res_rms_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "swiglu_quant": {
+          "registers": 20,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dflash2.ptx": {
+        "setup_noise": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "f16_projection": {
+          "registers": 52,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_quant": {
+          "registers": 46,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_res_quant": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_norm_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_store": {
+          "registers": 24,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_split": {
+          "registers": 106,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_combine_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_walk": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "advance_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_hybrid_gdn.ptx": {
+        "gdn_ba": {
+          "registers": 31,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_conv": {
+          "registers": 26,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_delta": {
+          "registers": 28,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_filter": {
+          "registers": 36,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_verify": {
+          "registers": 165,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_gate": {
+          "registers": 28,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_commit": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_checkpoint": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_rope": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_qsa": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_residual": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_rank": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_select": {
+          "registers": 31,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_normalize": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_project": {
+          "registers": 29,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_mix": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "inline": {
+        "vec_add_f32": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "argmax_f32": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "rmsnorm_f32": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      }
+    },
+    "sm_86": {
+      "sm86_w4a8_imma.ptx": {
+        "quantize_act_int8": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv": {
+          "registers": 63,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv_split": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu16": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_4096": {
+          "registers": 60,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_split": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_persistent64_split": {
+          "registers": 168,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_block": {
+          "registers": 67,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_reduce": {
+          "registers": 24,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "reduce_splitk": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill64": {
+          "registers": 132,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill128": {
+          "registers": 131,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16": {
+          "registers": 116,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16_reduce": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dense_gqa.ptx": {
+        "qk_norm_rope_kv_store": {
+          "registers": 38,
+          "stack_bytes": 40,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "direct_attention_quant": {
+          "registers": 54,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_gate_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_pack": {
+          "registers": 18,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_glimmer_fused.ptx": {
+        "embed_lookup": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "embed_prenorm_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "post_res_quant": {
+          "registers": 46,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "res_rms_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "swiglu_quant": {
+          "registers": 20,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dflash2.ptx": {
+        "setup_noise": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "f16_projection": {
+          "registers": 44,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_quant": {
+          "registers": 44,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_res_quant": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_norm_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_store": {
+          "registers": 23,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_split": {
+          "registers": 106,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_combine_quant": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_walk": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "advance_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_hybrid_gdn.ptx": {
+        "gdn_ba": {
+          "registers": 33,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_conv": {
+          "registers": 25,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_delta": {
+          "registers": 28,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_filter": {
+          "registers": 36,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_verify": {
+          "registers": 166,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_gate": {
+          "registers": 27,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_commit": {
+          "registers": 35,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_checkpoint": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_rope": {
+          "registers": 34,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_qsa": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_residual": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_rank": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_select": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_normalize": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_project": {
+          "registers": 37,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_mix": {
+          "registers": 38,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "inline": {
+        "vec_add_f32": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "argmax_f32": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "rmsnorm_f32": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      }
+    },
+    "sm_89": {
+      "sm86_w4a8_imma.ptx": {
+        "quantize_act_int8": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv": {
+          "registers": 63,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv_split": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu16": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_4096": {
+          "registers": 60,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_split": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_persistent64_split": {
+          "registers": 168,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_block": {
+          "registers": 67,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_reduce": {
+          "registers": 24,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "reduce_splitk": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill64": {
+          "registers": 132,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill128": {
+          "registers": 131,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16": {
+          "registers": 116,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16_reduce": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dense_gqa.ptx": {
+        "qk_norm_rope_kv_store": {
+          "registers": 38,
+          "stack_bytes": 40,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "direct_attention_quant": {
+          "registers": 54,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_gate_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_pack": {
+          "registers": 18,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_glimmer_fused.ptx": {
+        "embed_lookup": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "embed_prenorm_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "post_res_quant": {
+          "registers": 46,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "res_rms_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "swiglu_quant": {
+          "registers": 20,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dflash2.ptx": {
+        "setup_noise": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "f16_projection": {
+          "registers": 44,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_quant": {
+          "registers": 44,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_res_quant": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_norm_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_store": {
+          "registers": 23,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_split": {
+          "registers": 106,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_combine_quant": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_walk": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "advance_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_hybrid_gdn.ptx": {
+        "gdn_ba": {
+          "registers": 33,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_conv": {
+          "registers": 25,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_delta": {
+          "registers": 28,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_filter": {
+          "registers": 36,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_verify": {
+          "registers": 166,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_gate": {
+          "registers": 27,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_commit": {
+          "registers": 35,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_checkpoint": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_rope": {
+          "registers": 34,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_qsa": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_residual": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_rank": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_select": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_normalize": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_project": {
+          "registers": 37,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_mix": {
+          "registers": 38,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "inline": {
+        "vec_add_f32": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "argmax_f32": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "rmsnorm_f32": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      }
+    },
+    "sm_90": {
+      "sm86_w4a8_imma.ptx": {
+        "quantize_act_int8": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv_split": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu16": {
+          "registers": 60,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_4096": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_split": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_persistent64_split": {
+          "registers": 174,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_block": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_reduce": {
+          "registers": 23,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "reduce_splitk": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill64": {
+          "registers": 132,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill128": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16": {
+          "registers": 100,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16_reduce": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dense_gqa.ptx": {
+        "qk_norm_rope_kv_store": {
+          "registers": 37,
+          "stack_bytes": 40,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "direct_attention_quant": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_gate_quant": {
+          "registers": 37,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_pack": {
+          "registers": 20,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_glimmer_fused.ptx": {
+        "embed_lookup": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "embed_prenorm_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "post_res_quant": {
+          "registers": 46,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "res_rms_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "swiglu_quant": {
+          "registers": 21,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dflash2.ptx": {
+        "setup_noise": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "f16_projection": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_res_quant": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_norm_quant": {
+          "registers": 34,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_store": {
+          "registers": 25,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_split": {
+          "registers": 110,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_combine_quant": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_walk": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "advance_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_greedy": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_hybrid_gdn.ptx": {
+        "gdn_ba": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_conv": {
+          "registers": 26,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_delta": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_filter": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_verify": {
+          "registers": 167,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_gate": {
+          "registers": 26,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_commit": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_checkpoint": {
+          "registers": 10,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_rope": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_qsa": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_residual": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_rank": {
+          "registers": 28,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_select": {
+          "registers": 31,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_normalize": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_project": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_mix": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "inline": {
+        "vec_add_f32": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "argmax_f32": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "rmsnorm_f32": {
+          "registers": 21,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      }
+    },
+    "sm_120": {
+      "sm86_w4a8_imma.ptx": {
+        "quantize_act_int8": {
+          "registers": 26,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_gemv_split": {
+          "registers": 62,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu_one": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_swiglu16": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_4096": {
+          "registers": 64,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_imma_split": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_persistent64_split": {
+          "registers": 168,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_block": {
+          "registers": 62,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "lm_head_reduce": {
+          "registers": 23,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "reduce_splitk": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill64": {
+          "registers": 132,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "w4a8_prefill128": {
+          "registers": 130,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16": {
+          "registers": 96,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_top16_reduce": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dense_gqa.ptx": {
+        "qk_norm_rope_kv_store": {
+          "registers": 40,
+          "stack_bytes": 40,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "direct_attention_quant": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode_split": {
+          "registers": 128,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "flashdecode_gate_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_pack": {
+          "registers": 20,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "kv_flashdecode": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_glimmer_fused.ptx": {
+        "embed_lookup": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "embed_prenorm_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "post_res_quant": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "res_rms_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "swiglu_quant": {
+          "registers": 21,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_dflash2.ptx": {
+        "setup_noise": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "f16_projection": {
+          "registers": 52,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_quant": {
+          "registers": 46,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "conv_res_quant": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_norm_quant": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_store": {
+          "registers": 24,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_split": {
+          "registers": 108,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "draft_combine_quant": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_walk": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "advance_greedy": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_greedy": {
+          "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "sm86_hybrid_gdn.ptx": {
+        "gdn_ba": {
+          "registers": 31,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_conv": {
+          "registers": 26,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_delta": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_filter": {
+          "registers": 38,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_verify": {
+          "registers": 168,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_gate": {
+          "registers": 26,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_commit": {
+          "registers": 36,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "gdn_checkpoint": {
+          "registers": 10,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_rope": {
+          "registers": 30,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hybrid_qsa": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_residual": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_rank": {
+          "registers": 28,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "qsa_select": {
+          "registers": 38,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_normalize": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_project": {
+          "registers": 38,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "hc_mix": {
+          "registers": 37,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      },
+      "inline": {
+        "vec_add_f32": {
+          "registers": 12,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "argmax_f32": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "rmsnorm_f32": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        }
+      }
+    }
+  }
+}

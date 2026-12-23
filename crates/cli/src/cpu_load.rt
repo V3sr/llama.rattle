@@ -1,0 +1,569 @@
+//! How the tensors of a GGUF file become a model for the CPU.
+//!
+//! Every model is first read as a `Dense` one. If `cpu_kernels::CpuModel` can run it, it gets the weights, since it is
+//! faster. A tensor that nothing uses is an error: leaving out a bias or an expert would work and be wrong.
+
+use std::collections::HashSet;
+use std::thread;
+
+use cli_core::gguf::{Tensor, kind_name};
+use cli_core::shards::GgufShardSet;
+use cpu_kernels::{CpuLayer, CpuMatrix, CpuModel, CpuModelConfig, CpuModelOptions, QuantType, RopeScaling, quant};
+use ggml_quants::{QuantKind, dequantize_row, quant_kind_of_id, quant_row_bytes};
+use model_registry::{ArchConfig, ArchError, LayerConfig, Mixer, ModelFamily, RopeConfig, RopeLayout, RopeMode};
+
+use crate::cpu_dense::{Activation, Body, Dense, Layer, Matrix, Shape, Turns};
+
+const DEFAULT_CONTEXT: usize = 4096;
+/// More threads than this don't make a drive or a conversion faster.
+const MOST_LOADERS: usize = 8;
+const LARGEST_HALF: f32 = 65504.0;
+/// How far a file's own RoPE factors may be from those of its configuration to count as the same.
+const FACTOR_ERROR: f32 = 1e-3;
+
+pub enum Loaded {
+    Fast(CpuModel, CpuModelConfig),
+    General(Dense),
+}
+
+// ---- Weights
+
+/// The half-precision number nearest to one from 0 to `LARGEST_HALF`.
+pub fn half_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let exponent = (bits >> 23) as i32 - 127;
+    if exponent < -14 {
+        // Halves this small are multiples of 2^-24.
+        return (value * 16777216.0).round_ties_even() as u16;
+    }
+    let half = (((exponent + 15) as u32) << 10) | ((bits & 0x7fffff) >> 13);
+    let rest = bits & 0x1fff;
+    // Carrying into the exponent gives the next half too.
+    (half + (rest > 0x1000 || (rest == 0x1000 && half & 1 == 1)) as u32) as u16
+}
+
+/// Quantizes to Q8_0, whose blocks are a half for the scale and 32 signed bytes.
+fn write_q8_0(row: &[f32], out: &mut [u8]) {
+    for (values, block) in row.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+        let peak = values.iter().fold(0.0f32, |peak, value| peak.max(value.abs()));
+        let nearest = half_bits((peak / 127.0).min(LARGEST_HALF));
+        // A smaller scale would cut off the largest value, by many steps if the scale is one of the smallest halves.
+        let is_small = quant::f16_to_f32(nearest) * 127.0 < peak && nearest < half_bits(LARGEST_HALF);
+        let bits = nearest + is_small as u16;
+        // With the scale that the kernels will read, and not the one before rounding.
+        let scale = quant::f16_to_f32(bits);
+        block[..2].copy_from_slice(&bits.to_le_bytes());
+        for (byte, value) in block[2..].iter_mut().zip(values) {
+            *byte = if scale == 0.0 { 0 } else { (value / scale).round().clamp(-127.0, 127.0) as i8 as u8 };
+        }
+    }
+}
+
+/// Decodes rows of any kind, and has `write` make `width` values of each. The threads share the rows.
+fn convert<T: Copy + Default + Send>(
+    kind: QuantKind,
+    bytes: &[u8],
+    columns: usize,
+    width: usize,
+    write: fn(&[f32], &mut [T]),
+) -> Result<Vec<T>, String> {
+    let stride = quant_row_bytes(kind, columns).filter(|&it| it > 0 && bytes.len() % it == 0);
+    let stride = stride.ok_or_else(|| format!("{columns} columns of {kind:?} aren't whole blocks"))?;
+    let rows = bytes.len() / stride;
+    let mut out = vec![T::default(); rows * width];
+    let loaders = thread::available_parallelism().map_or(1, |it| it.get()).min(MOST_LOADERS);
+    let piece = rows.div_ceil(loaders).max(1);
+    thread::scope(|scope| {
+        let workers: Vec<_> = bytes
+            .chunks(piece * stride)
+            .zip(out.chunks_mut(piece * width))
+            .map(|(bytes, out)| {
+                scope.spawn(move || {
+                    let mut row = vec![0.0; columns];
+                    for (bytes, out) in bytes.chunks_exact(stride).zip(out.chunks_exact_mut(width)) {
+                        dequantize_row(kind, bytes, &mut row).map_err(|error| format!("{error:?}"))?;
+                        write(&row, out);
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().map_err(|_| String::from("a thread stopped"))??;
+        }
+        Ok::<(), String>(())
+    })?;
+    Ok(out)
+}
+
+/// The kernels multiply four formats. Whole and half floats become F32, which loses nothing. The other quants become
+/// Q8_0, whose own error is far below theirs.
+pub fn body(kind: QuantKind, bytes: Vec<u8>, columns: usize) -> Result<Body, String> {
+    Ok(match kind {
+        QuantKind::Q8_0 => Body::Q8_0(bytes),
+        QuantKind::Q4_0 => Body::Q4_0(bytes),
+        QuantKind::Q4_K => Body::Q4_K(bytes),
+        QuantKind::Q6_K => Body::Q6_K(bytes),
+        QuantKind::F32 | QuantKind::F16 | QuantKind::BF16 => Body::F32(decode(kind, &bytes, columns)?),
+        _ if columns % 32 == 0 => Body::Q8_0(convert(kind, &bytes, columns, columns / 32 * 34, write_q8_0)?),
+        _ => Body::F32(decode(kind, &bytes, columns)?),
+    })
+}
+
+fn decode(kind: QuantKind, bytes: &[u8], columns: usize) -> Result<Vec<f32>, String> {
+    convert(kind, bytes, columns, columns, |row, out| out.copy_from_slice(row))
+}
+
+/// Undoes what llama.cpp's converter does to the queries and keys of `llama` files.
+///
+/// It interleaves the two halves of each head's rows, for a RoPE that turns neighbours. Both engines here turn values
+/// half a head apart, as the files of the other architectures expect.
+pub fn split_pairs<T: Copy>(values: &[T], rows: usize, head_dim: usize) -> Vec<T> {
+    let stride = values.len() / rows;
+    let mut out = Vec::with_capacity(values.len());
+    for row in 0..rows {
+        let (head, inside) = (row / head_dim, row % head_dim);
+        let half = head_dim / 2;
+        let from = (head * head_dim + inside % half * 2 + inside / half) * stride;
+        out.extend_from_slice(&values[from..from + stride]);
+    }
+    out
+}
+
+/// Hands out a model's tensors, and knows which ones nobody asked for.
+struct Weights<'a> {
+    set: &'a GgufShardSet,
+    used: HashSet<String>,
+}
+
+impl<'a> Weights<'a> {
+    fn has(&self, name: &str) -> bool {
+        self.set.gguf.tensor(name).is_some()
+    }
+
+    fn find(&mut self, name: &str, shape: &[usize]) -> Result<(&'a Tensor, QuantKind), String> {
+        let Some(tensor) = self.set.gguf.tensor(name) else {
+            return Err(format!("the tensor `{name}` is missing"));
+        };
+        let tail_ones = tensor.shape.len() >= shape.len() && tensor.shape[shape.len()..].iter().all(|&d| d == 1);
+        if !tail_ones || tensor.shape[..shape.len()].iter().zip(shape).any(|(a, b)| *a != *b as u64) {
+            return Err(format!("`{name}` has the shape {:?} and not {shape:?}", tensor.shape));
+        }
+        let Some(kind) = quant_kind_of_id(tensor.kind) else {
+            return Err(format!("`{name}` is {}, which isn't a format for weights", kind_name(tensor.kind)));
+        };
+        self.used.insert(String::from(name));
+        Ok((tensor, kind))
+    }
+
+    fn vector(&mut self, name: &str, size: usize) -> Result<Vec<f32>, String> {
+        let (tensor, kind) = self.find(name, &[size])?;
+        decode(kind, &self.set.read(tensor)?, size).map_err(|error| format!("`{name}`: {error}"))
+    }
+
+    /// Empty if the model has no such tensor.
+    fn optional(&mut self, name: &str, size: usize) -> Result<Vec<f32>, String> {
+        if self.has(name) { self.vector(name, size) } else { Ok(Vec::new()) }
+    }
+
+    fn matrix(&mut self, name: &str, rows: usize, columns: usize) -> Result<Matrix, String> {
+        self.paired_matrix(name, rows, columns, None)
+    }
+
+    fn paired_matrix(&mut self, name: &str, rows: usize, columns: usize, pairs: Option<usize>) -> Result<Matrix, String> {
+        let parts = self.parts(name, &[rows], columns, pairs)?;
+        parts.into_iter().next().ok_or_else(|| format!("`{name}` has no rows"))
+    }
+
+    /// Reads one tensor as several matrices below each other. `pairs` has the head size for those that need
+    /// `split_pairs`.
+    fn parts(&mut self, name: &str, rows: &[usize], columns: usize, pairs: Option<usize>) -> Result<Vec<Matrix>, String> {
+        let all = rows.iter().sum();
+        let (tensor, kind) = self.find(&format!("{name}.weight"), &[columns, all])?;
+        let mut bytes = self.set.read(tensor)?;
+        let mut bias = self.optional(&format!("{name}.bias"), all)?;
+        let stride = bytes.len() / all;
+        let mut out = Vec::new();
+        for &rows in rows {
+            // The last part takes the buffer as it is.
+            let rest = bytes.split_off(rows * stride);
+            let mut bytes = std::mem::replace(&mut bytes, rest);
+            let rest = bias.split_off(rows.min(bias.len()));
+            let mut bias = std::mem::replace(&mut bias, rest);
+            if let Some(head_dim) = pairs {
+                bytes = split_pairs(&bytes, rows, head_dim);
+                bias = split_pairs(&bias, rows, head_dim);
+            }
+            let body = body(kind, bytes, columns).map_err(|error| format!("`{name}.weight`: {error}"))?;
+            out.push(Matrix { body, rows, columns, bias });
+        }
+        Ok(out)
+    }
+}
+
+// ---- The model
+
+fn explain(error: ArchError) -> String {
+    match error {
+        ArchError::MissingKey(key) => format!("`{key}` is missing"),
+        ArchError::BadValue(key) => format!("`{key}` has a value that can't be right"),
+        ArchError::UnknownArchitecture(name) => format!("the architecture `{name}` isn't known"),
+    }
+}
+
+/// How each distinct RoPE of the model turns.
+pub struct Ropes {
+    /// The file's own factors, if it has some: `rope_freqs` of Llama 3.1, or LongRoPE's.
+    factors: Vec<f32>,
+    configs: Vec<RopeConfig>,
+    turns: Vec<Turns>,
+}
+
+impl Ropes {
+    fn read(weights: &mut Weights<'_>, arch: &ArchConfig, context: usize) -> Result<Ropes, String> {
+        let gguf = &weights.set.gguf;
+        let is_long = weights.set.text(&format!("{}.rope.scaling.type", arch.arch)) == Some("longrope");
+        let key = format!("{}.rope.scaling.original_context_length", arch.arch);
+        let original = gguf.integer(&key).unwrap_or(arch.context_length);
+        let (long, short) = ("rope_factors_long.weight", "rope_factors_short.weight");
+        let name = if weights.has(long) || weights.has(short) || is_long {
+            // Only one of them is right for this context.
+            weights.used.extend([String::from(long), String::from(short)]);
+            if context > original { long } else { short }
+        } else {
+            "rope_freqs.weight"
+        };
+        let rotated = arch.layers.first().map_or(0, |it| it.rope.rotated_dims);
+        let factors = if is_long { weights.vector(name, rotated / 2)? } else { weights.optional(name, rotated / 2)? };
+        Ok(Ropes { factors, configs: Vec::new(), turns: Vec::new() })
+    }
+
+    fn index_of(&mut self, rope: RopeConfig) -> Result<usize, String> {
+        if let Some(index) = self.configs.iter().position(|it| *it == rope) {
+            return Ok(index);
+        }
+        let frequencies = if self.factors.is_empty() {
+            rope.inverse_frequencies()
+        } else {
+            rope.inverse_frequencies_with(&self.factors)
+        };
+        let frequencies = frequencies.filter(|it| !it.is_empty()).ok_or("the RoPE's values can't be right")?;
+        self.turns.push(Turns { frequencies, magnitude: rope.magnitude as f32 });
+        self.configs.push(rope);
+        Ok(self.configs.len() - 1)
+    }
+
+    /// What `CpuModel` needs to turn the same way, or `None` if it can't.
+    fn fast(&self) -> Option<(f32, Option<RopeScaling>)> {
+        let [rope] = self.configs[..] else {
+            return None;
+        };
+        if rope.magnitude != 1.0 || rope.rotated_dims != rope.head_dims {
+            return None;
+        }
+        if !self.factors.is_empty() {
+            let ours = rope.inverse_frequencies()?;
+            let is_same = |(ours, file): (&f32, &f32)| (ours - file).abs() <= FACTOR_ERROR * file.abs();
+            if !ours.iter().zip(&self.turns[0].frequencies).all(is_same) {
+                return None;
+            }
+        }
+        let scaling = match rope.mode {
+            RopeMode::Standard => None,
+            // Every pair turns less often than this over a context of one token, so all of them are slowed down.
+            RopeMode::Linear { factor } if factor >= 1.0 => Some(RopeScaling {
+                factor: factor as f32,
+                low_freq_factor: 1e30,
+                high_freq_factor: 2e30,
+                orig_ctx_len: 1,
+            }),
+            RopeMode::Llama3Scaled { factor, low_freq_factor, high_freq_factor, original_context } if factor >= 1.0 => {
+                Some(RopeScaling {
+                    factor: factor as f32,
+                    low_freq_factor: low_freq_factor as f32,
+                    high_freq_factor: high_freq_factor as f32,
+                    orig_ctx_len: original_context,
+                })
+            }
+            _ => return None,
+        };
+        Some((rope.freq_base as f32, scaling))
+    }
+}
+
+/// What the family's graph does in llama.cpp and its file doesn't say.
+struct Habits {
+    embedding_scale: f32,
+    activation: Activation,
+    /// The queries' scale is by the embedding's share of a head, and not by the key's size.
+    scales_by_share: bool,
+    score_cap: Option<f32>,
+    logit_cap: Option<f32>,
+}
+
+fn habits(set: &GgufShardSet, arch: &ArchConfig) -> Result<Habits, String> {
+    let float = |key: &str| set.gguf.float(&format!("{}.{key}", arch.arch)).map(|it| it as f32);
+    let plain = Habits {
+        embedding_scale: 1.0,
+        activation: Activation::Silu,
+        scales_by_share: false,
+        score_cap: None,
+        logit_cap: None,
+    };
+    let gemma = Habits {
+        embedding_scale: (arch.embedding_length as f32).sqrt(),
+        activation: Activation::Gelu,
+        logit_cap: float("final_logit_softcapping").filter(|&it| it != 0.0),
+        ..plain
+    };
+    Ok(match arch.family {
+        ModelFamily::Llama
+        | ModelFamily::Mistral
+        | ModelFamily::Qwen2
+        | ModelFamily::Qwen3
+        | ModelFamily::Phi3
+        | ModelFamily::Phi4 => plain,
+        ModelFamily::Gemma2 => Habits {
+            // The 27B model, which llama.cpp also knows by its layers.
+            scales_by_share: arch.layers.len() == 46,
+            score_cap: Some(float("attn_logit_softcapping").unwrap_or(50.0)),
+            logit_cap: Some(float("final_logit_softcapping").unwrap_or(30.0)),
+            ..gemma
+        },
+        ModelFamily::Gemma3 => Habits { scales_by_share: arch.layers.len() == 62, ..gemma },
+        _ => {
+            return Err(format!(
+                "the CPU engine runs the dense architectures llama, mistral, qwen2, qwen3, phi3, gemma2 and gemma3, and \
+                 `{}` isn't one of them",
+                arch.arch,
+            ));
+        }
+    })
+}
+
+fn read_layer(
+    weights: &mut Weights<'_>,
+    arch: &ArchConfig,
+    index: usize,
+    ropes: &mut Ropes,
+    habits: &Habits,
+) -> Result<Layer, String> {
+    let LayerConfig { mixer, heads, kv_heads, key_length, value_length, ff_length, rope, .. } = arch.layers[index];
+    let window = match mixer {
+        Mixer::Attention => None,
+        Mixer::SlidingAttention => Some(arch.sliding_window),
+        _ => return Err(format!("layer {index} isn't an attention layer")),
+    };
+    if value_length == 0 || ff_length == 0 {
+        return Err(format!("layer {index} has {ff_length} feed-forward values and heads of {value_length}"));
+    }
+    let hidden = arch.embedding_length;
+    let name = |part: &str| format!("blk.{index}.{part}");
+    let norm = |part: &str| format!("blk.{index}.{part}.weight");
+    let share = if habits.scales_by_share { hidden / heads } else { key_length };
+    let shape = Shape {
+        heads,
+        kv_heads,
+        key_dim: key_length,
+        value_dim: value_length,
+        window,
+        score_scale: 1.0 / (share as f32).sqrt(),
+        turns: ropes.index_of(rope)?,
+    };
+
+    let pairs = match rope.layout {
+        RopeLayout::Neighbours if rope.rotated_dims != key_length => {
+            return Err(String::from("RoPE turns neighbours in a part of each head, which isn't supported"));
+        }
+        RopeLayout::Neighbours => Some(key_length),
+        _ => None,
+    };
+    let (q_rows, k_rows, v_rows) = (heads * key_length, kv_heads * key_length, kv_heads * value_length);
+    let (q, k, v) = if weights.has(&norm("attn_qkv")) && pairs.is_none() {
+        let mut parts = weights.parts(&name("attn_qkv"), &[q_rows, k_rows, v_rows], hidden, None)?.into_iter();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(q), Some(k), Some(v)) => (q, k, v),
+            _ => return Err(format!("`{}` isn't three matrices", norm("attn_qkv"))),
+        }
+    } else {
+        let q = weights.paired_matrix(&name("attn_q"), q_rows, hidden, pairs)?;
+        let k = weights.paired_matrix(&name("attn_k"), k_rows, hidden, pairs)?;
+        (q, k, weights.matrix(&name("attn_v"), v_rows, hidden)?)
+    };
+    let (gate, up) = if weights.has(&norm("ffn_gate")) {
+        let gate = weights.matrix(&name("ffn_gate"), ff_length, hidden)?;
+        (gate, weights.matrix(&name("ffn_up"), ff_length, hidden)?)
+    } else {
+        // Phi's files have the gate above the other half.
+        let mut parts = weights.parts(&name("ffn_up"), &[ff_length, ff_length], hidden, None)?.into_iter();
+        match (parts.next(), parts.next()) {
+            (Some(gate), Some(up)) => (gate, up),
+            _ => return Err(format!("`{}` isn't two matrices", norm("ffn_up"))),
+        }
+    };
+    let (q_norm, k_norm) = match arch.family {
+        ModelFamily::Qwen3 | ModelFamily::Gemma3 => {
+            (weights.vector(&norm("attn_q_norm"), key_length)?, weights.vector(&norm("attn_k_norm"), key_length)?)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    let (attn_post_norm, ffn_post_norm) = match arch.family {
+        ModelFamily::Gemma2 | ModelFamily::Gemma3 => {
+            (weights.vector(&norm("post_attention_norm"), hidden)?, weights.vector(&norm("post_ffw_norm"), hidden)?)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    // Old files have the RoPE's frequencies in each layer. llama.cpp skips them too.
+    weights.used.insert(norm("attn_rot_embd"));
+    Ok(Layer {
+        shape,
+        attn_norm: weights.vector(&norm("attn_norm"), hidden)?,
+        q,
+        k,
+        v,
+        o: weights.matrix(&name("attn_output"), hidden, heads * value_length)?,
+        q_norm,
+        k_norm,
+        attn_post_norm,
+        ffn_norm: weights.vector(&norm("ffn_norm"), hidden)?,
+        gate,
+        up,
+        down: weights.matrix(&name("ffn_down"), hidden, ff_length)?,
+        ffn_post_norm,
+    })
+}
+
+fn choose_context(asked: Option<usize>, limit: usize) -> Result<usize, String> {
+    match asked {
+        Some(0) => Ok(limit),
+        None => Ok(DEFAULT_CONTEXT.min(limit)),
+        Some(it) if it <= limit => Ok(it),
+        Some(it) => Err(format!("the model's context holds 1 to {limit} tokens, and not {it}")),
+    }
+}
+
+/// Reads a model whose context holds as many tokens as asked: 0 for all that it was made for.
+pub fn read(set: &GgufShardSet, context: Option<usize>) -> Result<(Dense, Ropes), String> {
+    let arch = ArchConfig::from_metadata(&set.gguf.metadata(&set.head)).map_err(explain)?;
+    let habits = habits(set, &arch)?;
+    if arch.experts.is_some() {
+        return Err(String::from("the CPU engine doesn't run mixtures of experts"));
+    }
+    let context = choose_context(context, arch.context_length)?;
+    // Ministral 3 makes its scores sharper past the context that it was first trained for.
+    let key = |name: &str| format!("{}.{name}", arch.arch);
+    let original = set.gguf.integer(&key("rope.scaling.original_context_length")).unwrap_or(arch.context_length);
+    if set.gguf.float(&key("attention.temperature_scale")).is_some_and(|it| it != 0.0) && context > original {
+        return Err(format!("this model's scores change after {original} tokens, so set `--ctx` to at most that"));
+    }
+
+    let hidden = arch.embedding_length;
+    let vocab = match set.gguf.tensor("token_embd.weight") {
+        Some(it) if it.shape.len() >= 2 && it.shape[1] > 0 => it.shape[1] as usize,
+        _ => return Err(String::from("the tensor `token_embd.weight` is missing or isn't a matrix")),
+    };
+    let mut weights = Weights { set, used: HashSet::new() };
+    let mut ropes = Ropes::read(&mut weights, &arch, context)?;
+    let layers = (0..arch.layers.len())
+        .map(|index| read_layer(&mut weights, &arch, index, &mut ropes, &habits))
+        .collect::<Result<Vec<_>, String>>()?;
+    let embedding = weights.matrix("token_embd", vocab, hidden)?;
+    let norm = weights.vector("output_norm.weight", hidden)?;
+    let output = if weights.has("output.weight") { Some(weights.matrix("output", vocab, hidden)?) } else { None };
+    if let Some(extra) = set.gguf.tensors.iter().find(|it| !weights.used.contains(&it.name)) {
+        return Err(format!("nothing uses the tensor `{}`, so this isn't a model that the engine knows", extra.name));
+    }
+    let model = Dense {
+        embedding,
+        embedding_scale: habits.embedding_scale,
+        layers,
+        turns: ropes.turns.clone(),
+        norm,
+        output,
+        epsilon: arch.rms_epsilon as f32,
+        activation: habits.activation,
+        score_cap: habits.score_cap,
+        logit_cap: habits.logit_cap,
+        context,
+    };
+    Ok((model, ropes))
+}
+
+/// The configuration for `CpuModel`, if it computes the same as `Dense` does for this model.
+fn fast_config(model: &Dense, ropes: &Ropes) -> Option<CpuModelOptions> {
+    let (rope_theta, rope_scaling) = ropes.fast()?;
+    let first = model.layers.first()?;
+    let shape = first.shape;
+    let has_qk_norm = !first.q_norm.is_empty();
+    let is_plain = |layer: &Layer| {
+        let matrices = [&layer.q, &layer.k, &layer.v, &layer.o, &layer.gate, &layer.up, &layer.down];
+        layer.shape == shape
+            && layer.gate.rows == first.gate.rows
+            && layer.q_norm.is_empty() != has_qk_norm
+            && layer.attn_post_norm.is_empty()
+            && layer.ffn_post_norm.is_empty()
+            && matrices.iter().all(|it| it.bias.is_empty())
+    };
+    let is_known = model.layers.iter().all(is_plain)
+        && shape.key_dim == shape.value_dim
+        && shape.window.is_none()
+        && shape.score_scale == 1.0 / (shape.key_dim as f32).sqrt()
+        && model.embedding_scale == 1.0
+        && model.activation == Activation::Silu
+        && model.score_cap.is_none()
+        && model.logit_cap.is_none()
+        && model.output.as_ref().is_none_or(|it| it.bias.is_empty());
+    is_known.then(|| CpuModelOptions {
+        config: CpuModelConfig {
+            n_layers: model.layers.len(),
+            hidden: model.embedding.columns,
+            ff: first.gate.rows,
+            n_heads: shape.heads,
+            n_kv_heads: shape.kv_heads,
+            head_dim: shape.key_dim,
+            vocab: model.embedding.rows,
+            max_ctx: model.context,
+            rms_eps: model.epsilon,
+            rope_theta,
+            has_qk_norm,
+            quant_type: QuantType::Q8_0,
+        },
+        rope_scaling,
+    })
+}
+
+fn to_kernels(matrix: Matrix) -> CpuMatrix {
+    match matrix.body {
+        Body::F32(it) => CpuMatrix::F32(it),
+        Body::Q8_0(it) => CpuMatrix::Typed(QuantType::Q8_0, it),
+        Body::Q4_0(it) => CpuMatrix::Typed(QuantType::Q4_0, it),
+        Body::Q4_K(it) => CpuMatrix::Typed(QuantType::Q4_K, it),
+        Body::Q6_K(it) => CpuMatrix::Typed(QuantType::Q6_K, it),
+    }
+}
+
+fn to_fast(model: Dense, options: CpuModelOptions, threads: usize) -> CpuModel {
+    let layers = model.layers.into_iter().map(|it| CpuLayer {
+        attn_norm: it.attn_norm,
+        q: to_kernels(it.q),
+        k: to_kernels(it.k),
+        v: to_kernels(it.v),
+        o: to_kernels(it.o),
+        q_norm: it.q_norm,
+        k_norm: it.k_norm,
+        ffn_norm: it.ffn_norm,
+        gate: to_kernels(it.gate),
+        up: to_kernels(it.up),
+        down: to_kernels(it.down),
+    });
+    let layers = layers.collect();
+    CpuModel::new_with_options(options, to_kernels(model.embedding), layers, model.norm, model.output.map(to_kernels), threads)
+}
+
+pub fn load(set: &GgufShardSet, context: Option<usize>, threads: usize) -> Result<Loaded, String> {
+    let (model, ropes) = read(set, context)?;
+    Ok(match fast_config(&model, &ropes) {
+        Some(options) => Loaded::Fast(to_fast(model, options, threads), options.config),
+        None => Loaded::General(model),
+    })
+}

@@ -1,0 +1,22 @@
+#![targets("x86_64-linux")]
+
+//! Fast AVX2 and FMA dot products for quantized rows.
+//!
+//! Every kernel is safe Rattle over `core::simd`. The loops carry proofs that each load is in
+//! bounds, so the compiler emits no bounds check. The block layouts and the argument order are
+//! those of `cpu_kernels::quant`.
+
+pub mod super_blocks;
+mod tile;
+mod lanes;
+pub mod q4_avx;
+pub mod q4k_avx;
+pub mod q8_avx;
+pub mod wide;
+
+pub use q4_avx::dot_q4_0_q8_0_fast;
+pub use q4k_avx::{dot_q4_k_q8_k_fast, quantize_row_q8_k};
+pub use q8_avx::{dot_q8_0_q8_0_fast, gemv_4row_q8_0, gemv_8row_q8_0, gemv_q8_0_fast};
+
+#[cfg(test)]
+mod tests;

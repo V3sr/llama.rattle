@@ -1,0 +1,62 @@
+-- Bounds on products, and vectors of 256 bits with the same four bytes throughout.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use Size, joined, lane, size32, size8
+use RattleAssembly.Vector as V
+from native.Nat use mod-eq_of_lt, mul-le-mul
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub product : (limit a b : ℕ) → a ≤ limit → b < 256 → a * b ≤ limit * 255
+product limit a b small is_byte = mul-le-mul {n₂ = limit} {m₂ = 255} small omega
+
+abbrev pub on_lanes : V.OnIntegers → Size → (count a b : ℕ) → ℕ
+on_lanes o size count a b =
+    joined size count λ k. V.on_integers o size (lane size k a) (lane size k b)
+
+abbrev pub spread : ℕ → ℕ
+spread n = joined size32 8 λ _. lane size32 0 n
+
+spread-byte : (g : ℕ → ℕ) (j : ℕ)
+    → ((k : ℕ) → k < 4 → g k < 256)
+    → j < 32
+    → lane size8 j (spread (joined size8 4 g)) ≡ g (j % 4)
+spread-byte g j small is_in =
+    let n = joined size8 4 g in
+    let within_dword : j % 4 < 4 = omega in
+    let first : 4 * 0 + j % 4 ≡ j % 4 = omega in
+    let split : 4 * (j / 4) + j % 4 ≡ j = omega in
+    ap (λ j. lane size8 j (spread n)) (sym split)
+    ∙ sym (lane-lane size8 size32 4 (j % 4) (j / 4) (spread n) refl within_dword)
+    ∙ ap (lane size8 (j % 4))
+        (lane-joined size32 (j / 4) 8 (λ _. lane size32 0 n) omega ∙ mod-eq_of_lt (lane-lt size32 0 n))
+    ∙ lane-lane size8 size32 4 (j % 4) 0 n refl within_dword
+    ∙ ap (λ j. lane size8 j n) first
+    ∙ lane-joined size8 (j % 4) 4 g within_dword
+    ∙ mod-eq_of_lt (small (j % 4) within_dword)
+
+all_fifteen : 0x0f0f_0f0f ≡ joined size8 4 λ _. 15
+unfolding joined
+all_fifteen = refl
+
+all_sixty_three : 0x3f3f_3f3f ≡ joined size8 4 λ _. 63
+unfolding joined
+all_sixty_three = refl
+
+all_thirty_two : 0x2020_2020 ≡ joined size8 4 λ _. 32
+unfolding joined
+all_thirty_two = refl
+
+pub fifteens-byte : (j : ℕ) → j < 32 → lane size8 j (spread 0x0f0f_0f0f) ≡ 15
+fifteens-byte j is_in =
+    ap (λ n. lane size8 j (spread n)) all_fifteen ∙ spread-byte (λ _. 15) j (λ _ _. omega) is_in
+
+pub limit-byte : (j : ℕ) → j < 32 → lane size8 j (spread 0x3f3f_3f3f) ≡ 63
+limit-byte j is_in =
+    ap (λ n. lane size8 j (spread n)) all_sixty_three
+    ∙ spread-byte (λ _. 63) j (λ _ _. omega) is_in
+
+pub offset-byte : (j : ℕ) → j < 32 → lane size8 j (spread 0x2020_2020) ≡ 32
+offset-byte j is_in =
+    ap (λ n. lane size8 j (spread n)) all_thirty_two
+    ∙ spread-byte (λ _. 32) j (λ _ _. omega) is_in

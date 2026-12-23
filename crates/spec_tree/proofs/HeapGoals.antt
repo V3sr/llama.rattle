@@ -1,0 +1,193 @@
+-- The goals of rise, sink, heap_push and heap_pop, from the lemmas in Heap.
+from RattleGenerated.Prelude use ThisTarget
+mod HeapGoals ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, swap_permutes
+from Rattle.spec_tree.crate.needs use
+    tree-heap_pop-returns-clause-largest-goal, tree-heap_pop-returns-clause-same-goal,
+    tree-heap_pop-sink-requires-clause-ordered-goal, tree-heap_push-returns-clause-under-goal,
+    tree-heap_push-rise-requires-clause-ordered-goal, tree-rise-in_bounds-value-goal,
+    tree-rise-loop-at-init-goal, tree-rise-loop-at-preserved-goal,
+    tree-rise-returns-then-len-eq0-clause-same-goal, tree-rise-returns-then-low-high-clause-heap-goal,
+    tree-impl-MaxHeap-peek-returns-clause-largest-goal, tree-larger_child-returns-clause-best-goal, tree-larger_child-returns-then-deref-deref-clause-best-goal, tree-larger_child-returns-then-right-len-clause-best-goal,
+    tree-sink-loop-at-init-goal, tree-sink-loop-at-preserved-goal, tree-sink-returns-clause-heap-goal,
+    tree-sink-returns-then-low-high-clause-heap-goal
+from Rattle.spec_tree.crate.proofs.Heap use
+    heap_top, key_at, pop_perm, pop_sinking, pop_under, push_rising, push_under, rise_done, rise_step,
+    best_child,
+    sink_done, sink_step, swap_under
+from Rattle.spec_tree.specs use all_under, heap, rising, sinking
+from RattleGenerated.Prelude use
+    List, None, Some, [], inl, inr, length, refl, take, ℕ,
+    ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌*◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-eq_default, get_or_of_mem, length-set, lengths, set
+from std.List use Perm
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub tree-rise-returns-then-len-eq0-clause-same {𝓁} : tree-rise-returns-then-len-eq0-clause-same-goal {𝓁}
+tree-rise-returns-then-len-eq0-clause-same known =
+    subst (λ it. Perm it known.args.keys.old) (sym known.end-keys) Perm.rfl
+
+pub tree-rise-loop-at-init {𝓁} : tree-rise-loop-at-init-goal {𝓁}
+tree-rise-loop-at-init known =
+    let last : length known.args.keys.old - 1 ≡ known.at.result = grind in
+    (subst (rising known.args.keys.old) last known.requires.ordered, grind, Perm.rfl, λ top under. under)
+
+pub tree-rise-in_bounds-value {𝓁} : tree-rise-in_bounds-value-goal {𝓁}
+tree-rise-in_bounds-value known = grind only (known.loop-at.invariant.1, known.deref-low.ensures.value)
+
+pub tree-rise-returns-then-low-high-clause-heap {𝓁} : tree-rise-returns-then-low-high-clause-heap-goal {𝓁}
+tree-rise-returns-then-low-high-clause-heap known =
+    let keys = known.loop-at.keys in
+    let low : get_or keys known.loop-at.at 0 ≡ known.element-value.value = key_at keys known.loop-at.at known.element-value.value grind in
+    let high : get_or keys ((known.loop-at.at - 1) / 2) 0 ≡ known.element-value-2.value =
+      key_at keys ((known.loop-at.at - 1) / 2) known.element-value-2.value grind in
+    subst heap (sym known.end-keys)
+      (rise_done keys known.loop-at.at (omega (low, high, known.if-low-high.is)) known.loop-at.invariant.0)
+
+pub tree-rise-loop-at-preserved {𝓁} : tree-rise-loop-at-preserved-goal {𝓁}
+tree-rise-loop-at-preserved known =
+    let keys = known.loop-at.keys in
+    let at = known.loop-at.at in
+    let up = (at - 1) / 2 in
+    let x = known.element-value.value in
+    let y = known.element-value-2.value in
+    let old = known.loop-at.invariant in
+    let at_low : get_elem? keys at ≡ Some x = grind in
+    let at_high : get_elem? keys up ≡ Some y = grind in
+    let new : set (set keys at y) up x ≡ known.borrow-deref_mut-2.new = grind in
+    let place : up ≡ known.up.result = sym known.up.is in
+    let less : up < at = omega (known.loop-at-test.is) in
+    let inside : up < length keys = omega (less, old.1) in
+    (subst (λ i. rising known.borrow-deref_mut-2.new i) place
+       (subst (λ list. rising list up) new
+          (rise_step keys at x y known.loop-at-test.is old.1 (key_at keys at x at_low) (key_at keys up y at_high) known.if-low-high.is old.0)),
+     grind only (ap length new, length-set (set keys at y) up x, length-set keys at y, inside, place),
+     Perm.trans (subst (λ list. Perm list keys) new (swap_permutes keys at up at_low at_high)) old.2,
+     λ top under. subst (all_under top) new
+       (swap_under keys at up x y top (λ e. omega (e, less)) old.1 inside (key_at keys at x at_low) (key_at keys up y at_high)
+          (old.3 top under)))
+
+pub tree-sink-loop-at-init {𝓁} : tree-sink-loop-at-init-goal {𝓁}
+tree-sink-loop-at-init known = (known.requires.ordered, Perm.rfl, λ top under. under)
+
+pub tree-sink-returns-then-low-high-clause-heap {𝓁} : tree-sink-returns-then-low-high-clause-heap-goal {𝓁}
+tree-sink-returns-then-low-high-clause-heap known =
+    let keys = known.loop-at.keys in
+    let at = known.loop-at.at in
+    let child = known.larger_child-child.result in
+    let high : get_or keys at 0 ≡ known.element-value.value = key_at keys at known.element-value.value grind in
+    let low : get_or keys child 0 ≡ known.element-value-2.value = key_at keys child known.element-value-2.value grind in
+    subst heap (sym known.end-keys)
+      (sink_done keys at (λ i under off. omega (known.larger_child-child.ensures.best i under off, low, high, known.if-low-high.is))
+         known.loop-at.invariant.0)
+
+pub tree-sink-returns-clause-heap {𝓁} : tree-sink-returns-clause-heap-goal {𝓁}
+tree-sink-returns-clause-heap known =
+    let keys = known.loop-at.keys in
+    let at = known.loop-at.at in
+    let leaf : length keys / 2 ≤ at = grind in
+    subst heap (sym known.end-keys)
+      (sink_done keys at (λ i under off. nothing keys i at (past at (length keys) i leaf under off))
+         known.loop-at.invariant.0)
+  where
+    nothing : (keys : List ℕ) (i at : ℕ) → length keys ≤ i → get_or keys i 0 ≤ get_or keys at 0
+    nothing keys i at late =
+        let zero_there : get_or keys i 0 ≡ 0 = get_or-eq_default keys 0 late in
+        omega (zero_there)
+    past : (at n i : ℕ) → n / 2 ≤ at → (i - 1) / 2 ≡ at → i ≢ at → n ≤ i
+    past at n i leaf under off =
+        let cases : (n ≤ i) ⊎ (i ≡ at) = omega (leaf, under) in
+        elim cases [ inl late ↦ late | inr same ↦ absurd (off same) ]
+
+pub tree-sink-loop-at-preserved {𝓁} : tree-sink-loop-at-preserved-goal {𝓁}
+tree-sink-loop-at-preserved known =
+    let keys = known.loop-at.keys in
+    let at = known.loop-at.at in
+    let child = known.larger_child-child.result in
+    let x = known.element-value.value in
+    let y = known.element-value-2.value in
+    let old = known.loop-at.invariant in
+    let at_high : get_elem? keys at ≡ Some x = grind in
+    let at_low : get_elem? keys child ≡ Some y = grind in
+    let new : set (set keys at y) child x ≡ known.borrow-deref_mut-2.new = grind in
+    let low : get_or keys child 0 ≡ y = key_at keys child y at_low in
+    let high : get_or keys at 0 ≡ x = key_at keys at x at_high in
+    let down = known.larger_child-child.ensures.below in
+    let inside = known.larger_child-child.ensures.inside in
+    (subst (λ list. sinking list child) new
+       (sink_step keys at child x y inside down.1 down.0 high low known.if-low-high.is
+          (λ i under off. omega (known.larger_child-child.ensures.best i under off, low)) old.0),
+     Perm.trans (subst (λ list. Perm list keys) new (swap_permutes keys at child at_high at_low)) old.1,
+     λ top under. subst (all_under top) new
+       (swap_under keys at child x y top (λ e. omega (e, down.0)) (omega (down.0, inside)) inside high low (old.2 top under)))
+
+pub tree-larger_child-returns-then-right-len-clause-best {𝓁} : tree-larger_child-returns-then-right-len-clause-best-goal {𝓁}
+tree-larger_child-returns-then-right-len-clause-best known =
+    let keys = known.args.keys.now in
+    let none : get_or keys (2 * known.args.at + 2) 0 ≡ 0 = get_or-eq_default keys 0 (grind) in
+    subst (λ c. (i : ℕ) → (i - 1) / 2 ≡ known.args.at → i ≢ known.args.at → get_or keys i 0 ≤ get_or keys c 0) (sym known.left.is)
+      (best_child keys known.args.at (2 * known.args.at + 1) (2 * known.args.at + 2) (inl (refl, refl)) (omega (none)))
+
+pub tree-larger_child-returns-then-deref-deref-clause-best {𝓁} : tree-larger_child-returns-then-deref-deref-clause-best-goal {𝓁}
+tree-larger_child-returns-then-deref-deref-clause-best known =
+    let keys = known.args.keys.now in
+    let on_left : get_or keys known.left.result 0 ≡ known.element-value.value = key_at keys known.left.result known.element-value.value grind in
+    let on_right : get_or keys known.right.result 0 ≡ known.element-value-2.value = key_at keys known.right.result known.element-value-2.value grind in
+    best_child keys known.args.at known.left.result known.right.result (inl (known.left.is, known.right.is))
+      (omega (on_left, on_right, known.if-deref-deref.is))
+
+pub tree-larger_child-returns-clause-best {𝓁} : tree-larger_child-returns-clause-best-goal {𝓁}
+tree-larger_child-returns-clause-best known =
+    let keys = known.args.keys.now in
+    let on_left : get_or keys known.left.result 0 ≡ known.element-value.value = key_at keys known.left.result known.element-value.value grind in
+    let on_right : get_or keys known.right.result 0 ≡ known.element-value-2.value = key_at keys known.right.result known.element-value-2.value grind in
+    best_child keys known.args.at known.right.result known.left.result (inr (known.right.is, known.left.is))
+      (omega (on_left, on_right, known.if-deref-deref.is))
+
+pub tree-heap_push-rise-requires-clause-ordered {𝓁} : tree-heap_push-rise-requires-clause-ordered-goal {𝓁}
+tree-heap_push-rise-requires-clause-ordered known =
+    subst (λ list. rising list (length list - 1)) (sym known.push.ensures.value)
+      (push_rising known.args.keys.old known.args.key known.requires)
+
+pub tree-heap_push-returns-clause-under {𝓁} : tree-heap_push-returns-clause-under-goal {𝓁}
+tree-heap_push-returns-clause-under known top under small =
+    known.rise.ensures.under top
+      (subst (all_under top) (sym known.push.ensures.value) (push_under known.args.keys.old known.args.key top under small))
+
+pub tree-heap_pop-sink-requires-clause-ordered {𝓁} : tree-heap_pop-sink-requires-clause-ordered-goal {𝓁}
+tree-heap_pop-sink-requires-clause-ordered known =
+    let keys = known.args.keys.old in
+    let n = known.len-n.result - 1 in
+    let cut : take n (set keys 0 known.element-value-2.value) ≡ known.borrow-pop.new = grind in
+    subst (λ list. sinking list 0) cut (pop_sinking keys n known.element-value-2.value grind known.requires grind)
+
+pub tree-heap_pop-returns-clause-same {𝓁} : tree-heap_pop-returns-clause-same-goal {𝓁}
+tree-heap_pop-returns-clause-same known top is =
+    let keys = known.args.keys.old in
+    let n = known.len-n.result - 1 in
+    let first : get_elem? keys 0 ≡ Some top = grind in
+    let last : get_elem? keys n ≡ Some known.element-value-2.value = grind in
+    let cut : take n (set keys 0 known.element-value-2.value) ≡ known.borrow-pop.new = grind in
+    Perm.trans (Perm.cons top known.sink.ensures.same)
+      (subst (λ list. Perm (top ∷ list) keys) cut (pop_perm keys n top known.element-value-2.value first last grind))
+
+pub tree-heap_pop-returns-clause-largest {𝓁} : tree-heap_pop-returns-clause-largest-goal {𝓁}
+tree-heap_pop-returns-clause-largest known top is =
+    let keys = known.args.keys.old in
+    let n = known.len-n.result - 1 in
+    let first : get_or keys 0 0 ≡ top = key_at keys 0 top grind in
+    let last : get_or keys n 0 ≡ known.element-value-2.value = key_at keys n known.element-value-2.value grind in
+    let cut : take n (set keys 0 known.element-value-2.value) ≡ known.borrow-pop.new = grind in
+    let all : all_under top keys = subst (λ t. all_under t keys) first (heap_top keys known.requires) in
+    (all,
+     known.sink.ensures.under top
+       (subst (all_under top) cut (pop_under keys n known.element-value-2.value top (omega (last, all n)) grind all)))
+
+pub tree-impl-MaxHeap-peek-returns-clause-largest {𝓁} : tree-impl-MaxHeap-peek-returns-clause-largest-goal {𝓁}
+tree-impl-MaxHeap-peek-returns-clause-largest known top is =
+    let keys = known.args.self.now.keys in
+    let first : get_or keys 0 0 ≡ top = key_at keys 0 top grind in
+    subst (λ t. all_under t keys) first (heap_top keys known.ranges.self-invariant.ordered)

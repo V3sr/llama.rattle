@@ -1,0 +1,114 @@
+//! Top-k routing. The selection is integer bookkeeping around float
+//! comparisons, and every expert that it returns is proved to exist.
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+
+ghost { from native.List use get_elem? as item_at };
+
+/// The most experts that a token may use, and that a layer may have.
+pub const MAX_TOP_K: usize = 8;
+pub const MAX_EXPERTS: usize = 256;
+
+/// The experts of one token, best first. Only the first `count` entries mean
+/// anything, and their weights add up to one.
+#[derive(Copy, Clone)]
+pub struct Route {
+    pub experts: [usize; 8],
+    pub weights: [f32; 8],
+    pub count: usize,
+}
+
+// Whether `e` beats the best expert so far. `best` is the number of experts
+// while there is none. Any number beats a NaN, so those come last.
+#[inline(always)]
+#[total]
+fn beats(logits: &[f32], used: &[bool], best: usize, e: usize) -> bool
+    requires { e < length logits.now × best ≤ length logits.now × length logits.now ≤ length used.now }
+    ensures { result ≡ true → item_at used.now e ≡ Some false }
+{
+    if used[e] {
+        return false;
+    }
+    if best == logits.len() {
+        return true;
+    }
+    logits[e] > logits[best] || (logits[best].is_nan() && !logits[e].is_nan())
+}
+
+// The best expert that isn't used yet, the first of equals, or the number of
+// experts if all are used.
+#[total]
+fn best_unused(logits: &[f32], used: &[bool]) -> usize
+    requires { length logits.now ≤ length used.now }
+    ensures bound { result ≤ length logits.now }
+    ensures unused { result < length logits.now → item_at used.now result ≡ Some false }
+{
+    let mut best = logits.len();
+    for e in 0..logits.len() {
+        if beats(logits, used, best, e) {
+            best = e;
+        }
+    }
+    best
+}
+
+#[inline(always)]
+#[total]
+fn smaller(a: usize, b: usize) -> usize
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+// Softmax over the chosen logits, of which the first is the largest. A lane
+// past them is minus infinity, so its weight is zero.
+#[total]
+fn normalize(chosen: [f32; 8]) -> [f32; 8] {
+    let x = f32x8::from_array(chosen);
+    let y = (x - f32x8::splat(chosen[0])).exp();
+    (y / f32x8::splat(y.reduce_sum())).to_array()
+}
+
+/// The `top_k` experts with the largest logits, with softmax weights over just
+/// those. None unless `top_k` is 1 to 8 and there are 1 to 256 experts.
+#[total]
+pub fn route_topk(logits: &[f32], top_k: usize) -> Option<Route>
+    ensures refused { result ≡ None → top_k ≡ 0 ⊎ 8 < top_k ⊎ length logits.now ≡ 0 ⊎ 256 < length logits.now }
+    ensures counted {
+        (route : _) → result ≡ Some route →
+          (route.count ≤ top_k) × (route.count ≤ length logits.now) × (route.count ≤ 8)
+    }
+    ensures exist {
+        (route : _) → result ≡ Some route → (i e : ℕ) → i < route.count →
+          item_at route.experts i ≡ Some e → e < length logits.now
+    }
+    ensures distinct {
+        (route : _) → result ≡ Some route → (i j e : ℕ) → i < j → j < route.count →
+          item_at route.experts i ≡ Some e → item_at route.experts j ≢ Some e
+    }
+{
+    if top_k == 0 || top_k > MAX_TOP_K {
+        return None;
+    }
+    if logits.is_empty() || logits.len() > MAX_EXPERTS {
+        return None;
+    }
+    let cap = smaller(top_k, logits.len());
+    let mut used = [false; 256];
+    let mut experts = [0usize; 8];
+    let mut chosen = [f32::NEG_INFINITY; 8];
+    let mut count = 0usize;
+    'pick: while count < cap {
+        let best = best_unused(logits, &used);
+        if best == logits.len() {
+            break;
+        }
+        used[best] = true;
+        experts[count] = best;
+        if !logits[best].is_nan() {
+            chosen[count] = logits[best];
+        }
+        count += 1;
+    }
+    Some(Route { experts, weights: normalize(chosen), count })
+}

@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "repl_server",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/grammar",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "repl_server_test",
+    size = "small",
+    crate = ":repl_server",
+)

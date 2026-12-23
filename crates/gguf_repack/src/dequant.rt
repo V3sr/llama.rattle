@@ -1,0 +1,252 @@
+//! The number formats of GGUF tensors.
+//!
+//! The formats that the reference packer has too are read here. `ggml_quants` reads the others.
+
+use ggml_quants::{QuantKind, dequantize_row, quant_block_bytes, quant_block_elems};
+
+/// Weights that share a scale and an offset in a W4A8 matrix.
+pub const GROUP: usize = 256;
+
+/// The formats that can be packed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    F32,
+    F16,
+    BF16,
+    Q4_0,
+    Q8_0,
+    Q3K,
+    Q4K,
+    Q5K,
+    Q6K,
+    IQ4NL,
+    IQ4XS,
+    MXFP4,
+    /// One that only `ggml_quants` reads.
+    Other(QuantKind),
+}
+
+/// The 16 levels that both IQ4 formats share.
+const IQ4_LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+/// Twice each magnitude of a 4-bit float, whose top bit is its sign.
+const MXFP4_LEVELS: [u8; 8] = [0, 1, 2, 3, 4, 6, 8, 12];
+
+impl Kind {
+    /// The format that a GGUF tensor's type number names.
+    pub fn of(kind: u32) -> Option<Kind> {
+        match kind {
+            0 => Some(Kind::F32),
+            1 => Some(Kind::F16),
+            2 => Some(Kind::Q4_0),
+            8 => Some(Kind::Q8_0),
+            11 => Some(Kind::Q3K),
+            12 => Some(Kind::Q4K),
+            13 => Some(Kind::Q5K),
+            14 => Some(Kind::Q6K),
+            20 => Some(Kind::IQ4NL),
+            23 => Some(Kind::IQ4XS),
+            30 => Some(Kind::BF16),
+            39 => Some(Kind::MXFP4),
+            _ => ggml_quants::quant_kind_of_id(kind).map(|it| Kind::Other(it)),
+        }
+    }
+
+    /// The weights and bytes of a block.
+    pub fn block(self) -> (usize, usize) {
+        match self {
+            Kind::F32 => (1, 4),
+            Kind::F16 | Kind::BF16 => (1, 2),
+            Kind::Q4_0 | Kind::IQ4NL => (32, 18),
+            Kind::Q8_0 => (32, 34),
+            Kind::MXFP4 => (32, 17),
+            Kind::Q3K => (256, 110),
+            Kind::IQ4XS => (256, 136),
+            Kind::Q4K => (256, 144),
+            Kind::Q5K => (256, 176),
+            Kind::Q6K => (256, 210),
+            Kind::Other(kind) => (quant_block_elems(kind), quant_block_bytes(kind)),
+        }
+    }
+
+    /// The bytes of `count` weights, which have to be whole blocks.
+    pub fn bytes(self, count: usize) -> usize {
+        let (weights, bytes) = self.block();
+        assert!(count % weights == 0);
+        count / weights * bytes
+    }
+}
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exponent = ((bits >> 10) & 31) as u32;
+    let fraction = (bits & 1023) as u32;
+    let magnitude = match exponent {
+        // A subnormal counts steps of 2^-24.
+        0 => (fraction as f32 / 16777216.0).to_bits(),
+        31 => 0x7f80_0000 | (fraction << 13),
+        _ => ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(sign | magnitude)
+}
+
+/// The nearest binary16 number, and of two that are as near the even one. Past the largest it is an infinity.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let magnitude = bits & 0x7fff_ffff;
+    if magnitude > 0x7f80_0000 {
+        return sign | 0x7e00;
+    }
+    // 65520 is halfway between the largest number and the next power of two.
+    if magnitude >= 0x477f_f000 {
+        return sign | 0x7c00;
+    }
+    // Under 2^-14 it is a subnormal, or rounds up to the first number that isn't.
+    if magnitude < 0x3880_0000 {
+        return sign | (f32::from_bits(magnitude) * 16777216.0).round_ties_even() as u16;
+    }
+    let rebased = magnitude - (112 << 23);
+    let is_odd = (rebased >> 13) & 1;
+    sign | ((rebased + 0xfff + is_odd) >> 13) as u16
+}
+
+pub fn half_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// The scale of each of a Q3_K block's 16 runs of 16 weights, before the block's own factor.
+fn q3k_scales(packed: &[u8]) -> [i32; 16] {
+    let mut scales = [0; 16];
+    for (run, scale) in scales.iter_mut().enumerate() {
+        let low = (packed[run % 8] >> (run / 8 * 4)) & 15;
+        let high = (packed[8 + run % 4] >> (run / 4 * 2)) & 3;
+        *scale = (low | (high << 4)) as i32 - 32;
+    }
+    scales
+}
+
+/// The power of two that an MXFP4 block's byte names, halved for levels that are twice their value.
+fn mxfp4_scale(exponent: u8) -> f32 {
+    // The two smallest are subnormal: 2^-128 and 2^-127.
+    f32::from_bits(if exponent < 2 { 0x0020_0000 << exponent } else { (exponent as u32 - 1) << 23 })
+}
+
+/// The scale and the minimum of each of a Q4_K or Q5_K block's 8 parts, before the block's own two factors.
+pub fn q4k_parts(block: &[u8]) -> ([u8; 8], [u8; 8]) {
+    let (mut scales, mut minimums) = ([0; 8], [0; 8]);
+    let packed = &block[4..16];
+    for part in 0..4 {
+        let (low, middle, high) = (packed[part], packed[part + 4], packed[part + 8]);
+        scales[part] = low & 63;
+        minimums[part] = middle & 63;
+        scales[part + 4] = (high & 15) | ((low >> 6) << 4);
+        minimums[part + 4] = (high >> 4) | ((middle >> 6) << 4);
+    }
+    (scales, minimums)
+}
+
+/// Reads 32 IQ4 weights from 16 bytes: the low halves, and then the high ones.
+fn levels(scale: f32, codes: &[u8], out: &mut [f32]) {
+    for (index, &pair) in codes.iter().enumerate() {
+        out[index] = scale * IQ4_LEVELS[(pair & 15) as usize] as f32;
+        out[index + 16] = scale * IQ4_LEVELS[(pair >> 4) as usize] as f32;
+    }
+}
+
+/// Reads as many weights as `out` holds, which have to be whole blocks.
+pub fn dequantize(kind: Kind, source: &[u8], out: &mut [f32]) {
+    assert!(source.len() == kind.bytes(out.len()));
+    if let Kind::Other(kind) = kind {
+        // The size is right, which is all that can fail.
+        assert!(dequantize_row(kind, source, out).is_ok());
+        return;
+    }
+    let (weights, bytes) = kind.block();
+    for (block, out) in source.chunks_exact(bytes).zip(out.chunks_exact_mut(weights)) {
+        match kind {
+            Kind::Other(_) => {}
+            Kind::F32 => out[0] = f32::from_le_bytes([block[0], block[1], block[2], block[3]]),
+            Kind::F16 => out[0] = f16_to_f32(half_at(block, 0)),
+            Kind::BF16 => out[0] = f32::from_bits((half_at(block, 0) as u32) << 16),
+            Kind::Q4_0 => {
+                let scale = f16_to_f32(half_at(block, 0));
+                for index in 0..16 {
+                    let pair = block[2 + index];
+                    out[index] = ((pair & 15) as f32 - 8.0) * scale;
+                    out[index + 16] = ((pair >> 4) as f32 - 8.0) * scale;
+                }
+            }
+            Kind::Q8_0 => {
+                let scale = f16_to_f32(half_at(block, 0));
+                for index in 0..32 {
+                    out[index] = (block[2 + index] as i8) as f32 * scale;
+                }
+            }
+            Kind::Q3K => {
+                let scale = f16_to_f32(half_at(block, 108));
+                let scales = q3k_scales(&block[96..108]);
+                for index in 0..256 {
+                    // Two halves of 32 bytes, each with 4 runs of 32. A third bit that isn't set takes 4 away.
+                    let (half, run, lane) = (index / 128, index / 32 % 4, index % 32);
+                    let low = (block[32 + half * 32 + lane] >> (run * 2)) & 3;
+                    let high = (block[lane] >> (half * 4 + run)) & 1;
+                    let code = (low | (high << 2)) as i32 - 4;
+                    out[index] = scale * scales[index / 16] as f32 * code as f32;
+                }
+            }
+            Kind::Q5K => {
+                let (scale, minimum) = (f16_to_f32(half_at(block, 0)), f16_to_f32(half_at(block, 2)));
+                let (scales, minimums) = q4k_parts(block);
+                for index in 0..256 {
+                    let (part, lane) = (index / 32, index % 32);
+                    let low = (block[48 + part / 2 * 32 + lane] >> (part % 2 * 4)) & 15;
+                    let high = (block[16 + lane] >> part) & 1;
+                    let (d, m) = (scale * scales[part] as f32, minimum * minimums[part] as f32);
+                    out[index] = d * (low | (high << 4)) as f32 - m;
+                }
+            }
+            Kind::IQ4NL => levels(f16_to_f32(half_at(block, 0)), &block[2..18], out),
+            Kind::IQ4XS => {
+                let scale = f16_to_f32(half_at(block, 0));
+                let high = half_at(block, 2);
+                for (part, out) in out.chunks_exact_mut(32).enumerate() {
+                    let low = (block[4 + part / 2] >> (part % 2 * 4)) & 15;
+                    let factor = (low as i32 | ((high >> (part * 2)) as i32 & 3) << 4) - 32;
+                    levels(scale * factor as f32, &block[8 + part * 16..][..16], out);
+                }
+            }
+            Kind::MXFP4 => {
+                let scale = mxfp4_scale(block[0]);
+                for (index, pair) in block[1..].iter().enumerate() {
+                    for (at, code) in [(index, pair & 15), (index + 16, pair >> 4)] {
+                        let magnitude = MXFP4_LEVELS[(code & 7) as usize] as f32 * scale;
+                        out[at] = if code & 8 == 0 { magnitude } else { -magnitude };
+                    }
+                }
+            }
+            Kind::Q4K => {
+                let (scale, minimum) = (f16_to_f32(half_at(block, 0)), f16_to_f32(half_at(block, 2)));
+                let (scales, minimums) = q4k_parts(block);
+                for part in 0..8 {
+                    let (d, m) = (scale * scales[part] as f32, minimum * minimums[part] as f32);
+                    let codes = &block[16 + part / 2 * 32..][..32];
+                    let shift = part % 2 * 4;
+                    for (out, pair) in out[part * 32..][..32].iter_mut().zip(codes) {
+                        *out = d * ((*pair >> shift) & 15) as f32 - m;
+                    }
+                }
+            }
+            Kind::Q6K => {
+                let scale = f16_to_f32(half_at(block, 208));
+                for index in 0..256 {
+                    // Each half of the block has 64 bytes of low bits and 32 of high ones, for 4 runs of 32.
+                    let (half, run, lane) = (index / 128, index / 32 % 4, index % 32);
+                    let low = block[half * 64 + run % 2 * 32 + lane] >> (run / 2 * 4);
+                    let high = block[128 + half * 32 + lane] >> (run * 2);
+                    let code = ((low & 15) | ((high & 3) << 4)) as f32 - 32.0;
+                    out[index] = scale * (block[192 + index / 16] as i8) as f32 * code;
+                }
+            }
+        }
+    }
+}

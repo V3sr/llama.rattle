@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌, ◌≡◌
+
+-- The first rejected KV index is the starting position for the next graph.
+pub prefix_end : (start rows count cap : ℕ) → 0 < count → count ≤ rows →
+    start + rows ≤ cap → (start + (count - 1) + 1 ≡ start + count) × (start + count ≤ cap)
+prefix_end start rows count cap positive fits room = (omega, omega)
+
+-- Two KV heads per 16-row tile. Each warp in the CTA owns one row.
+pub packed_grid : (tile warp kv groups : ℕ) → tile < groups → warp < 16 → kv < 2 →
+    (tile * 2 + kv < groups * 2) × (tile * 16 + warp < groups * 16)
+packed_grid tile warp kv groups valid lane head = (omega, omega)
+
+-- The maximum pitch is 41 records per query head, each holding 128
+-- numerators, the maximum and the denominator. Smaller pitches fit too.
+pub packed_workspace : (row rows head split field : ℕ) → row < rows → head < 32 →
+    split < 41 → field < 130 →
+    ((row * 32 + head) * 41 + split) * 130 + field < rows * 32 * 41 * 130
+packed_workspace row rows head split field live h s f = omega

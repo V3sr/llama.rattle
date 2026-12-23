@@ -1,0 +1,1012 @@
+#![targets("x86_64-linux")]
+
+mod pool;
+pub mod quant;
+pub mod simd_ops;
+pub mod spec;
+pub mod transformer;
+
+pub use quant::QuantType;
+pub use simd_ops::RopeScaling;
+pub use transformer::{CpuError, CpuKvCache, CpuLayer, CpuMatrix, CpuModel, CpuModelConfig, CpuModelOptions, CpuScratch};
+
+#[cfg(test)]
+mod tests {
+    // Test arithmetic, casts and indices are checked when they run, as in Rust.
+    #![dialect(Rust)]
+
+    use super::*;
+    use super::quant::*;
+    use super::simd_ops::*;
+
+    #[test]
+    fn half_encodings() {
+        assert_eq!(f16_to_f32(0x8000).to_bits(), 0x80000000);
+        assert_eq!(f16_to_f32(1).to_bits(), 0x33800000);
+        assert_eq!(f16_to_f32(0x03ff).to_bits(), 0x387fc000);
+        assert_eq!(f16_to_f32(0x0400).to_bits(), 0x38800000);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert_eq!(f16_to_f32(0xfe01).to_bits(), 0xffc02000);
+    }
+
+    #[test]
+    fn signed_extremes_and_zero_block() {
+        let x = [-128i8; 32];
+        assert_eq!(dot_i8_32(&x, &x), 524288);
+        assert_eq!(dot_i8_32(&x, &[127i8; 32]), -520192);
+        let mut bytes = [1i8; 32];
+        let mut scales = [1.0f32; 1];
+        quantize_f32_to_q8_0(&[0.0; 32], &mut bytes, &mut scales);
+        assert_eq!(scales[0], 0.0);
+        for &b in &bytes {
+            assert_eq!(b, 0);
+        }
+    }
+
+    #[test]
+    fn packed_halves_and_signed_bytes() {
+        let lut = build_f16_lut();
+        let mut w = [0xf0u8; 18];
+        w[0] = 0;
+        w[1] = 60;
+        let mut x = [1i8; 32];
+        x[16] = 3;
+        assert_eq!(dot_q4_0_q8_0(&w, &x, &[0.5], &lut), -1.0);
+        let mut v = [128u8; 34];
+        v[0] = 0;
+        v[1] = 60;
+        assert_eq!(dot_q8_0_q8_0(&v, &x, &[0.5], &lut), -2176.0);
+    }
+
+    #[test]
+    fn superblock_high_bits_and_minimum() {
+        let lut = build_f16_lut();
+        let mut w = [0u8; 144];
+        w[1] = 60;
+        w[3] = 56;
+        w[7] = 192;
+        w[11] = 128;
+        w[15] = 0x21;
+        w[143] = 0xf0;
+        let mut x = [0.0f32; 256];
+        x[255] = 1.0;
+        // Group 7 uses scale 49, minimum 34, d = 1, dmin = 0.5.
+        assert_eq!(dot_q4_k_f32(&w, &x, &lut), 718.0);
+        let mut decoded = [0.0f32; 256];
+        dequantize_row(QuantType::Q4_K, &w, &lut, &mut decoded);
+        assert_eq!(decoded[224], -17.0);
+        assert_eq!(decoded[255], 718.0);
+    }
+
+    #[test]
+    fn uneven_parallel_rows() {
+        let lut = build_f16_lut();
+        let mut matrix = [0u8; 102];
+        matrix[1] = 60;
+        matrix[2] = 127;
+        matrix[35] = 60;
+        matrix[36] = 128;
+        matrix[69] = 60;
+        matrix[70] = 42;
+        let mut y = [0.0f32; 3];
+        gemv_q8_0(&mut y, &matrix, &[1; 32], &[1.0], &lut, 2);
+        assert_eq!(y[0], 127.0);
+        assert_eq!(y[1], -128.0);
+        assert_eq!(y[2], 42.0);
+    }
+
+    #[test]
+    fn packed_model_with_tied_q4_embeddings() {
+        let c = CpuModelConfig {
+            n_layers: 1, hidden: 32, ff: 32, n_heads: 1, n_kv_heads: 1,
+            head_dim: 32, vocab: 2, max_ctx: 2, rms_eps: 0.00001,
+            rope_theta: 10000.0, has_qk_norm: false, quant_type: QuantType::Q8_0,
+        };
+        let layer = CpuLayer {
+            attn_norm: vec![1.0; 32], ffn_norm: vec![1.0; 32],
+            q: CpuMatrix::Packed(vec![0; 1088]), k: CpuMatrix::Packed(vec![0; 1088]),
+            v: CpuMatrix::Packed(vec![0; 1088]), o: CpuMatrix::Packed(vec![0; 1088]),
+            q_norm: Vec::new(), k_norm: Vec::new(),
+            gate: CpuMatrix::Packed(vec![0; 1088]), up: CpuMatrix::Packed(vec![0; 1088]),
+            down: CpuMatrix::Packed(vec![0; 1088]),
+        };
+        let mut bytes = [0x88u8; 36];
+        bytes[0] = 0;
+        bytes[1] = 60;
+        bytes[2] = 0x89;
+        bytes[18] = 0;
+        bytes[19] = 60;
+        bytes[20] = 0x98;
+        let embedding = CpuMatrix::Typed(QuantType::Q4_0, bytes.to_vec());
+        let mut model = CpuModel::new(c, embedding, vec![layer], vec![1.0; 32], None, 1);
+        assert_eq!(model.forward_token(1, 0), 1);
+        assert_eq!(model.forward_token(0, 1), 0);
+    }
+
+    #[test]
+    fn stable_probabilities_and_ties() {
+        let mut scores = [10000.0f32, 10000.0, -10000.0];
+        softmax_inplace(&mut scores);
+        assert_eq!(argmax(&scores), 0);
+        assert_eq!(scores[0], 0.5);
+        assert_eq!(scores[2], 0.0);
+    }
+
+    #[test]
+    fn tied_head_and_cache_rewind() {
+        let c = CpuModelConfig {
+            n_layers: 1, hidden: 2, ff: 2, n_heads: 2, n_kv_heads: 1,
+            head_dim: 2, vocab: 2, max_ctx: 2, rms_eps: 0.00001,
+            rope_theta: 10000.0, has_qk_norm: true, quant_type: QuantType::Q8_0,
+        };
+        let layer = CpuLayer {
+            attn_norm: vec![1.0; 2], ffn_norm: vec![1.0; 2],
+            q: CpuMatrix::F32(vec![0.0; 8]), k: CpuMatrix::F32(vec![0.0; 4]),
+            v: CpuMatrix::F32(vec![1.0, 0.0, 0.0, 1.0]),
+            o: CpuMatrix::F32(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            q_norm: vec![1.0; 2], k_norm: vec![1.0; 2],
+            gate: CpuMatrix::F32(vec![0.0; 4]), up: CpuMatrix::F32(vec![0.0; 4]),
+            down: CpuMatrix::F32(vec![0.0; 4]),
+        };
+        let embedding = CpuMatrix::F32(vec![1.0, 0.0, 0.0, 1.0]);
+        let mut model = CpuModel::new(c, embedding, vec![layer], vec![1.0; 2], None, 1);
+        assert_eq!(model.forward_token(0, 0), 0);
+        assert_eq!(model.forward_token(1, 1), 1);
+        assert!(*model.logits().first().unwrap() > 0.0);
+        assert_eq!(model.forward_token(1, 0), 1);
+        assert_eq!(*model.logits().first().unwrap(), 0.0);
+    }
+
+    fn byte(state: &mut u32) -> u8 {
+        *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*state >> 24) as u8
+    }
+
+    fn random_matrix(rows: usize, cols: usize, kind: QuantType, seed: &mut u32) -> Vec<u8> {
+        let mut w = vec![0u8; rows * kind.row_bytes(cols)];
+        for v in &mut w {
+            *v = byte(seed);
+        }
+        let bytes = match kind {
+            QuantType::Q8_0 => 34,
+            QuantType::Q4_0 => 18,
+            QuantType::Q4_K => 144,
+            _ => unreachable!(),
+        };
+        for b in w.chunks_exact_mut(bytes) {
+            // Random finite binary16 scales, including negative Q4_0 scales.
+            if bytes == 144 {
+                b[1] = 4 + b[1] % 5;
+                b[3] = 4 + b[3] % 5;
+            } else {
+                b[1] = (b[1] & 128) | (24 + b[1] % 12);
+            }
+        }
+        w
+    }
+
+    fn scalar_q(row: &[u8], bytes: usize, x: &[i8], scales: &[f32]) -> f32 {
+        let mut acc = 0.0f32;
+        for (i, b) in row.chunks_exact(bytes).enumerate() {
+            let mut sum = 0i32;
+            for j in 0usize..32 {
+                let w = if bytes == 34 {
+                    b[2 + j] as i8 as i32
+                } else {
+                    let pair = b[2 + j % 16];
+                    let nibble = if j < 16 { pair % 16 } else { pair / 16 };
+                    nibble as i32 - 8
+                };
+                sum += w * x[32 * i + j] as i32;
+            }
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            acc = (sum as f32).mul_add(mul(d, scales[i]), acc);
+        }
+        acc
+    }
+
+    #[test]
+    fn tiled_integer_rows_match_scalar() {
+        let lut = build_f16_lut();
+        let mut seed = 42u32;
+        // Include one block, odd and even unroll counts, and all row tails.
+        for (rows, cols) in [(4usize, 32usize), (5, 96), (10, 128), (11, 1024)] {
+            let mut x = vec![0i8; cols];
+            let mut scales = vec![0.0f32; cols / 32];
+            for v in &mut x {
+                *v = byte(&mut seed) as i8;
+            }
+            for v in &mut scales {
+                *v = div(byte(&mut seed) as f32, 8192.0);
+            }
+            for kind in [QuantType::Q8_0, QuantType::Q4_0] {
+                let w = random_matrix(rows, cols, kind, &mut seed);
+                let mut out = vec![0.0f32; rows];
+                let bytes = match kind {
+                    QuantType::Q8_0 => {
+                        gemv_q8_0(&mut out, &w, &x, &scales, &lut, 1);
+                        34
+                    }
+                    QuantType::Q4_0 => {
+                        gemv_q4_0(&mut out, &w, &x, &scales, &lut, 8);
+                        18
+                    }
+                    _ => unreachable!(),
+                };
+                for (y, row) in out.iter().zip(w.chunks_exact(kind.row_bytes(cols))) {
+                    assert!((*y - scalar_q(row, bytes, &x, &scales)).abs() <= 0.00001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_chunks_signed_extremes_and_tail() {
+        let lut = build_f16_lut();
+        let cols = 4096usize;
+        let rows = 1027usize;
+        let mut seed = 11u32;
+        let mut w = random_matrix(rows, cols, QuantType::Q8_0, &mut seed);
+        w[2..34].fill(128);
+        let x = vec![-128i8; cols];
+        let scales = vec![0.01234f32; cols / 32];
+        let mut out = vec![0.0f32; rows];
+        gemv_q8_0(&mut out, &w, &x, &scales, &lut, 16);
+        // These sums are in the hundreds, where a float's steps are above
+        // 0.00001. So compare with the exact sum, relative to its terms.
+        let (mut worst, mut most) = (0.0f64, 0.0f64);
+        for (y, row) in out.iter().zip(w.chunks_exact(QuantType::Q8_0.row_bytes(cols))) {
+            let (mut sum, mut size) = (0.0f64, 0.0f64);
+            for (i, b) in row.chunks_exact(34).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64 * scales[i] as f64;
+                for j in 0usize..32 {
+                    let term = (b[2 + j] as i8 as i32 * x[32 * i + j] as i32) as f64 * d;
+                    sum += term;
+                    size += term.abs();
+                }
+            }
+            assert!((*y as f64 - sum).abs() <= size * 3e-7);
+            worst = worst.max((*y as f64 - sum).abs());
+            most = most.max(sum.abs());
+        }
+        assert!(most > 100.0 && worst <= 0.0001);
+    }
+
+    // The model rounds Q4_K activations to eight bits, as ggml does. Half a
+    // step of each one bounds the distance from the float kernel.
+    #[test]
+    fn rounded_k_activations_stay_within_half_a_step() {
+        let lut = build_f16_lut();
+        let mut seed = 87u32;
+        let w = random_matrix(11, 512, QuantType::Q4_K, &mut seed);
+        let mut x = [0.0f32; 512];
+        for v in &mut x {
+            *v = div(byte(&mut seed) as i8 as f32, 128.0);
+        }
+        let (mut q, mut d, mut sums) = ([0i8; 512], [0.0f32; 2], [0i16; 32]);
+        cpu_simd::quantize_row_q8_k(&x, &mut q, &mut d, &mut sums);
+        let mut rounded = [0.0f32; 11];
+        rows_k(&mut rounded, &w, &q, &d, &sums, &lut);
+        let mut weights = [0.0f32; 512];
+        for (y, row) in rounded.iter().zip(w.chunks_exact(288)) {
+            dequantize_row(QuantType::Q4_K, row, &lut, &mut weights);
+            let step = d[0].abs().max(d[1].abs());
+            let bound = weights.iter().map(|it| it.abs()).sum::<f32>() * step * 0.501;
+            assert!((*y - dot_q4_k_f32(row, &x, &lut)).abs() <= bound);
+            // The same product with the rounded activations is exact but for float rounding.
+            let mut exact = 0.0f64;
+            for (i, weight) in weights.iter().enumerate() {
+                exact += *weight as f64 * q[i] as f64 * d[i / 256] as f64;
+            }
+            assert!((*y as f64 - exact).abs() <= 0.0001);
+        }
+    }
+
+    #[test]
+    fn tiled_k_rows_match_scalar() {
+        let lut = build_f16_lut();
+        let mut seed = 87u32;
+        let w = random_matrix(11, 512, QuantType::Q4_K, &mut seed);
+        let mut x = [0.0f32; 512];
+        for v in &mut x {
+            *v = div(byte(&mut seed) as i8 as f32, 128.0);
+        }
+        let mut out = [0.0f32; 11];
+        gemv_q4_k(&mut out, &w, &x, &lut, 8);
+        for (y, row) in out.iter().zip(w.chunks_exact(288)) {
+            let mut sum = 0.0f32;
+            for (b, a) in row.chunks_exact(144).zip(x.chunks_exact(256)) {
+                let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let dm = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+                for j in 0usize..256 {
+                    let g = j / 32;
+                    let k = g % 4;
+                    let (s, m) = if g < 4 {
+                        (b[4 + k] % 64, b[8 + k] % 64)
+                    } else {
+                        (b[12 + k] % 16 + 16 * (b[4 + k] / 64),
+                         b[12 + k] / 16 + 16 * (b[8 + k] / 64))
+                    };
+                    let pair = b[16 + j / 64 * 32 + j % 32];
+                    let v = if j % 64 < 32 { pair % 16 } else { pair / 16 };
+                    let weight = (v as f32).mul_add(mul(d, s as f32), -mul(dm, m as f32));
+                    sum = weight.mul_add(a[j], sum);
+                }
+            }
+            assert!((*y - sum).abs() <= 0.00001);
+            assert_eq!(*y, dot_q4_k_f32(row, &x, &lut));
+        }
+    }
+
+    #[test]
+    fn rope_table_matches_direct_rotation() {
+        let off = RopeScaling { factor: 1.0, low_freq_factor: 0.0, high_freq_factor: 0.0, orig_ctx_len: 0 };
+        for dim in [2usize, 22, 128] {
+            let table = RopeTable::new(258, dim, 1000000.0, None);
+            let disabled = RopeTable::new(258, dim, 1000000.0, Some(off));
+            for pos in [0usize, 1, 257] {
+                let mut x = vec![0.0f32; dim * 3];
+                for (i, v) in x.iter_mut().enumerate() {
+                    *v = div(i as f32, 13.0);
+                }
+                let mut expected = x.clone();
+                let mut unit = x.clone();
+                apply_rope(&mut expected, 3, dim, pos, 1000000.0);
+                table.apply(&mut x, pos);
+                disabled.apply(&mut unit, pos);
+                assert_eq!(x, expected);
+                assert_eq!(unit, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn llama_scaled_rope_all_bands() {
+        let scaling = RopeScaling { factor: 32.0, low_freq_factor: 1.0, high_freq_factor: 4.0, orig_ctx_len: 8192 };
+        let table = RopeTable::new(8193, 64, 500000.0, Some(scaling));
+        let mut x = [0.0f32; 64];
+        x[..32].fill(1.0);
+        table.apply(&mut x, 8192);
+        for i in 0usize..32 {
+            let base = 500000.0f32.powf(div(i as f32, 32.0));
+            let wavelength = mul(core::f32::consts::TAU, base);
+            let angle = div(8192.0, base);
+            let scaled = if wavelength < 2048.0 {
+                angle
+            } else if wavelength > 8192.0 {
+                div(angle, 32.0)
+            } else {
+                let smooth = div(div(8192.0, wavelength) - 1.0, 3.0);
+                mul(smooth, angle) + mul(1.0 - smooth, div(angle, 32.0))
+            };
+            let (s, c) = scaled.sin_cos();
+            assert!((x[i] - c).abs() <= 0.00001);
+            assert!((x[i + 32] - s).abs() <= 0.00001);
+        }
+    }
+
+
+    fn rope_probe(scaling: Option<RopeScaling>) -> f32 {
+        let config = CpuModelConfig {
+            n_layers: 1, hidden: 2, ff: 2, n_heads: 1, n_kv_heads: 1,
+            head_dim: 2, vocab: 2, max_ctx: 2, rms_eps: 0.00001,
+            rope_theta: 500000.0, has_qk_norm: false, quant_type: QuantType::Q8_0,
+        };
+        // Both tokens project to the same query and key before rotation.
+        // Scaling reduces their phase difference, increasing attention to token 0.
+        let layer = CpuLayer {
+            attn_norm: vec![1.0; 2], ffn_norm: vec![1.0; 2],
+            q: CpuMatrix::F32(vec![1.0, 1.0, 0.0, 0.0]),
+            k: CpuMatrix::F32(vec![1.0, 1.0, 0.0, 0.0]),
+            v: CpuMatrix::F32(vec![1.0, 0.0, 0.0, 1.0]),
+            o: CpuMatrix::F32(vec![1.0, 0.0, 0.0, 1.0]),
+            q_norm: Vec::new(), k_norm: Vec::new(),
+            gate: CpuMatrix::F32(vec![0.0; 4]), up: CpuMatrix::F32(vec![0.0; 4]),
+            down: CpuMatrix::F32(vec![0.0; 4]),
+        };
+        let embedding = CpuMatrix::F32(vec![1.0, 0.0, 0.0, 1.0]);
+        let mut model = match scaling {
+            None => CpuModel::new(config, embedding, vec![layer], vec![1.0; 2], None, 1),
+            Some(scale) => CpuModel::new_with_options(config.with_rope_scaling(scale), embedding,
+                                                       vec![layer], vec![1.0; 2], None, 1),
+        };
+        model.forward_token(0, 0);
+        model.forward_token(1, 1);
+        model.logits()[0]
+    }
+
+    #[test]
+    fn scaling_reaches_attention() {
+        let scale = RopeScaling { factor: 32.0, low_freq_factor: 1.0, high_freq_factor: 4.0, orig_ctx_len: 1 };
+        assert!(rope_probe(Some(scale)) > rope_probe(None));
+    }
+
+    #[test]
+    fn fused_norm_preserves_float_and_quantized_blocks() {
+        let mut x = [0.0f32; 96];
+        let mut w = [0.0f32; 96];
+        for i in 32usize..96 {
+            x[i] = div(i as f32 - 67.0, 19.0);
+            w[i] = div(i as f32, 23.0);
+        }
+        let mut expected = [0.0f32; 96];
+        let mut actual = [0.0f32; 96];
+        let mut bytes = [0i8; 96];
+        let mut scales = [0.0f32; 3];
+        let mut q = [1i8; 96];
+        let mut d = [1.0f32; 3];
+        rmsnorm(&mut expected, &x, &w, 0.00001);
+        quantize_f32_to_q8_0(&expected, &mut bytes, &mut scales);
+        norm_q8(&mut actual, &x, &w, 0.00001, &mut q, &mut d);
+        assert_eq!(expected, actual);
+        assert_eq!(q, bytes);
+        assert_eq!(d, scales);
+    }
+
+    // The Q/K split falls inside a worker chunk. Up and K need floats,
+    // while Gate, Q and V need the same input rounded to signed bytes.
+    fn mixed_model(threads: usize, max_ctx: usize) -> CpuModel {
+        let c = CpuModelConfig {
+            n_layers: 1, hidden: 256, ff: 96, n_heads: 3, n_kv_heads: 1,
+            head_dim: 16, vocab: 523, max_ctx, rms_eps: 0.00001,
+            rope_theta: 10000.0, has_qk_norm: true, quant_type: QuantType::Q8_0,
+        };
+        let mut seed = 91u32;
+        let layer = CpuLayer {
+            attn_norm: vec![1.0; 256], ffn_norm: vec![1.0; 256],
+            q: CpuMatrix::Packed(random_matrix(48, 256, QuantType::Q8_0, &mut seed)),
+            k: CpuMatrix::Typed(QuantType::Q4_K, random_matrix(16, 256, QuantType::Q4_K, &mut seed)),
+            v: CpuMatrix::Typed(QuantType::Q4_0, random_matrix(16, 256, QuantType::Q4_0, &mut seed)),
+            q_norm: vec![1.0; 16], k_norm: vec![1.0; 16],
+            o: CpuMatrix::F32(vec![0.001; 256 * 48]),
+            gate: CpuMatrix::Typed(QuantType::Q4_0, random_matrix(96, 256, QuantType::Q4_0, &mut seed)),
+            up: CpuMatrix::Typed(QuantType::Q4_K, random_matrix(96, 256, QuantType::Q4_K, &mut seed)),
+            down: CpuMatrix::Packed(random_matrix(256, 96, QuantType::Q8_0, &mut seed)),
+        };
+        let embedding = CpuMatrix::Packed(random_matrix(523, 256, QuantType::Q8_0, &mut seed));
+        CpuModel::new(c, embedding, vec![layer], vec![1.0; 256], None, threads)
+    }
+
+    #[test]
+    fn worker_reuse_mixed_formats_greedy_and_rewind() {
+        let mut serial = mixed_model(1, 4);
+        let mut pool = mixed_model(4, 4);
+        for round in 0usize..8 {
+            if round == 4 {
+                std::thread::yield_now();
+            }
+            let mut token = round;
+            for pos in 0usize..4 {
+                let expected = serial.forward_token(token, pos);
+                let logits = serial.logits();
+                assert!(!logits.is_empty());
+                assert_eq!(expected, argmax(logits));
+                assert_eq!(pool.forward_token_argmax(token, pos), expected);
+                assert!(pool.logits().is_empty());
+                assert_eq!(pool.forward_token(token, pos), expected);
+                assert_eq!(pool.logits(), serial.logits());
+                token = expected;
+            }
+        }
+    }
+
+    fn prompt(len: usize) -> Vec<u32> {
+        (0..len).map(|i| ((i * 151 + 37) % 523) as u32).collect()
+    }
+
+    // Every length mod 8 and mod 32 class, with all four weight formats. The
+    // decoded tokens after the prompt read every key and value it wrote.
+    #[test]
+    fn batched_prefill_has_the_bits_of_one_by_one() {
+        let mut serial = mixed_model(1, 144);
+        let mut alone = mixed_model(1, 144);
+        let mut pool = mixed_model(4, 144);
+        for len in [1usize, 2, 5, 7, 8, 9, 12, 13, 31, 32, 33, 63, 65, 77, 127, 128, 129, 141] {
+            let tokens = prompt(len);
+            let mut expected = 0;
+            for (pos, &token) in tokens.iter().enumerate() {
+                expected = serial.forward_token(token as usize, pos);
+            }
+            assert!(serial.logits().iter().all(|it| it.is_finite()));
+            assert_eq!(alone.prefill_batch_at(&tokens, 0), Ok(expected));
+            assert_eq!(alone.logits(), serial.logits());
+            assert_eq!(pool.prefill_batch_at(&tokens, 0), Ok(expected));
+            assert_eq!(pool.logits(), serial.logits());
+            for pos in len..len + 3 {
+                let next = serial.forward_token(expected, pos);
+                assert_eq!(pool.forward_token(expected, pos), next);
+                assert_eq!(pool.logits(), serial.logits());
+                expected = next;
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_may_come_in_parts() {
+        let tokens = prompt(75);
+        let mut whole = mixed_model(3, 75);
+        let mut parts = mixed_model(3, 75);
+        let expected = whole.prefill_batch(&tokens);
+        assert!(expected.is_ok());
+        assert!(parts.prefill_batch(&tokens[..13]).is_ok());
+        parts.forward_token(tokens[13] as usize, 13);
+        assert_eq!(parts.prefill_batch(&tokens[14..]), expected);
+        assert_eq!(parts.logits(), whole.logits());
+        // Rewinding drops the tail and computes it again.
+        assert_eq!(parts.prefill_batch_at(&tokens[40..], 40), expected);
+        assert_eq!(parts.logits(), whole.logits());
+    }
+
+    #[test]
+    fn refused_prompts_change_nothing() {
+        let mut model = mixed_model(2, 10);
+        let expected = model.prefill_batch(&prompt(9));
+        let logits = model.logits().to_vec();
+        assert_eq!(model.prefill_batch(&[]), Err(CpuError::EmptyPrompt));
+        assert_eq!(model.prefill_batch(&[1, 2]), Err(CpuError::ContextOverflow));
+        assert_eq!(model.prefill_batch_at(&[1], 10), Err(CpuError::ContextOverflow));
+        assert_eq!(model.prefill_batch_at(&[1, 523], 0), Err(CpuError::TokenOutOfRange));
+        assert_eq!(model.logits(), &logits[..]);
+        assert_eq!(model.prefill_batch_at(&prompt(9), 0), expected);
+    }
+
+    #[test]
+    fn head_first_max_across_chunks_and_short_tail() {
+        let c = CpuModelConfig {
+            n_layers: 1, hidden: 2, ff: 2, n_heads: 1, n_kv_heads: 1,
+            head_dim: 2, vocab: 515, max_ctx: 1, rms_eps: 0.00001,
+            rope_theta: 10000.0, has_qk_norm: false, quant_type: QuantType::Q8_0,
+        };
+        let mut data = vec![0.0; 1030];
+        data[2 * 257] = 1.0;
+        data[2 * 514] = 1.0;
+        let weights = pool::Weights {
+            cfg: c, embedding: CpuMatrix::F32(data), output: None,
+            layers: Vec::new(), final_norm: vec![1.0; 2], lut: Vec::new(),
+            rope: RopeTable::new(1, 2, 10000.0, None),
+        };
+        let mut workers = pool::ThreadPool::new(weights, 3);
+        let mut logits = [0.0f32; 515];
+        assert_eq!(workers.dispatch(pool::Op::Head(true), &[1.0, 0.0], &mut logits), 257);
+        assert_eq!(logits[257], logits[514]);
+        assert_eq!(workers.dispatch(pool::Op::Head(false), &[1.0, 0.0], &mut []), 257);
+        assert_eq!(workers.dispatch(pool::Op::Head(false), &[0.0, 0.0], &mut []), 0);
+    }
+
+    // Where a block of each format has binary16 scales, and how many. The rest of a block may be any bytes.
+    fn any_matrix(rows: usize, cols: usize, kind: QuantType, seed: &mut u32) -> Vec<u8> {
+        use ggml_quants::{quant_block_bytes, quant_block_elems};
+        let size = quant_block_bytes(kind.kind());
+        let mut w: Vec<u8> = (0..rows * kind.row_bytes(cols)).map(|_| byte(seed)).collect();
+        for b in w.chunks_exact_mut(size) {
+            match kind {
+                QuantType::F32 | QuantType::BF16 => b[size - 1] = b[size - 1] & 128 | 60,
+                QuantType::F16 => b[1] = b[1] & 128 | 40 + b[1] % 12,
+                QuantType::MXFP4 => b[0] = 118 + b[0] % 6,
+                QuantType::Q4_1 | QuantType::Q5_1 => {
+                    b[1] = 28 + b[1] % 8;
+                    b[3] = 156 + b[3] % 8;
+                }
+                QuantType::Q2_K | QuantType::Q4_K | QuantType::Q5_K => {
+                    let at = if let QuantType::Q2_K = kind { size - 4 } else { 0 };
+                    b[at + 1] = 12 + b[at + 1] % 8;
+                    b[at + 3] = 12 + b[at + 3] % 8;
+                }
+                QuantType::Q3_K | QuantType::Q6_K => b[size - 1] = 12 + b[size - 1] % 8,
+                _ => b[1] = b[1] & 128 | 16 + b[1] % 8,
+            }
+        }
+        assert_eq!(w.len() / size * quant_block_elems(kind.kind()), rows * cols);
+        w
+    }
+
+    // The same weights as floats, by way of the reference decoder.
+    fn as_floats(kind: QuantType, bytes: &[u8]) -> Vec<f32> {
+        use ggml_quants::{dequantize_row, quant_block_bytes, quant_block_elems};
+        let mut x = vec![0.0f32; bytes.len() / quant_block_bytes(kind.kind()) * quant_block_elems(kind.kind())];
+        assert!(dequantize_row(kind.kind(), bytes, &mut x).is_ok());
+        assert!(x.iter().all(|it| it.is_finite()));
+        x
+    }
+
+    // A model that has one format everywhere, with a tied head.
+    fn model_of(kind: QuantType, is_float: bool, layers: usize, threads: usize) -> CpuModel {
+        let config = CpuModelConfig {
+            n_layers: layers, hidden: 256, ff: 512, n_heads: 2, n_kv_heads: 1, head_dim: 128, vocab: 71, max_ctx: 24,
+            rms_eps: 0.00001, rope_theta: 10000.0, has_qk_norm: true, quant_type: kind,
+        };
+        let mut seed = 5u32;
+        let mut matrix = |rows: usize, cols: usize| {
+            let bytes = any_matrix(rows, cols, kind, &mut seed);
+            if is_float { CpuMatrix::F32(as_floats(kind, &bytes)) } else { CpuMatrix::Typed(kind, bytes) }
+        };
+        let mut all = Vec::new();
+        for _ in 0..layers {
+            all.push(CpuLayer {
+                attn_norm: vec![1.0; 256], ffn_norm: vec![1.0; 256], q_norm: vec![1.0; 128], k_norm: vec![1.0; 128],
+                q: matrix(256, 256), k: matrix(128, 256), v: matrix(128, 256), o: matrix(256, 256),
+                gate: matrix(512, 256), up: matrix(512, 256), down: matrix(256, 512),
+            });
+        }
+        let embedding = matrix(71, 256);
+        CpuModel::new(config, embedding, all, vec![1.0; 256], None, threads)
+    }
+
+    #[test]
+    fn formats_have_the_numbers_of_ggml() {
+        for kind in QuantType::ALL {
+            assert_eq!(QuantType::from_ggml(ggml_quants::quant_type_id(kind.kind())), Some(kind));
+            assert_eq!(Some(kind.row_bytes(512)), ggml_quants::quant_row_bytes(kind.kind(), 512));
+        }
+        // Numbers of formats that upstream removed or keeps for itself.
+        for id in [4u32, 5, 9, 24, 31, 1000] {
+            assert_eq!(QuantType::from_ggml(id), None);
+        }
+    }
+
+    // Each format runs a whole model: near the model with the same weights as floats, and with the same
+    // bits for any number of threads and for a prompt as a batch.
+    #[test]
+    fn every_format_runs_a_model() {
+        for kind in QuantType::ALL {
+            // Q6_K has weights fine enough to show that its activations have eight bits, as ggml's do:
+            // of twenty models like this one the worst was 0.057 away. The others stay below 0.001.
+            let near = if kind == QuantType::Q6_K { 0.06 } else { 0.005 };
+            let mut floats = model_of(kind, true, 1, 2);
+            let mut one = model_of(kind, false, 1, 1);
+            let mut pool = model_of(kind, false, 1, 3);
+            let mut batch = model_of(kind, false, 1, 3);
+            let tokens: Vec<u32> = (0u32..14).map(|i| (i * 31 + 5) % 71).collect();
+            for (pos, &token) in tokens.iter().enumerate() {
+                floats.forward_token(token as usize, pos);
+                let next = one.forward_token(token as usize, pos);
+                assert_eq!(pool.forward_token(token as usize, pos), next);
+                assert_eq!(one.logits(), pool.logits());
+                let size = floats.logits().iter().fold(0.0f32, |a, it| a.max(it.abs()));
+                assert!(size > 0.0 && size.is_finite());
+                for (a, b) in one.logits().iter().zip(floats.logits()) {
+                    assert!((a - b).abs() <= size * near, "{kind:?} at {pos}: {a} and {b} of {size}");
+                }
+            }
+            assert!(batch.prefill_batch(&tokens).is_ok());
+            assert_eq!(batch.logits(), one.logits());
+        }
+    }
+
+    // A caller that has the hidden states can run any of the layers here.
+    #[test]
+    fn layers_one_by_one_have_the_bits_of_the_model() {
+        for kind in [QuantType::Q8_0, QuantType::Q5_K] {
+            let mut whole = model_of(kind, false, 3, 2);
+            let mut parts = model_of(kind, false, 3, 2);
+            let mut seed = 5u32;
+            for _ in 0usize..3 {
+                for (rows, cols) in [
+                    (256usize, 256usize), (128, 256), (128, 256), (256, 256), (512, 256), (512, 256), (256, 512),
+                ] {
+                    any_matrix(rows, cols, kind, &mut seed);
+                }
+            }
+            let embedding = as_floats(kind, &any_matrix(71, 256, kind, &mut seed));
+            for (pos, token) in [3usize, 70, 0, 41].into_iter().enumerate() {
+                let mut x = embedding[token * 256..token * 256 + 256].to_vec();
+                for layer in 0usize..3 {
+                    parts.forward_layer(layer, &mut x, pos);
+                }
+                assert_eq!(parts.forward_head(&x, pos), whole.forward_token(token, pos));
+                assert_eq!(parts.logits(), whole.logits());
+            }
+        }
+    }
+
+    // Lengths with and without a tail, against the direct formulas.
+    #[test]
+    fn vector_softmax_and_swiglu_are_close() {
+        for n in [1usize, 7, 8, 9, 40, 77] {
+            let x: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 6.0).collect();
+            let mut p = x.clone();
+            softmax_inplace(&mut p);
+            let total: f64 = x.iter().map(|&it| (it as f64).exp()).sum();
+            for (p, x) in p.iter().zip(&x) {
+                let exact = (*x as f64).exp() / total;
+                assert!((*p as f64 - exact).abs() <= exact * 2e-6);
+            }
+            let mut gate = x.clone();
+            let up: Vec<f32> = x.iter().map(|it| 1.5 - it).collect();
+            swiglu_inplace(&mut gate, &up);
+            for ((y, x), up) in gate.iter().zip(&x).zip(&up) {
+                let exact = *x as f64 / (1.0 + (-*x as f64).exp()) * *up as f64;
+                assert!((*y as f64 - exact).abs() <= exact.abs() * 2e-6 + 1e-12);
+            }
+        }
+    }
+
+    // ---- Drafts
+
+    // The greedy tokens after a prompt, by the path that knows no batches and no drafts.
+    fn one_by_one(model: &mut CpuModel, prompt: &[u32], count: usize) -> Vec<u32> {
+        let mut next = 0;
+        for (pos, &token) in prompt.iter().enumerate() {
+            next = model.forward_token_argmax(token as usize, pos);
+        }
+        let mut all = vec![next as u32];
+        for pos in prompt.len()..prompt.len() + count - 1 {
+            next = model.forward_token_argmax(next, pos);
+            all.push(next as u32);
+        }
+        all
+    }
+
+    // Any tokens, so that a row's token is not what the row before it picks.
+    #[test]
+    fn every_row_of_a_pass_picks_what_one_token_does() {
+        let tokens = prompt(5 + 33);
+        let mut serial = mixed_model(1, 40);
+        let expected: Vec<u32> =
+            tokens.iter().enumerate().map(|(pos, &it)| serial.forward_token_argmax(it as usize, pos) as u32).collect();
+        for threads in [1usize, 3, 16] {
+            let mut model = mixed_model(threads, 40);
+            let mut picks = Vec::new();
+            for rows in (1usize..=17).chain([24, 25, 32, 33]) {
+                assert!(model.prefill_batch_at(&tokens[..5], 0).is_ok());
+                assert!(model.verify_batch_at(&tokens[5..5 + rows], 5, &mut picks).is_ok());
+                assert_eq!(picks, expected[5..5 + rows]);
+                assert!(model.logits().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn every_format_picks_the_same_in_a_pass() {
+        for kind in QuantType::ALL {
+            let tokens: Vec<u32> = (0..20).map(|it| it * 29 % 71).collect();
+            let mut serial = model_of(kind, false, 2, 1);
+            let expected: Vec<u32> =
+                tokens.iter().enumerate().map(|(pos, &it)| serial.forward_token_argmax(it as usize, pos) as u32).collect();
+            let mut model = model_of(kind, false, 2, 4);
+            let mut picks = Vec::new();
+            for rows in [1usize, 2, 4, 5, 8, 11, 16] {
+                assert!(model.prefill_batch_at(&tokens[..4], 0).is_ok());
+                assert!(model.verify_batch_at(&tokens[4..4 + rows], 4, &mut picks).is_ok());
+                assert_eq!(picks, expected[4..4 + rows]);
+            }
+        }
+    }
+
+    // A draft that is right up to each depth, and wrong there. Whatever the rows after it left in the context, the
+    // model goes on with the bits of one that never saw a draft.
+    #[test]
+    fn a_rejection_at_any_depth_leaves_no_trace() {
+        let start = prompt(6);
+        let truth = one_by_one(&mut mixed_model(1, 40), &start, 24);
+        let mut serial = mixed_model(1, 40);
+        for (pos, &token) in start.iter().chain(&truth).enumerate() {
+            serial.forward_token(token as usize, pos);
+        }
+        let mut model = mixed_model(4, 40);
+        for drafted in [1usize, 3, 4, 7, 8, 15] {
+            for depth in 0..=drafted {
+                assert_eq!(model.prefill_batch_at(&start, 0), Ok(truth[0] as usize));
+                let mut rows = truth[..=drafted].to_vec();
+                for token in &mut rows[1..][depth..] {
+                    *token = (*token + 1) % 523;
+                }
+                let mut picks = Vec::new();
+                assert_eq!(model.verify_batch_at(&rows, 6, &mut picks), Ok(depth));
+                assert_eq!(picks.len(), drafted + 1);
+                assert_eq!(picks[..=depth], truth[1..=depth + 1]);
+                // The rejected rows are gone, so nothing can be put after them.
+                let next = 6 + depth + 1;
+                assert_eq!(model.verify_batch_at(&[0], next + 1, &mut picks), Err(CpuError::ContextOverflow));
+                assert_eq!(picks.len(), drafted + 1);
+                for pos in next..next + 3 {
+                    let token = truth[pos - 6] as usize;
+                    let expected = serial.forward_token(token, pos);
+                    assert_eq!(model.forward_token(token, pos), expected);
+                    assert_eq!(model.logits(), serial.logits());
+                }
+                // The comparison dropped what the serial model had after it.
+                for pos in next + 3..30 {
+                    serial.forward_token(truth[pos - 6] as usize, pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pass_may_end_with_the_context_and_a_refused_one_changes_nothing() {
+        let start = prompt(6);
+        let truth = one_by_one(&mut mixed_model(1, 10), &start, 5);
+        let mut model = mixed_model(2, 10);
+        let mut picks = vec![7];
+        assert_eq!(model.prefill_batch(&start), Ok(truth[0] as usize));
+        let logits = model.logits().to_vec();
+        assert_eq!(model.verify_batch_at(&[], 6, &mut picks), Err(CpuError::EmptyPrompt));
+        assert_eq!(model.verify_batch_at(&[0; 5], 6, &mut picks), Err(CpuError::ContextOverflow));
+        assert_eq!(model.verify_batch_at(&[0], 7, &mut picks), Err(CpuError::ContextOverflow));
+        assert_eq!(model.verify_batch_at(&[0], usize::MAX, &mut picks), Err(CpuError::ContextOverflow));
+        assert_eq!(model.verify_batch_at(&[truth[0], 523], 6, &mut picks), Err(CpuError::TokenOutOfRange));
+        assert_eq!(model.logits(), &logits[..]);
+        assert_eq!(picks, [7]);
+        assert_eq!(model.verify_batch_at(&truth[..4], 6, &mut picks), Ok(3));
+        assert_eq!(picks, truth[1..]);
+        assert_eq!(model.verify_batch_at(&[0], 10, &mut picks), Err(CpuError::ContextOverflow));
+        // More rows than a pass has.
+        let mut large = mixed_model(1, 140);
+        assert_eq!(large.verify_batch_at(&[0; 129], 0, &mut picks), Err(CpuError::ContextOverflow));
+        assert!(large.verify_batch_at(&[0; 128], 0, &mut picks).is_ok());
+    }
+
+    // The head goes out in tasks of 256 rows. The first of equal scores has to win in and across them, and a score
+    // that is no number never wins, but in row 0 it is never beaten.
+    #[test]
+    fn a_pass_breaks_ties_as_one_token_does() {
+        for first in [0.0f32, f32::NAN] {
+            let c = CpuModelConfig {
+                n_layers: 1, hidden: 2, ff: 2, n_heads: 1, n_kv_heads: 1,
+                head_dim: 2, vocab: 515, max_ctx: 16, rms_eps: 0.00001,
+                rope_theta: 10000.0, has_qk_norm: false, quant_type: QuantType::Q8_0,
+            };
+            let mut data = vec![0.0; 1030];
+            data[0] = first;
+            for (row, x, y) in [(257, 1.0, 0.0), (514, 1.0, 0.0), (300, f32::NAN, 0.0), (40, 0.0, 1.0), (41, 0.0, 1.0), (256, 0.0, -1.0)] {
+                data[2 * row] = x;
+                data[2 * row + 1] = y;
+            }
+            // The layer adds nothing, so the scores are those of the tokens' own rows.
+            let model = |threads: usize| {
+                let none = || CpuMatrix::F32(vec![0.0; 4]);
+                let layer = CpuLayer {
+                    attn_norm: vec![1.0; 2], ffn_norm: vec![1.0; 2], q_norm: Vec::new(), k_norm: Vec::new(),
+                    q: none(), k: none(), v: none(), o: none(), gate: none(), up: none(), down: none(),
+                };
+                CpuModel::new(c, CpuMatrix::F32(data.clone()), vec![layer], vec![1.0; 2], None, threads)
+            };
+            let tokens = [257u32, 514, 40, 256, 5, 300, 41, 257, 7, 40, 514];
+            let mut serial = model(1);
+            let expected: Vec<u32> =
+                tokens.iter().enumerate().map(|(pos, &it)| serial.forward_token_argmax(it as usize, pos) as u32).collect();
+            if first == 0.0 {
+                assert_eq!(expected[..5], [257, 257, 40, 256, 0]);
+            } else {
+                assert!(expected.iter().all(|&it| it == 0));
+            }
+            for threads in [1usize, 4] {
+                let mut picks = Vec::new();
+                for rows in 1..=tokens.len() {
+                    assert!(model(threads).verify_batch_at(&tokens[..rows], 0, &mut picks).is_ok());
+                    assert_eq!(picks, expected[..rows]);
+                }
+            }
+        }
+    }
+
+    // Whole runs, with the drafter, with drafts that are always right or wrong, and with random ones. An end token may
+    // come anywhere in a round, and then the tokens up to it are those of decoding one by one.
+    #[test]
+    fn runs_with_drafts_give_the_tokens_of_runs_without() {
+        let start = [prompt(9), prompt(9)].concat();
+        let count = 40;
+        let truth = one_by_one(&mut mixed_model(1, 64), &start, count);
+        let mut model = mixed_model(4, 64);
+        for kind in 0usize..4 {
+            let mut seed = 77u32;
+            let first = model.prefill_batch_at(&start, 0).unwrap();
+            let mut drafter = spec::Drafter::new(&start, first as u32, 4);
+            let (mut draft, mut picks) = (Vec::new(), Vec::new());
+            while drafter.history().len() < start.len() + count {
+                let pos = drafter.history().len() - 1;
+                let made = pos + 1 - start.len();
+                let room = (count - made - 1).min(spec::DRAFT);
+                if kind == 0 {
+                    drafter.draft(room, &mut draft);
+                } else {
+                    let wrong = |it: u32| if kind == 1 { it } else { (it + 1) % 523 };
+                    draft = truth[made..made + room].iter().map(|&it| wrong(it)).collect();
+                    if kind == 3 {
+                        let right = byte(&mut seed) as usize % (room + 1);
+                        draft[..right].copy_from_slice(&truth[made..made + right]);
+                    }
+                }
+                let rows = [&drafter.history()[pos..], &draft[..]].concat();
+                let accepted = model.verify_batch_at(&rows, pos, &mut picks).unwrap();
+                assert_eq!(drafter.settle(&draft, &picks), accepted);
+                assert_eq!(drafter.history().len(), pos + 1 + accepted + 1);
+                assert!(kind != 1 || accepted == room);
+                assert!(kind != 2 || accepted == 0);
+            }
+            assert_eq!(drafter.history()[..start.len()], start[..]);
+            let given = &drafter.history()[start.len()..];
+            assert_eq!(given, truth);
+            for end in &truth {
+                let until = |all: &[u32]| all.iter().position(|it| it == end);
+                assert_eq!(until(given), until(&truth));
+            }
+        }
+    }
+
+    #[test]
+    fn the_drafter_copies_what_came_before() {
+        let mut draft = vec![9];
+        // Nothing here came before.
+        spec::Drafter::new(&prompt(200), 522, 16).draft(15, &mut draft);
+        assert!(draft.is_empty());
+        // A copy goes on, and no further than there is room for.
+        let text = prompt(60);
+        let copy = |from: usize, to: usize| [&text[..], &text[from..to]].concat();
+        let mut drafter = spec::Drafter::new(&copy(10, 30), text[30], 16);
+        drafter.draft(99, &mut draft);
+        assert_eq!(draft, text[31..46]);
+        drafter.draft(4, &mut draft);
+        assert_eq!(draft, text[31..35]);
+        drafter.draft(0, &mut draft);
+        assert!(draft.is_empty());
+        // What repeats itself is guessed to go on, past the end of the tokens so far.
+        spec::Drafter::new(&[5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6], 7, 16).draft(15, &mut draft);
+        assert_eq!(draft, [5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7]);
+        // One replaced token doesn't end a copy.
+        let mut drafter = spec::Drafter::new(&copy(10, 30), text[30], 16);
+        let picks: Vec<u32> = [&text[31..34], &[400], &text[35..47]].concat();
+        assert_eq!(drafter.settle(&text[31..46], &picks), 3);
+        assert_eq!(drafter.history().last(), Some(&400));
+        drafter.draft(15, &mut draft);
+        assert!(draft.len() >= 2);
+        assert_eq!(draft, text[35..35 + draft.len()]);
+    }
+
+    // A machine on which more rows cost as much as more passes is better off without unsure drafts.
+    #[test]
+    fn the_drafter_learns_what_passes_cost() {
+        let text = [7u32, 8, 100, 101, 7, 8, 102, 103, 7];
+        let mut draft = Vec::new();
+        let mut drafter = spec::Drafter::new(&text, 8, 16);
+        drafter.draft(15, &mut draft);
+        assert_eq!(draft.first(), Some(&102));
+        drafter.timed(1, 1000);
+        for _ in 0..100 {
+            drafter.timed(2, 2000);
+            drafter.timed(16, 16000);
+        }
+        drafter.draft(15, &mut draft);
+        assert!(draft.is_empty());
+    }
+
+    // Text by chance looks like a copy now and then, and never goes on as one. Drafts are soon held back there, and
+    // are back when there is something to copy.
+    #[test]
+    fn the_drafter_holds_back_where_drafts_lose() {
+        let mut state = 1u32;
+        let mut text: Vec<u32> = (0..2000)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 16) % 40
+            })
+            .collect();
+        let novel = text.len();
+        text.extend_from_within(1000..1400);
+        let mut drafter = spec::Drafter::new(&text[..1], text[1], 16);
+        let mut draft = Vec::new();
+        let (mut wasted, mut passes) = (0, 0);
+        while drafter.history().len() < text.len() {
+            let at = drafter.history().len();
+            drafter.draft(text.len() - at - 1, &mut draft);
+            // After a wrong guess, a model picks what has nothing to do with the text.
+            let right = draft.iter().zip(&text[at..]).take_while(|(guess, token)| guess == token).count();
+            let mut picks = text[at..at + draft.len() + 1].to_vec();
+            for pick in &mut picks[right + 1..] {
+                *pick = 1000;
+            }
+            let accepted = drafter.settle(&draft, &picks);
+            assert_eq!(accepted, right);
+            if at < novel {
+                wasted += draft.len() - accepted;
+            } else {
+                passes += 1;
+            }
+            assert_eq!(drafter.history(), &text[..drafter.history().len()]);
+        }
+        assert!(wasted <= 50, "{wasted} guesses were wrong in {novel} tokens of noise");
+        assert!(passes <= 60, "a copy of 400 tokens took {passes} passes");
+    }
+}

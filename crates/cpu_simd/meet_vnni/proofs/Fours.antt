@@ -1,0 +1,165 @@
+-- What one turn of `meet_vnni8`'s loop adds, for two tokens and eight rows.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.State use joined, lane, size32, size8
+use RattleAssembly.Vector as V
+from RattleIntegers.Integer use ℤ
+from Rattle.meet.specs use at, cell, half, met, pair
+from Rattle.meet_vnni.crate.proofs.Factors use both, factor
+use Rattle.meet_vnni.crate.proofs.Small as S
+use Rattle.meet_vnni.crate.proofs.Sources as X
+from Rattle.meet_vnni.crate.proofs.Wide use
+    PicksBlock, blocks, dot, dot-lane, none-lane, none_of, picks-high, picks-low, plus, plus-lane,
+    repeats0, repeats1, repeats2, repeats3, shuffled, times, times-lane, twice, twice-lane, widened
+from Rattle.meet_vnni.specs use dup, word
+from native.List use length
+from native.Nat use add_right_comm, mod-eq_of_lt, mod-mul-mod
+from std.Bool use false
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+not_negative : (n : ℕ) → n ≤ 15 → widened n ≡ n
+not_negative n small = grind
+
+mod _ (w x : List ℕ)
+    (w-bytes : (i : ℕ) → i < 256 → at w i < 256)
+    (x-bytes : (i : ℕ) → i < 512 → at x i < 256) where
+  abbrev weight : (index : ℕ) → ℕ
+  weight i = min (at w i) 15
+
+  abbrev pub HasWeights : (j vector : ℕ) → Type 0
+  HasWeights j v = (b : ℕ) → b < 64 → lane size8 b v ≡ min (at w (32 * j + b % 32)) 15
+
+  pub has_weights : (j : ℕ) (g : ℕ → ℕ)
+      → j < 8
+      → ((b : ℕ) → b < 32 → g b ≡ at w (32 * j + b))
+      → HasWeights j
+          (twice (S.on_lanes (V.least false) size8 32 (S.spread 0x0f0f_0f0f) (joined size8 32 g)))
+  has_weights j g is_in same b is_byte =
+      let c = b % 32 in
+      let limit = S.fifteens-byte c omega in
+      let own = lane-joined size8 c 32 g omega in
+      let small = w-bytes (32 * j + c) omega in
+      twice-lane size8 32 b _ refl omega
+      ∙ lane-joined size8 c 32 _ omega
+      ∙ grind (limit, own, small, same c omega)
+
+  as-pairs : (i k : ℕ)
+      → pair w x i k + pair w x (i + 2) (k + 2)
+        ≡ at x (k + 0) * weight (i + 0) + at x (k + 1) * weight (i + 1) + at x (k + 2) * weight (i + 2)
+          + at x (k + 3) * weight (i + 3)
+  as-pairs i k =
+      let i0 : i + 0 ≡ i = omega in
+      let k0 : k + 0 ≡ k = omega in
+      let i3 : i + 2 + 1 ≡ i + 3 = omega in
+      let k3 : k + 2 + 1 ≡ k + 3 = omega in
+      rw (i0, k0, i3, k3) grind
+
+  mod _ (u : ℕ) (g : ℕ → ℕ) (is_turn : u < 8) (has_tokens : X.HasTokens x x-bytes u g) where
+    abbrev source : (blocks_order order : ℕ) → ℕ
+    source blocks_order order = shuffled order (blocks blocks_order (joined size8 64 g))
+
+    -- Four products. `i` and `k` are where their weights and activations start.
+    slot-lane : (blocks_order h order q sum v r i k : ℕ)
+        → PicksBlock blocks_order h
+        → h < 2
+        → ((m : ℕ) → m < 4 → order / 4 ^ m % 4 ≡ q)
+        → q < 4
+        → HasWeights (4 * h + q) v
+        → r < 16
+        → i ≡ 32 * (4 * h + q) + 4 * (r % 8)
+        → k ≡ 32 * (2 * u + r / 8) + 16 * h + 4 * q
+        → lane size32 r (dot sum (source blocks_order order) v)
+          ≡ (lane size32 r sum + (pair w x i k + pair w x (i + 2) (k + 2))) % 2 ^ 32
+    slot-lane blocks_order h order q sum v r i k picks is_half repeats is_part has is_in same_i same_k =
+        dot-lane sum _ v r _ (λ j. at x (k + j)) (λ j. weight (i + j)) is_in
+          (λ j is_byte. X.source-byte x x-bytes blocks_order h order q u r j k g is_turn has_tokens picks
+            is_half repeats is_part is_in same_k is_byte)
+          (λ j is_byte.
+            let own : lane size8 (4 * r + j) v ≡ weight (i + j) =
+              has (4 * r + j) omega ∙ ap weight omega in
+            rw own (not_negative (weight (i + j)) omega))
+          (as-pairs i k)
+
+    abbrev pub sixteen : (blocks_order a v0 v1 v2 v3 : ℕ) → ℕ
+    sixteen blocks_order a v0 v1 v2 v3 =
+        dot
+          (dot
+            (dot (dot (none_of a) (source blocks_order 0x00) v0) (source blocks_order 0x55) v1)
+            (source blocks_order 0xaa) v2)
+          (source blocks_order 0xff) v3
+
+    pub half-lane : (blocks_order h a v0 v1 v2 v3 r i k : ℕ)
+        → PicksBlock blocks_order h
+        → h < 2
+        → HasWeights (4 * h + 0) v0 × HasWeights (4 * h + 1) v1 × HasWeights (4 * h + 2) v2
+          × HasWeights (4 * h + 3) v3
+        → r < 16
+        → i ≡ 128 * h + 4 * (r % 8)
+        → k ≡ 32 * (2 * u + r / 8) + 16 * h
+        → lane size32 r (sixteen blocks_order a v0 v1 v2 v3)
+          ≡ (half w x i k + half w x (i + 2) (k + 2)) % 2 ^ 32
+    half-lane blocks_order h a v0 v1 v2 v3 r i k picks is_half has is_in same_i same_k =
+        let after0 = dot (none_of a) (source blocks_order 0x00) v0 in
+        let after1 = dot after0 (source blocks_order 0x55) v1 in
+        let after2 = dot after1 (source blocks_order 0xaa) v2 in
+        let one = slot-lane blocks_order h 0x00 0 (none_of a) v0 r i k picks is_half repeats0 omega has.0 is_in
+          omega omega in
+        let two = slot-lane blocks_order h 0x55 1 after0 v1 r (i + 32) (k + 4) picks is_half repeats1 omega
+          has.1 is_in omega omega in
+        let three = slot-lane blocks_order h 0xaa 2 after1 v2 r (i + 64) (k + 8) picks is_half repeats2 omega
+          has.2 is_in omega omega in
+        let four = slot-lane blocks_order h 0xff 3 after2 v3 r (i + 96) (k + 12) picks is_half repeats3 omega
+          has.3 is_in omega omega in
+        let moved : (n m : ℕ)
+            → pair w x (i + n + 2) (k + m + 2) ≡ pair w x (i + 2 + n) (k + 2 + m) =
+          λ n m. rw (add_right_comm i n 2, add_right_comm k m 2) refl in
+        rw (four, three, two, one, none-lane r a is_in, moved 32 4, moved 64 8, moved 96 12) omega
+
+    abbrev pub HasScale : (s : List ℤ) (vector : ℕ) → Type 0
+    HasScale s f = (r : ℕ) → r < 16 → lane size32 r f ≡ word (factor s (r % 8))
+
+    as-cell : (s : List ℤ) (r t : ℕ)
+        → r < length s
+        → (half w x (4 * r) (32 * t) + half w x (4 * r + 2) (32 * t + 2)
+            + (half w x (4 * r + 128) (32 * t + 16) + half w x (4 * r + 130) (32 * t + 18)))
+          * word (factor s r)
+          ≡ cell w x (dup s) r t
+    as-cell s r t is_in = let twice = both word s r is_in in rw (twice.0, twice.1) grind
+
+    -- `a` and `b` have the first sixteen products of each row and token, and the others.
+    pub turn-lane : (s : List ℤ) (out : List ℕ) (a b f r : ℕ) (old : ℕ → ℕ)
+        → length s ≡ 8
+        → HasScale s f
+        → ((r i k : ℕ) → r < 16 → i ≡ 128 * 0 + 4 * (r % 8) → k ≡ 32 * (2 * u + r / 8) + 16 * 0
+            → lane size32 r a ≡ (half w x i k + half w x (i + 2) (k + 2)) % 2 ^ 32)
+        → ((r i k : ℕ) → r < 16 → i ≡ 128 * 1 + 4 * (r % 8) → k ≡ 32 * (2 * u + r / 8) + 16 * 1
+            → lane size32 r b ≡ (half w x i k + half w x (i + 2) (k + 2)) % 2 ^ 32)
+        → r < 16
+        → old r ≡ at out (16 * u + r)
+        → old r < 2 ^ 32
+        → lane size32 r (plus (times (plus a b) f) (joined size32 16 old))
+          ≡ met w x (dup s) out (16 * u + r)
+    turn-lane s out a b f r old has_length has_scale is_a is_b is_in is_out fits =
+        let c = r % 8 in
+        let t = 2 * u + r / 8 in
+        let row : (16 * u + r) % 8 ≡ c = omega in
+        let token : (16 * u + r) / 8 ≡ t = omega in
+        let one = is_a r (4 * c) (32 * t) is_in omega omega in
+        let two = is_b r (4 * c + 128) (32 * t + 16) is_in omega omega in
+        let i2 : 4 * c + 128 + 2 ≡ 4 * c + 130 = omega in
+        let k2 : 32 * t + 16 + 2 ≡ 32 * t + 18 = omega in
+        let own : lane size32 r (joined size32 16 old) ≡ at out (16 * u + r) =
+          lane-joined size32 r 16 old is_in ∙ mod-eq_of_lt fits ∙ is_out in
+        let sum : lane size32 r (plus a b)
+            ≡ (half w x (4 * c) (32 * t) + half w x (4 * c + 2) (32 * t + 2)
+                + (half w x (4 * c + 128) (32 * t + 16) + half w x (4 * c + 130) (32 * t + 18)))
+              % 2 ^ 32 =
+          plus-lane r a b is_in ∙ rw (one, two, i2, k2) omega in
+        let all : lane size32 r (times (plus a b) f) ≡ cell w x (dup s) c t % 2 ^ 32 =
+          times-lane r (plus a b) f is_in
+          ∙ rw (sum, has_scale r is_in) (mod-mul-mod _ _ (2 ^ 32))
+          ∙ ap (λ n. n % 2 ^ 32) (as-cell s c t omega) in
+        plus-lane r _ _ is_in ∙ rw (all, own, row, token) omega

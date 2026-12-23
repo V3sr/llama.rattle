@@ -1,0 +1,514 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod cuda_driver;
+mod index;
+mod directory;
+mod run;
+mod generate;
+pub use run::execute;
+
+/// Text uses the embedded tokenizer. Explicit comma-separated IDs bypass BOS.
+/// A zero cache budget fits the cache to free VRAM after allocating the trunk.
+pub struct MoeCliConfig<'a> {
+    pub model: &'a str,
+    pub prompt: Option<&'a str>,
+    pub tokens: Option<&'a str>,
+    pub n: usize,
+    pub np: usize,
+    pub cache_mib: usize,
+    pub receipt: Option<&'a str>,
+}
+
+pub fn run_moe_generate(config: MoeCliConfig<'_>) -> std::result::Result<(),String> {
+    run_moe_generate_with_options(config,None,false)
+}
+
+/// Host limit is MiB. None auto-sizes the victim cache, Some(0) streams from disk.
+pub fn run_moe_generate_with_options(config: MoeCliConfig<'_>, host_limit: Option<usize>, warmup: bool)
+    -> std::result::Result<(),String> {
+    generate::generate(config,&[],false,host_limit,warmup)
+}
+
+use moe_gpu::cache::{Victims,host_slots};
+use cuda_driver::*;
+
+fn mem_kib(key: &str) -> Option<usize> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut fields = info.lines().find_map(|line| line.strip_prefix(key))?.split_whitespace();
+    let value = fields.next()?.parse::<usize>().ok()?;
+    if fields.next()? == "kB" { Some(value) } else { None }
+}
+
+use index::{Model, Result};
+use moe_gpu::dma::{Driver, Stream, Event};
+
+fn check(code: i32) -> Result<()> {
+    if code == 0 { Ok(()) } else { Err(format!("CUDA status {code}")) }
+}
+
+// Opt-in diagnostic for one uncaptured warm step. Preallocate all event
+// pairs before the measured interval to avoid timing event creation.
+struct Profile {
+    events: Vec<(u64,u64)>,
+    calls: Vec<usize>,
+    functions: [u64;4],
+}
+
+impl Profile {
+    fn mark(&mut self,f: u64,args: &[u64]) -> Result<(u64,u64)> {
+        let pair = *self.events.get(self.calls.len()).ok_or("profile overflow")?;
+        let index = if f == self.functions[0] {
+            match args.get(7) { Some(12) => 0, Some(14) => 1, _ => 2 }
+        } else if f == self.functions[1] { 3 }
+        else if f == self.functions[2] { 4 }
+        else if f == self.functions[3] { 5 }
+        else { 6 };
+        self.calls.push(index);
+        Ok(pair)
+    }
+
+    fn report(&self,wall_ns: u64) -> Result<()> {
+        let mut times = [0u64;7];
+        let mut counts = [0usize;7];
+        for (&i,&(start,end)) in self.calls.iter().zip(&self.events) {
+            if start == 0 || end == 0 { return Err("missing profile event".into()); }
+            let mut ms = 0f32;
+            check(unsafe { cuEventElapsedTime(&mut ms,start,end) })?;
+            times[i] += (ms*1e6) as u64;
+            counts[i] += 1;
+        }
+        eprintln!("profile q4_k q6_k f32 conv delta mx other: calls={counts:?} gpu_ns={times:?} wall_ns={wall_ns}");
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Context {
+    ctx: u64,
+    copy: u64,
+    compute: u64,
+    module: u64,
+    replay: u64,
+    profile: Option<std::cell::RefCell<Profile>>,
+    pinned: u64,
+    pool: Vec<u64>,
+}
+
+impl Context {
+    fn open() -> Result<Self> {
+        let mut c = Self::default();
+        let mut image = std::fs::read("ptx/moe/sm86_moe_w4a8.ptx").map_err(|e| format!("PTX: {e}"))?;
+        image.push(0);
+        let mut device = 0;
+        let mut module = 0;
+        unsafe {
+            check(cuInit(0))?;
+            check(cuDeviceGet(&mut device,0))?;
+            check(cuCtxCreate_v2(&mut c.ctx,0,device))?;
+            check(cuStreamCreate(&mut c.copy,1))?;
+            check(cuStreamCreate(&mut c.compute,0))?;
+            check(cuModuleLoadData(&mut module,image.as_ptr()))?;
+        }
+        c.module = module;
+        Ok(c)
+    }
+
+    fn free(&self) -> Result<usize> {
+        let mut free = 0;
+        let mut total = 0;
+        check(unsafe { cuMemGetInfo_v2(&mut free,&mut total) })?;
+        Ok(free)
+    }
+
+    fn alloc(&self, n: usize) -> Result<u64> {
+        if n == 0 { return Err("empty buffer".into()); }
+        let mut p = 0;
+        check(unsafe { cuMemAlloc_v2(&mut p,n) })?;
+        Ok(p)
+    }
+
+    fn event(&self,timing: bool) -> Result<u64> {
+        let mut e = 0;
+        check(unsafe { cuEventCreate(&mut e,if timing {0} else {2}) })?;
+        Ok(e)
+    }
+
+    fn write(&self, p: u64, data: &[u8]) -> Result<()> {
+        if p == 0 || data.is_empty() { return Err("empty upload".into()); }
+        check(unsafe { cuMemcpyHtoD_v2(p,data) })
+    }
+
+    fn zeros(&self, ptr: u64, len: usize) -> Result<()> {
+        if ptr == 0 || len == 0 { return Err("empty memset".into()); }
+        check(unsafe { cuMemsetD8Async(ptr,0,len,self.compute) })
+    }
+
+    fn read(&self, p: u64, n: usize) -> Result<Vec<u8>> {
+        if p == 0 || n == 0 || self.compute == 0 { return Err("empty read".into()); }
+        let mut b = vec![0u8;n];
+        unsafe {
+            check(cuStreamSynchronize(self.compute))?;
+            check(cuMemcpyDtoH_v2(b.as_mut_ptr(),p,n))?;
+        }
+        Ok(b)
+    }
+
+    fn symbol(&self, name: &[u8]) -> Result<u64> {
+        let mut f = 0;
+        if self.module == 0 || name.last() != Some(&0) { return Err("invalid symbol".into()); }
+        check(unsafe { cuModuleGetFunction(&mut f,self.module,name.as_ptr()) })?;
+        Ok(f)
+    }
+
+    fn launch(&self, f: u64, x: usize, y: usize, threads: u32, args: &[u64]) -> Result<()> {
+        let (gx,gy) = (x as u32,y as u32);
+        if f == 0 || gx == 0 || gy == 0 || threads == 0 || args.len() > 16 { return Err("bad grid".into()); }
+        let mut slots = [&0u64;16];
+        for (i,a) in args.iter().enumerate() { slots[i] = a; }
+        let p = Params { slots };
+        let mut stop = 0;
+        if let Some(profile) = &self.profile {
+            let (start,end) = profile.borrow_mut().mark(f,args)?;
+            if start == 0 || end == 0 || self.compute == 0 { return Err("bad profile".into()); }
+            check(unsafe { cuEventRecord(start,self.compute) })?;
+            stop = end;
+        }
+        check(unsafe { cuLaunchKernel(f,gx,gy,1,threads,1,1,0,self.compute,&p,0) })?;
+        if stop != 0 && self.compute != 0 { check(unsafe { cuEventRecord(stop,self.compute) })?; }
+        Ok(())
+    }
+
+    fn begin(&self) -> Result<()> {
+        if self.compute == 0 { return Err("no compute stream".into()); }
+        check(cuda_ptx::driver::cuStreamBeginCapture_v2(self.compute,1))
+    }
+
+    fn end(&mut self) -> Result<()> {
+        let mut graph = 0;
+        if self.compute == 0 { return Err("no compute stream".into()); }
+        check(cuda_ptx::driver::cuStreamEndCapture(self.compute,&mut graph))?;
+        if graph == 0 { return Err("empty graph".into()); }
+        let status = cuda_ptx::driver::cuGraphInstantiateWithFlags(&mut self.replay,graph,0);
+        check(cuda_ptx::driver::cuGraphDestroy(graph))?;
+        check(status)
+    }
+
+    fn replay_step(&self) -> Result<()> {
+        if self.compute == 0 || self.replay == 0 { return Err("invalid graph".into()); }
+        check(cuda_ptx::driver::cuGraphLaunch(self.replay,self.compute))
+    }
+
+    fn sync(&self) -> Result<()> {
+        for s in [self.copy,self.compute] {
+            if s != 0 { check(unsafe { cuStreamSynchronize(s) })?; }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // Destroying this private context releases its device allocations,
+        // events, streams and module, including on partial initialization.
+        unsafe {
+            for s in [self.copy,self.compute] {
+                if s != 0 { let _ = cuStreamSynchronize(s); }
+            }
+            if self.replay != 0 { let _ = cuda_ptx::driver::cuGraphExecDestroy(self.replay); }
+            for &base in &self.pool {
+                if base != 0 { let _ = cuMemFreeHost(base); }
+            }
+            if self.pinned != 0 { let _ = cuMemFreeHost(self.pinned); }
+            if self.ctx != 0 { let _ = cuCtxDestroy_v2(self.ctx); }
+        }
+    }
+}
+
+struct Backend {
+    c: Context,
+    model: Model,
+    np: usize,
+    cache: u64,
+    scratch: Vec<(Option<usize>,Vec<u8>)>,
+    host_limit: Option<usize>,
+    host_ptrs: Vec<u64>,
+    victims: Victims,
+    device_pages: Vec<Option<usize>>,
+    demotions: usize,
+    ready: Vec<u64>,
+    consumed: Vec<u64>,
+    // Independent ring of pinned pages. Its events outlive VRAM evictions.
+    staging: Vec<u64>,
+    timers: Vec<(u64,u64)>,
+    misses: usize,
+    reads: usize,
+    groups: usize,
+    input: u64,
+    middle: u64,
+    output: u64,
+    table: u64,
+    ids: u64,
+    routes: u64,
+    embeddings: std::collections::HashMap<usize,Vec<u8>>,
+    route_reads: usize,
+    probe: bool,
+    sample: bool,
+    update: u64,
+    bind: u64,
+    mx: u64,
+    single: u64,
+    batch: u64,
+}
+
+impl Backend {
+    fn new(c: Context, model: Model, np: usize, host_limit: Option<usize>) -> Result<Self> {
+        let n = np * model.k;
+        Ok(Self {
+            input: c.alloc(np * model.latent * 4)?,
+            middle: c.alloc(n * model.ff * 4)?,
+            output: c.alloc(n * model.latent * 4)?,
+            table: c.alloc(model.blocks.len()*model.experts*8)?,
+            embeddings:std::collections::HashMap::new(),route_reads:0,probe:false,
+            sample:std::env::var("RATTLE_MOE_PROFILE").ok().as_deref() == Some("1"),
+            update:c.symbol(b"moe_update_page\0")?,
+            ids: c.alloc(n * 4)?,
+            routes: c.alloc(np * 4)?,
+            bind: c.symbol(b"moe_bind\0")?,
+            mx: c.symbol(b"moe_expert_mxfp4_gemv\0")?,
+            single: c.symbol(b"moe_expert_w4a8_gemv\0")?,
+            batch: c.symbol(b"moe_superbatch_gemm\0")?,
+            host_limit,host_ptrs:Vec::new(),victims:Victims::new(0),device_pages:Vec::new(),demotions:0,
+            c,model,np,cache:0,scratch:vec![(None,Vec::new());8],ready:Vec::new(),consumed:Vec::new(),
+            staging:Vec::new(),timers:Vec::new(),misses:0,reads:0,groups:0,
+        })
+    }
+
+    fn prepare_pages(&mut self, bytes: usize, slots: usize) -> Result<()> {
+        self.cache = self.c.alloc(bytes)?;
+        self.c.zeros(self.table,self.model.blocks.len()*self.model.experts*8)?;
+        for _ in 0..slots {
+            self.ready.push(self.c.event(false)?);
+            self.consumed.push(self.c.event(false)?);
+        }
+        // At most one miss per route. Read the elapsed times after the
+        // forward pass, before reusing these event pairs.
+        for _ in 0..self.np*self.model.k*self.model.blocks.len() {
+            self.timers.push((self.c.event(true)?,self.c.event(true)?));
+        }
+        // A bounded staging ring also works when the checkpoint exceeds RAM.
+        let count = (2*self.np*self.model.k).min((64<<20)/self.model.width());
+        let size = count * self.model.width();
+        if size == 0 { return Err("no staging space".into()); }
+        check(unsafe { cuMemHostAlloc(&mut self.c.pinned,size,0) })?;
+        for _ in 0..count { self.staging.push(self.c.event(false)?); }
+        self.device_pages = vec![None;slots];
+        // Cap the initial commitment, then recheck available RAM before
+        // each chunk in case other processes grew during allocation.
+        let width = self.model.width();
+        let remaining = self.model.blocks.len()*self.model.experts-slots;
+        let available = || mem_kib("MemAvailable:").unwrap_or(0).saturating_mul(1024);
+        let target = host_slots(available(),remaining,width,self.host_limit);
+        while target >= 2 && self.host_ptrs.len() < target {
+            let n = host_slots(available(),target-self.host_ptrs.len(),width,None)
+                .min((256<<20)/width);
+            let bytes = n*width;
+            if bytes == 0 { break; }
+            let mut base = 0;
+            let status = unsafe { cuMemHostAlloc(&mut base,bytes,0) };
+            if status == 2 { break; } // CUDA_ERROR_OUT_OF_MEMORY: use the partial pool.
+            check(status)?;
+            self.c.pool.push(base);
+            for i in 0..n { self.host_ptrs.push(base+(i*width) as u64); }
+        }
+        self.victims = Victims::new(self.host_ptrs.len());
+        Ok(())
+    }
+
+    fn host_bytes(&self) -> usize { self.host_ptrs.len()*self.model.width() }
+
+    fn read_pages(&mut self,pages: &[usize]) -> Result<()> {
+        let m = &self.model;
+        let buffers = &mut self.scratch[..pages.len()];
+        if pages.len() == 1 {
+            m.page(pages[0],&mut buffers[0].1,0)?;
+        } else {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = buffers.iter_mut().enumerate().map(|(lane,buf)| {
+                    scope.spawn(move || m.page(pages[lane],&mut buf.1,lane))
+                }).collect();
+                for job in jobs {
+                    job.join().map_err(|_| "expert reader stopped")??;
+                }
+                Ok::<(),String>(())
+            })?;
+        }
+        for (buf,&page) in buffers.iter_mut().zip(pages) { buf.0 = Some(page); }
+        Ok(())
+    }
+
+    fn transfer(&mut self, page: usize, offset: usize, bytes: usize) -> Result<()> {
+        if bytes != self.model.width() || bytes == 0 || offset % bytes != 0
+            || offset / bytes >= self.ready.len() || self.c.pinned == 0 { return Err("bad copy".into()); }
+        let slot = offset/bytes;
+        let dst = self.cache + offset as u64;
+        let stream = self.c.copy;
+        if dst == 0 || stream == 0 { return Err("bad DMA handle".into()); }
+        // The pipeline has already queued the old consumer fence. Both
+        // directions use Copy, so no CPU access or additional fence is
+        // needed for a victim page, even on an immediate re-promotion.
+        let (incoming,outgoing) = self.victims.exchange(page,self.device_pages[slot]);
+        if let Some(i) = outgoing {
+            let ptr = self.host_ptrs[i];
+            if ptr == 0 { return Err("invalid victim pointer".into()); }
+            check(unsafe { cuMemcpyDtoHAsync_v2(ptr,dst,bytes,stream) })?;
+            self.demotions += 1;
+        }
+        // Publish on Compute, ordered after prior projections. The layer
+        // cannot consume this pointer before its Copy Ready wait.
+        self.c.launch(self.update,1,1,1,&[self.table,page as u64,dst,
+            self.device_pages[slot].map_or(u64::MAX,|p| p as u64)])?;
+        self.device_pages[slot] = Some(page);
+        let mut event = 0;
+        let src = if let Some(i) = incoming {
+            self.host_ptrs[i]
+        } else {
+            // Predictions and tiny caches can bypass the batch reader.
+            if !self.scratch.iter().any(|b| b.0 == Some(page)) { self.read_pages(&[page])?; }
+            let buf = self.scratch.iter_mut().find(|b| b.0 == Some(page)).ok_or("missing page")?;
+            buf.0 = None;
+            let data = &buf.1;
+            let i = self.reads % self.staging.len();
+            let ptr = self.c.pinned + (i*bytes) as u64;
+            event = self.staging[i];
+            if data.len() != bytes || data.is_empty() || ptr == 0 || event == 0 { return Err("bad staging page".into()); }
+            unsafe {
+                if self.reads >= self.staging.len() { check(cuEventSynchronize(event))?; }
+                memmove(ptr,data);
+            }
+            self.reads += 1;
+            ptr
+        };
+        if src == 0 { return Err("invalid DMA source".into()); }
+        let (start,end) = self.timers[self.misses%self.timers.len()];
+        if start == 0 || end == 0 { return Err("bad timer".into()); }
+        unsafe {
+            check(cuEventRecord(start,stream))?;
+            check(cuMemcpyHtoDAsync_v2(dst,src,bytes,stream))?;
+            check(cuEventRecord(end,stream))?;
+            if event != 0 { check(cuEventRecord(event,stream))?; }
+        }
+        self.misses += 1;
+        Ok(())
+    }
+
+    fn copy_ns(&self, first: usize) -> Result<u64> {
+        let mut ns = 0;
+        for i in first..self.misses {
+            let (start,end) = self.timers[i%self.timers.len()];
+            if start == 0 || end == 0 { return Err("bad timer".into()); }
+            let mut ms = 0f32;
+            check(unsafe { cuEventElapsedTime(&mut ms,start,end) })?;
+            ns += (ms*1000000.0) as u64;
+        }
+        Ok(ns)
+    }
+
+    fn handles(&self, on: Stream, event: Event, slot: usize) -> (u64,u64) {
+        let s = match on { Stream::Copy => self.c.copy, Stream::Compute => self.c.compute };
+        let e = match event { Event::Ready => self.ready[slot], Event::Consumed => self.consumed[slot] };
+        (s,e)
+    }
+
+    fn embedding_rows(&mut self,ids: &[usize]) -> Result<Vec<u8>> {
+        let mut data = Vec::with_capacity(ids.len()*self.model.hidden*4);
+        for &id in ids {
+            if !self.embeddings.contains_key(&id) {
+                // Bound long continuous queues to one full 8 x 256 context.
+                if self.embeddings.len() >= 2048 { self.embeddings.clear(); }
+                self.embeddings.insert(id,self.model.embeddings(&[id])?);
+            }
+            data.extend_from_slice(&self.embeddings[&id]);
+        }
+        Ok(data)
+    }
+
+    fn grouped_mx(&self,layer: usize,probe: bool) -> Result<()> {
+        let m = &self.model;
+        let (h,f,k,e) = (m.latent as u64,m.ff as u64,m.k as u64,m.experts as u64);
+        let n = self.np*m.k;
+        let table = self.table + layer as u64*e*8;
+        let tag = if probe { layer as u64+1 } else { 0 };
+        self.c.launch(self.mx,m.ff/8,n,256,&[table,self.ids,self.input,self.middle,
+            f,h,k,e,n as u64,0,0,tag])?;
+        self.c.launch(self.mx,m.latent/8,n,256,&[table,self.ids,self.middle,self.output,
+            h,f,1,e,n as u64,0,1,tag])
+    }
+
+    fn project(&self, page: usize, slot: usize, group: &[i32], k: usize) -> Result<()> {
+        let m = &self.model;
+        let count = group.len();
+        if count == 0 || count > self.np || count > 8 || k != m.k { return Err("bad group".into()); }
+        let mut packed = 0u64;
+        for (i,&r) in group.iter().enumerate() {
+            if r < 0 || r > 255 || r as usize >= self.np*k { return Err("bad route".into()); }
+            packed |= (r as u64) << (8*i);
+        }
+        let ptr = self.cache + (slot*m.width()) as u64;
+        let table = self.table + (page/m.experts*m.experts*8) as u64;
+        self.c.launch(self.bind,1,1,32,&[table,self.routes,(page % m.experts) as u64,ptr,packed,count as u64])?;
+        let (h,f,k,e) = (m.latent as u64,m.ff as u64,k as u64,m.experts as u64);
+        if m.mx() {
+            self.c.launch(self.mx,m.ff/8,count,256,&[table,self.ids,self.input,self.middle,
+                f,h,k,e,count as u64,self.routes,0,0])?;
+            self.c.launch(self.mx,m.latent/8,count,256,&[table,self.ids,self.middle,self.output,
+                h,f,1,e,count as u64,self.routes,1,0])
+        } else if self.np == 1 {
+            let rank = group[0] as u64;
+            self.c.launch(self.single,m.ff/32,1,256,&[self.table,self.ids+4*rank,self.input,
+                self.output+4*h*rank,h,f,1,e,1])
+        } else {
+            self.c.launch(self.batch,m.ff/32,(count+3)/4,256,&[ptr,self.routes,self.input,self.output,
+                h,f,k,count as u64])
+        }
+    }
+}
+
+fn ok(r: Result<()>) -> bool {
+    if let Err(e) = r { eprintln!("{e}"); false } else { true }
+}
+
+impl Driver for Backend {
+    fn prepare(&mut self, _: usize, bytes: usize, slots: usize) -> bool {
+        ok(self.prepare_pages(bytes,slots))
+    }
+    fn wait(&mut self, on: Stream, event: Event, slot: usize) -> bool {
+        let (s,e) = self.handles(on,event,slot);
+        s != 0 && e != 0 && ok(check(unsafe { cuStreamWaitEvent(s,e,0) }))
+    }
+    fn record(&mut self, on: Stream, event: Event, slot: usize) -> bool {
+        let (s,e) = self.handles(on,event,slot);
+        s != 0 && e != 0 && ok(check(unsafe { cuEventRecord(e,s) }))
+    }
+    fn resident(&self,page: usize) -> bool { self.victims.contains(page) }
+    fn read_batch(&mut self,pages: &[usize]) -> bool { ok(self.read_pages(pages)) }
+    fn upload(&mut self, host: usize, device: usize, bytes: usize) -> bool {
+        bytes > 0 && ok(self.transfer(host/bytes,device,bytes))
+    }
+    fn launch(&mut self, page: usize, slot: usize, group: &[i32], k: usize) -> bool {
+        self.groups += 1;
+        ok(self.project(page,slot,group,k))
+    }
+    fn grouped(&self) -> bool { true }
+    fn project_layer(&mut self,layer: usize,groups: usize) -> bool {
+        self.groups += groups;
+        let m = &self.model;
+        if m.mx() { return ok(self.grouped_mx(layer,false)); }
+        // W4A8 already fuses both projections. Grid Y spans flat routes.
+        let table = self.table + (layer*m.experts*8) as u64;
+        let count = self.np*m.k;
+        ok(self.c.launch(self.single,m.ff/32,count,256,&[table,self.ids,self.input,self.output,
+            m.latent as u64,m.ff as u64,m.k as u64,m.experts as u64,count as u64]))
+    }
+    fn synchronize(&mut self) -> bool { ok(self.c.sync()) }
+}

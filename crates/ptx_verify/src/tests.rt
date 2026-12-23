@@ -1,0 +1,553 @@
+//! Comprehensive positive tests + mandatory negative mutant tests for `crates/ptx_verify`.
+//! Covers all 6 required negative mutant categories + extras + inline smoke fixture.
+
+#![dialect(Rust)]
+
+use crate::BufCap;
+use crate::analyzer::{IndexPattern, KernelCert, verify_kernel_static};
+use crate::certs::{
+    INLINE_SMOKE_CERTS, LaunchSpec, verify_launch_residual, verify_module_with_certs,
+};
+use crate::kernel_check::{
+    MODE_RO, MODE_RW, TAINT_UNIFORM, TAINT_VARYING, TAINT_WARP,
+    check_barrier_uniform, check_cp_async_double_buf, check_global_access,
+    check_launch_non_aliasing, check_linear_1d_grid, check_mixed_radix_2d,
+    check_mixed_radix_3d, check_quotient_uniform, check_shared_access,
+    intervals_disjoint, taint_join,
+};
+use crate::parser::{VerifyError, parse_ptx_module};
+
+const INLINE_UTILITIES_PTX: &[u8] = br#".version 9.0
+.target sm_80
+.address_size 64
+
+.visible .entry vec_add_f32(.param .u64 x, .param .u64 y, .param .u64 dst, .param .u32 n)
+{
+    .reg .u32 r<5>;
+    .reg .u64 d<5>;
+    .reg .f32 f<3>;
+    .reg .pred p;
+    mov.u32 r0, %ctaid.x;
+    mov.u32 r1, %ntid.x;
+    mov.u32 r2, %tid.x;
+    mad.lo.u32 r3, r0, r1, r2;
+    ld.param.u32 r4, [n];
+    setp.ge.u32 p, r3, r4;
+    @p ret;
+    ld.param.u64 d0, [x];
+    ld.param.u64 d1, [y];
+    ld.param.u64 d2, [dst];
+    mul.wide.u32 d3, r3, 4;
+    add.u64 d0, d0, d3;
+    add.u64 d1, d1, d3;
+    add.u64 d2, d2, d3;
+    ld.global.f32 f0, [d0];
+    ld.global.f32 f1, [d1];
+    add.f32 f2, f0, f1;
+    st.global.f32 [d2], f2;
+    ret;
+}
+
+.visible .entry argmax_f32(.param .u64 x, .param .u64 ids, .param .u32 cols)
+{
+    .reg .u32 r<5>;
+    .reg .u64 d<5>;
+    .reg .f32 f<2>;
+    .reg .pred p;
+    mov.u32 r0, %ctaid.x;
+    ld.param.u32 r1, [cols];
+    ld.param.u64 d0, [x];
+    ld.param.u64 d1, [ids];
+    mul.wide.u32 d2, r0, 4;
+    add.u64 d1, d1, d2;
+    cvt.u64.u32 d3, r1;
+    mad.lo.u64 d0, d2, d3, d0;
+    mov.f32 f0, 0fFF800000;
+    mov.u32 r2, 0;
+    mov.u32 r3, 0;
+scan:
+    setp.ge.u32 p, r2, r1;
+    @p bra done;
+    ld.global.f32 f1, [d0];
+    setp.gt.f32 p, f1, f0;
+    @p mov.f32 f0, f1;
+    @p mov.u32 r3, r2;
+    add.u64 d0, d0, 4;
+    add.u32 r2, r2, 1;
+    bra scan;
+done:
+    st.global.u32 [d1], r3;
+    ret;
+}
+
+.visible .entry rmsnorm_f32(.param .u64 x, .param .u64 weight, .param .u64 dst,
+                            .param .u32 cols, .param .f32 eps)
+{
+    .reg .u32 r<4>;
+    .reg .u64 d<7>;
+    .reg .f32 f<6>;
+    .reg .pred p;
+    mov.u32 r0, %ctaid.x;
+    ld.param.u32 r1, [cols];
+    setp.eq.u32 p, r1, 0;
+    @p ret;
+    ld.param.u64 d0, [x];
+    ld.param.u64 d1, [weight];
+    ld.param.u64 d2, [dst];
+    mul.wide.u32 d3, r0, r1;
+    shl.b64 d3, d3, 2;
+    add.u64 d0, d0, d3;
+    add.u64 d2, d2, d3;
+    mov.u64 d4, d0;
+    mov.u32 r2, 0;
+    mov.f32 f0, 0f00000000;
+sum:
+    ld.global.f32 f1, [d4];
+    fma.rn.f32 f0, f1, f1, f0;
+    add.u64 d4, d4, 4;
+    add.u32 r2, r2, 1;
+    setp.lt.u32 p, r2, r1;
+    @p bra sum;
+    cvt.rn.f32.u32 f2, r1;
+    div.rn.f32 f0, f0, f2;
+    ld.param.f32 f3, [eps];
+    add.f32 f0, f0, f3;
+    rsqrt.approx.f32 f0, f0;
+apply:
+    ld.global.f32 f1, [d0];
+    ld.global.f32 f2, [d1];
+    mul.f32 f1, f1, f0;
+    mul.f32 f1, f1, f2;
+    st.global.f32 [d2], f1;
+    add.u64 d0, d0, 4;
+    add.u64 d1, d1, 4;
+    add.u64 d2, d2, 4;
+    sub.u32 r2, r2, 1;
+    setp.ne.u32 p, r2, 0;
+    @p bra apply;
+    ret;
+}
+"#;
+
+#[test]
+fn test_antt_total_checkers_positive() {
+    assert!(check_global_access(4096, 64, 4, 1024, false, MODE_RO));
+    assert!(check_global_access(4096, 64, 4, 1024, true, MODE_RW));
+    assert!(check_shared_access(0, 16, 4096));
+    assert!(check_shared_access(4080, 16, 4096));
+    assert!(intervals_disjoint(0, 1024, 1024, 512));
+    assert!(check_mixed_radix_2d(4, 4, 128, 512));
+    assert!(check_mixed_radix_3d(4, 4, 32, 128, 8, 1024));
+    assert!(check_linear_1d_grid(1024, 256, 262144, 4, 4, 262144 * 4));
+    assert!(check_cp_async_double_buf(4096, 8192, true));
+    assert!(check_barrier_uniform(TAINT_UNIFORM));
+    assert!(check_quotient_uniform(128, 4096));
+    assert_eq!(taint_join(TAINT_UNIFORM, TAINT_WARP), TAINT_WARP);
+    assert_eq!(taint_join(TAINT_WARP, TAINT_VARYING), TAINT_VARYING);
+
+    let caps = [
+        BufCap { base: 0x10000, len: 4096, mode: MODE_RO },
+        BufCap { base: 0x10000, len: 4096, mode: MODE_RO },
+        BufCap { base: 0x20000, len: 4096, mode: MODE_RW },
+    ];
+    assert!(check_launch_non_aliasing(&caps));
+}
+
+#[test]
+fn test_inline_utilities_smoke_fixture() {
+    let reports = verify_module_with_certs(INLINE_UTILITIES_PTX, INLINE_SMOKE_CERTS)
+        .expect("inline smoke fixture must verify");
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports[0].name, "vec_add_f32");
+    assert_eq!(reports[1].name, "argmax_f32");
+    assert_eq!(reports[2].name, "rmsnorm_f32");
+
+    let launch_ok = LaunchSpec {
+        grid_x: 16,
+        grid_y: 1,
+        block_x: 256,
+        dyn_smem_bytes: 0,
+        elem_count: 4096,
+        stride_bytes: 4,
+        access_width: 4,
+        inner_count: 256,
+        inner_stride: 4,
+        outer_stride: 1024,
+        quotient_limit: 0,
+        caps: vec![
+            BufCap { base: 0x10000, len: 4096 * 4, mode: MODE_RO },
+            BufCap { base: 0x20000, len: 4096 * 4, mode: MODE_RO },
+            BufCap { base: 0x30000, len: 4096 * 4, mode: MODE_RW },
+        ],
+    };
+    assert!(verify_launch_residual(&INLINE_SMOKE_CERTS[0], &launch_ok).is_ok());
+}
+
+/// Mutant (a): Out-of-bounds global access AND out-of-bounds static shared access.
+#[test]
+fn test_mutant_a_out_of_bounds_rejected() {
+    assert!(!check_global_access(4096, 1024, 4, 1024, false, MODE_RO));
+    assert!(!check_global_access(4096, 1021, 4, 1024, false, MODE_RO));
+    assert!(!check_linear_1d_grid(16, 256, 4097, 4, 4, 4096 * 4));
+
+    let bad_smem_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry oob_smem(.param .u64 out)
+{
+    .shared .align 4 .b8 smem[32];
+    .reg .f32 %f<2>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd1, [out];
+    ld.shared.f32 %f1, [smem+32];
+    st.global.f32 [%rd1], %f1;
+    ret;
+}
+"#;
+    let cert = KernelCert {
+        module: "mutant",
+        name: "oob_smem",
+        param_modes: "W",
+        pattern: IndexPattern::SingleWriter,
+        quotient_block_x: 0,
+        fixed_block_x: 1,
+        cp_stage_bytes: 0,
+        min_smem_bytes: 32,
+        allows_atomic_add_f32: false,
+    };
+    let parsed = parse_ptx_module(bad_smem_ptx).unwrap();
+    let res = verify_kernel_static(&parsed.kernels[0], &parsed.global_decls, &cert);
+    assert!(matches!(res, Err(VerifyError::SharedOutOfBounds { .. })));
+}
+
+/// Mutant (b): Misaligned global & shared load/store.
+#[test]
+fn test_mutant_b_misaligned_access_rejected() {
+    assert!(!check_global_access(4098, 0, 4, 1024, false, MODE_RO));
+    assert!(!check_global_access(4096, 2, 4, 1024, true, MODE_RW));
+    assert!(!check_shared_access(2, 4, 1024));
+
+    let misalign_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry bad_align(.param .u64 dst)
+{
+    .reg .u64 %rd<2>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd1, [dst];
+    mov.f32 %f1, 0f3F800000;
+    st.global.f32 [%rd1+2], %f1;
+    ret;
+}
+"#;
+    let cert = KernelCert {
+        module: "mutant",
+        name: "bad_align",
+        param_modes: "W",
+        pattern: IndexPattern::SingleWriter,
+        quotient_block_x: 0,
+        fixed_block_x: 1,
+        cp_stage_bytes: 0,
+        min_smem_bytes: 0,
+        allows_atomic_add_f32: false,
+    };
+    let parsed = parse_ptx_module(misalign_ptx).unwrap();
+    let res = verify_kernel_static(&parsed.kernels[0], &parsed.global_decls, &cert);
+    assert!(matches!(res, Err(VerifyError::MisalignedAccess { .. })));
+}
+
+/// Mutant (c): Shared-memory data race (dropped `bar.sync`, overlapping stride, and `cp.async` read-before-wait).
+#[test]
+fn test_mutant_c_shared_data_race_rejected() {
+    let race_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry dropped_bar(.param .u64 dst)
+{
+    .shared .align 4 .b8 smem[128];
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<2>;
+    .reg .f32 %f<2>;
+    mov.u32 %r1, %tid.x;
+    shl.b32 %r2, %r1, 2;
+    mov.f32 %f1, 0f3F800000;
+    st.shared.f32 [%r2], %f1;
+    ld.shared.f32 %f1, [smem];
+    ld.param.u64 %rd1, [dst];
+    st.global.f32 [%rd1], %f1;
+    ret;
+}
+"#;
+    let cert = KernelCert {
+        module: "mutant",
+        name: "dropped_bar",
+        param_modes: "W",
+        pattern: IndexPattern::SingleWriter,
+        quotient_block_x: 0,
+        fixed_block_x: 0,
+        cp_stage_bytes: 0,
+        min_smem_bytes: 128,
+        allows_atomic_add_f32: false,
+    };
+    let parsed = parse_ptx_module(race_ptx).unwrap();
+    let res = verify_kernel_static(&parsed.kernels[0], &parsed.global_decls, &cert);
+    assert!(matches!(res, Err(VerifyError::SharedDataRace { .. })));
+
+    assert!(!check_mixed_radix_2d(4, 2, 128, 256));
+    assert!(!check_mixed_radix_2d(4, 4, 128, 256));
+
+    assert!(!check_cp_async_double_buf(4096, 4096, true));
+    assert!(!check_cp_async_double_buf(4096, 8192, false));
+    let cp_race_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry cp_before_wait(.param .u64 src, .param .u64 dst)
+{
+    .shared .align 16 .b8 buf[8192];
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<3>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd1, [src];
+    ld.param.u64 %rd2, [dst];
+    mov.u32 %r1, 0;
+    cp.async.cg.shared.global [%r1], [%rd1], 16;
+    cp.async.commit_group;
+    ld.shared.f32 %f1, [buf];
+    cp.async.wait_group 0;
+    bar.sync 0;
+    st.global.f32 [%rd2], %f1;
+    ret;
+}
+"#;
+    let cp_cert = KernelCert {
+        module: "mutant",
+        name: "cp_before_wait",
+        param_modes: "RW",
+        pattern: IndexPattern::CpAsyncDoubleBuf,
+        quotient_block_x: 0,
+        fixed_block_x: 0,
+        cp_stage_bytes: 4096,
+        min_smem_bytes: 8192,
+        allows_atomic_add_f32: false,
+    };
+    let parsed_cp = parse_ptx_module(cp_race_ptx).unwrap();
+    let res_cp = verify_kernel_static(&parsed_cp.kernels[0], &parsed_cp.global_decls, &cp_cert);
+    assert!(matches!(res_cp, Err(VerifyError::CpAsyncProtocolViolation { .. })));
+}
+
+/// Mutant (d): Divergent `bar.sync` controlled by `%tid.x` (original `w4a8_swiglu_one` failure).
+#[test]
+fn test_mutant_d_divergent_barrier_rejected() {
+    assert!(!check_barrier_uniform(TAINT_VARYING));
+    assert!(!check_barrier_uniform(TAINT_WARP));
+
+    let div_bar_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry div_barrier(.param .u64 dst)
+{
+    .reg .u32 %r<2>;
+    .reg .u64 %rd<2>;
+    .reg .pred %p1;
+    mov.u32 %r1, %tid.x;
+    setp.gt.s32 %p1, %r1, 255;
+    @%p1 bra done;
+    bar.sync 0;
+done:
+    ret;
+}
+"#;
+    let cert = KernelCert {
+        module: "mutant",
+        name: "div_barrier",
+        param_modes: "W",
+        pattern: IndexPattern::MixedRadix2D,
+        quotient_block_x: 0,
+        fixed_block_x: 0,
+        cp_stage_bytes: 0,
+        min_smem_bytes: 0,
+        allows_atomic_add_f32: false,
+    };
+    let parsed = parse_ptx_module(div_bar_ptx).unwrap();
+    let res = verify_kernel_static(&parsed.kernels[0], &parsed.global_decls, &cert);
+    assert!(matches!(res, Err(VerifyError::DivergentBarrier { .. })));
+}
+
+#[test]
+fn test_disallowed_integer_atomics_rejected() {
+    let ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.global .u32 counter;
+.visible .entry bad_cas()
+{
+    .reg .u32 %r1;
+    atom.global.cas.b32 %r1, [counter], 0, 1;
+    ret;
+}
+.visible .entry bad_add()
+{
+    .reg .u32 %r1;
+    atom.global.add.u32 %r1, [counter], 1;
+    ret;
+}
+"#;
+    let parsed = parse_ptx_module(ptx).unwrap();
+    assert_eq!(parsed.kernels.len(), 2);
+    for (kernel, name) in parsed.kernels.iter().zip(["bad_cas", "bad_add"]) {
+        let cert = KernelCert {
+            module: "mutant",
+            name,
+            param_modes: "",
+            pattern: IndexPattern::MixedRadix2D,
+            quotient_block_x: 0,
+            fixed_block_x: 0,
+            cp_stage_bytes: 0,
+            min_smem_bytes: 0,
+            allows_atomic_add_f32: false,
+        };
+        let res = verify_kernel_static(kernel, &parsed.global_decls, &cert);
+        assert!(matches!(res, Err(VerifyError::DisallowedAtomic { .. })));
+    }
+}
+
+/// Mutant (e): Write to a read-only (`RO`) buffer parameter -> REJECT!
+#[test]
+fn test_mutant_e_write_to_readonly_buffer_rejected() {
+    assert!(!check_global_access(4096, 0, 4, 1024, true, MODE_RO));
+
+    let ro_write_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry ro_clobber(.param .u64 ro_in, .param .u64 rw_out)
+{
+    .reg .u64 %rd<3>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd1, [ro_in];
+    ld.param.u64 %rd2, [rw_out];
+    ld.global.f32 %f1, [%rd1];
+    st.global.f32 [%rd1], %f1;
+    st.global.f32 [%rd2], %f1;
+    ret;
+}
+"#;
+    let cert = KernelCert {
+        module: "mutant",
+        name: "ro_clobber",
+        param_modes: "RW",
+        pattern: IndexPattern::SingleWriter,
+        quotient_block_x: 0,
+        fixed_block_x: 1,
+        cp_stage_bytes: 0,
+        min_smem_bytes: 0,
+        allows_atomic_add_f32: false,
+    };
+    let parsed = parse_ptx_module(ro_write_ptx).unwrap();
+    let res = verify_kernel_static(&parsed.kernels[0], &parsed.global_decls, &cert);
+    assert!(matches!(
+        res,
+        Err(VerifyError::WriteToReadOnlyParam { param_idx: 0, .. })
+    ));
+}
+
+/// Mutant (f): Aliased RW buffer capabilities -> REJECT!
+#[test]
+fn test_mutant_f_aliased_rw_buffers_rejected() {
+    let aliased_rw_rw = [
+        BufCap { base: 0x10000, len: 4096, mode: MODE_RW },
+        BufCap { base: 0x10800, len: 4096, mode: MODE_RW },
+    ];
+    assert!(!check_launch_non_aliasing(&aliased_rw_rw));
+
+    let aliased_ro_rw = [
+        BufCap { base: 0x10000, len: 4096, mode: MODE_RO },
+        BufCap { base: 0x10FFC, len: 4096, mode: MODE_RW },
+    ];
+    assert!(!check_launch_non_aliasing(&aliased_ro_rw));
+
+    let bad_launch = LaunchSpec {
+        grid_x: 16,
+        grid_y: 1,
+        block_x: 256,
+        dyn_smem_bytes: 0,
+        elem_count: 4096,
+        stride_bytes: 4,
+        access_width: 4,
+        inner_count: 256,
+        inner_stride: 4,
+        outer_stride: 1024,
+        quotient_limit: 0,
+        caps: vec![
+            BufCap { base: 0x10000, len: 4096 * 4, mode: MODE_RO },
+            BufCap { base: 0x20000, len: 4096 * 4, mode: MODE_RO },
+            BufCap { base: 0x22000, len: 4096 * 4, mode: MODE_RW },
+        ],
+    };
+    assert!(matches!(
+        verify_launch_residual(&INLINE_SMOKE_CERTS[0], &bad_launch),
+        Err(VerifyError::LaunchResidualViolation { .. })
+    ));
+}
+
+/// Extra mutants: 32-bit index overflow, `block.x = 2` for `rmsnorm_f32`,
+/// disallowed opcode, indirect branch, and quotient-uniformity failure.
+#[test]
+fn test_extra_plan03_mutants_rejected() {
+    assert!(!check_linear_1d_grid(65536, 65536, 1024, 4, 4, 4096));
+
+    let bad_block_launch = LaunchSpec {
+        grid_x: 4,
+        grid_y: 1,
+        block_x: 2,
+        dyn_smem_bytes: 0,
+        elem_count: 1024,
+        stride_bytes: 4,
+        access_width: 4,
+        inner_count: 1,
+        inner_stride: 4,
+        outer_stride: 4,
+        quotient_limit: 0,
+        caps: vec![
+            BufCap { base: 0x10000, len: 4096, mode: MODE_RO },
+            BufCap { base: 0x20000, len: 4096, mode: MODE_RO },
+            BufCap { base: 0x30000, len: 4096, mode: MODE_RW },
+        ],
+    };
+    assert!(matches!(
+        verify_launch_residual(&INLINE_SMOKE_CERTS[2], &bad_block_launch),
+        Err(VerifyError::LaunchResidualViolation { .. })
+    ));
+
+    let bad_op_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry bad_op()
+{
+    trap;
+    ret;
+}
+"#;
+    assert!(matches!(
+        parse_ptx_module(bad_op_ptx),
+        Err(VerifyError::DisallowedOpcode(_))
+    ));
+
+    let indirect_bra_ptx = br#".version 9.0
+.target sm_80
+.address_size 64
+.visible .entry bad_bra()
+{
+    .reg .u32 %r1;
+    mov.u32 %r1, 0;
+    bra %r1;
+    ret;
+}
+"#;
+    assert!(matches!(
+        parse_ptx_module(indirect_bra_ptx),
+        Err(VerifyError::IndirectOrUnresolvedBranch(_))
+    ));
+
+    assert!(!check_quotient_uniform(192, 4096));
+    assert!(check_quotient_uniform(128, 4096));
+}

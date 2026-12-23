@@ -1,0 +1,164 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same, has_some
+from Rattle.core.specs.Lemmas.Lists use at_replicate
+from native.Bits use test_bit
+from native.List use get_elem?, lengths, replicate, set, take
+
+from native.Nat use mul-le-mul
+
+from Rattle.spec_tree.crate.needs use
+    mask-impl-TreePlan-depth-returns-clause-bound-goal, mask-impl-TreePlan-push-invariant_of-self-goal,
+    mask-impl-TreePlan-row-returns-clause-causal-goal, mask-impl-TreePlan-row-returns-clause-own-goal,
+    mask-impl-TreePlan-row-returns-clause-root-goal, mask-impl-TreePlan-sees-returns-clause-complete-goal,
+    mask-impl-TreePlan-sees-returns-clause-sound-goal, tree-build-grow-preserved-goal,
+    verify-impl-Draws-happens-overflow_mul-result-goal, verify-pick-returns-clause-miss-goal,
+    verify-pick-returns-then-left-weight-clause-hit-goal, verify-pick-scan-preserved-goal
+from Rattle.spec_tree.crate.proofs.Tree use
+    anc_mask_bit_self, depths-more, kernel-test, mask_complete, mask_sound, masks-more, shifted-one, survival-more, tree-more,
+    tree_depth_bound
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_or, eqb, false, inl, inr, length, refl, true, ℕ,
+    ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌^◌, ◌⊎◌, ◌*◌
+from Rattle.spec_tree.crate.proofs.Verify use total-all, total-step
+from Rattle.spec_tree.specs use survival_falls, total
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub mod Heap
+pub mod HeapGoals
+pub mod Tree
+pub mod Verify
+
+-- ---------------------------------------------------------------------------
+-- mask.rt
+-- ---------------------------------------------------------------------------
+
+pub mask-impl-TreePlan-push-invariant_of-self {𝓁} : mask-impl-TreePlan-push-invariant_of-self-goal {𝓁}
+mask-impl-TreePlan-push-invariant_of-self known =
+    let old = known.args.self.old in
+    let n = old.n_nodes in
+    let p = known.args.parent in
+    let holds = known.ranges.self-invariant in
+    let below : p < n = grind in
+    let room : n < 64 = grind in
+    let mask = known.element-self-anc_mask in
+    let deep = depths-more old.parents old.depths n p known.depth.result holds.tree grind below
+      known.depth.ensures.value holds.deep in
+    let masked = masks-more old.parents old.anc_mask n p mask.value holds.tree grind below mask.is holds.masked in
+    record {
+      tree = grind (tree-more old.parents n p holds.tree room grind below);
+      deep = grind (deep);
+      masked = grind (masked, shifted-one n room);
+      placed = grind (holds.placed);
+    }
+
+pub mask-impl-TreePlan-depth-returns-clause-bound {𝓁} : mask-impl-TreePlan-depth-returns-clause-bound-goal {𝓁}
+mask-impl-TreePlan-depth-returns-clause-bound known =
+    let plan = known.args.self.now in
+    let holds = known.ranges.self-invariant in
+    tree_depth_bound (known.args.i + 1) plan.parents plan.depths plan.n_nodes holds.tree holds.deep
+      known.args.i known.element-self-depths.value omega known.requires known.element-self-depths.is
+
+pub mask-impl-TreePlan-row-returns-clause-own {𝓁} : mask-impl-TreePlan-row-returns-clause-own-goal {𝓁}
+mask-impl-TreePlan-row-returns-clause-own known =
+    let plan = known.args.self.now in
+    let holds = known.ranges.self-invariant in
+    let row = known.element-self-anc_mask in
+    (anc_mask_bit_self plan.parents plan.anc_mask plan.n_nodes known.args.i row.value holds.tree holds.masked known.requires row.is).0
+
+pub mask-impl-TreePlan-row-returns-clause-root {𝓁} : mask-impl-TreePlan-row-returns-clause-root-goal {𝓁}
+mask-impl-TreePlan-row-returns-clause-root known =
+    let plan = known.args.self.now in
+    let holds = known.ranges.self-invariant in
+    let row = known.element-self-anc_mask in
+    (anc_mask_bit_self plan.parents plan.anc_mask plan.n_nodes known.args.i row.value holds.tree holds.masked known.requires row.is).1
+
+pub mask-impl-TreePlan-row-returns-clause-causal {𝓁} : mask-impl-TreePlan-row-returns-clause-causal-goal {𝓁}
+mask-impl-TreePlan-row-returns-clause-causal known =
+    let plan = known.args.self.now in
+    let holds = known.ranges.self-invariant in
+    let row = known.element-self-anc_mask in
+    (anc_mask_bit_self plan.parents plan.anc_mask plan.n_nodes known.args.i row.value holds.tree holds.masked known.requires row.is).2
+
+pub mask-impl-TreePlan-sees-returns-clause-sound {𝓁} : mask-impl-TreePlan-sees-returns-clause-sound-goal {𝓁}
+mask-impl-TreePlan-sees-returns-clause-sound known set_bit =
+    let plan = known.args.self.now in
+    let holds = known.ranges.self-invariant in
+    let row = known.element-self-anc_mask in
+    (mask_sound (known.args.i + 1) plan.parents plan.anc_mask plan.n_nodes holds.tree holds.masked
+      known.args.i known.args.j row.value omega known.requires.0 row.is
+      (sym (kernel-test row.value known.args.j) ∙ set_bit)).0
+
+pub mask-impl-TreePlan-sees-returns-clause-complete {𝓁} : mask-impl-TreePlan-sees-returns-clause-complete-goal {𝓁}
+mask-impl-TreePlan-sees-returns-clause-complete known above =
+    let plan = known.args.self.now in
+    let holds = known.ranges.self-invariant in
+    let row = known.element-self-anc_mask in
+    kernel-test row.value known.args.j
+      ∙ ap (λ v. test_bit row.value v) (sym above.1)
+      ∙ mask_complete above.0 plan.parents plan.anc_mask plan.n_nodes holds.tree holds.masked
+          known.args.i row.value known.requires.0 row.is
+
+-- ---------------------------------------------------------------------------
+-- tree.rt
+-- ---------------------------------------------------------------------------
+
+pub tree-build-grow-preserved {𝓁} : tree-build-grow-preserved-goal {𝓁}
+tree-build-grow-preserved known =
+    let plan = known.grow.plan in
+    let node = known.in-Some-push.field-0 in
+    let p = known.in-Some.field-0.1.parent in
+    let added = known.push-node.ensures.added node known.in-Some-push.is in
+    let own = known.both-own.result in
+    let above = known.element-survival-2 in
+    let less : own ≤ above.value =
+      omega (known.both-own.ensures.falls, known.at_most_one.ensures.same) in
+    let tree = known.ranges-grow.plan-invariant.tree in
+    let more = survival-more plan.parents known.grow.survival plan.n_nodes p own above.value tree grind (omega (added.0, added.3))
+      above.is less known.grow.invariant.0 in
+    let grown = known.borrow-push.new in
+    let survival = set known.grow.survival node own in
+    (subst (λ ps. survival_falls ps survival grown.n_nodes) (sym added.5)
+       (subst (λ n. survival_falls (set plan.parents node p) survival n) (sym added.1)
+          (subst (λ k. survival_falls (set plan.parents k p) (set known.grow.survival k own) (k + 1)) (sym added.0) more)),
+     known.grow.invariant.1,
+     inl (omega (added.0, added.1, known.grow-test.is)))
+
+-- ---------------------------------------------------------------------------
+-- verify.rt
+-- ---------------------------------------------------------------------------
+
+pub verify-impl-Draws-happens-overflow_mul-result {𝓁} : verify-impl-Draws-happens-overflow_mul-result-goal {𝓁}
+verify-impl-Draws-happens-overflow_mul-result known =
+    let small : known.ticket.result ≤ 2 ^ 47 = omega (known.ticket.is, known.next.range) in
+    let bound : known.ticket.result * known.args.whole ≤ 2 ^ 47 * 2 ^ 80 =
+      mul-le-mul {n₂ = 2 ^ 47} {m₂ = 2 ^ 80} small known.requires.1 in
+    omega (bound)
+
+pub verify-pick-returns-then-left-weight-clause-hit {𝓁} : verify-pick-returns-then-left-weight-clause-hit-goal {𝓁}
+verify-pick-returns-then-left-weight-clause-hit known i is =
+    let weights = known.args.weights.now in
+    let at = known.scan.i in
+    let here : at ≡ i = grind only (is) in
+    let step = total-step weights at known.element-weights.value known.element-weights.is in
+    subst (λ j. (j < length weights) × (total (take j weights) ≤ known.args.ticket) × (known.args.ticket < total (take (j + 1) weights))) here
+      (at_bound weights at known.element-weights.is, omega (known.scan.invariant.1),
+       omega (known.scan.invariant.1, step, known.if-left-weight.is))
+
+pub verify-pick-scan-preserved {𝓁} : verify-pick-scan-preserved-goal {𝓁}
+verify-pick-scan-preserved known =
+    let weights = known.args.weights.now in
+    let at = known.scan.i in
+    let step = total-step weights at known.element-weights.value known.element-weights.is in
+    let next : total (take known.i.result weights) ≡ total (take (at + 1) weights) = ap (λ n. total (take n weights)) known.i.is in
+    (omega (at_bound weights at known.element-weights.is, known.i.is),
+     omega (known.scan.invariant.1, step, next, known.left.is, known.if-left-weight.is))
+
+pub verify-pick-returns-clause-miss {𝓁} : verify-pick-returns-clause-miss-goal {𝓁}
+verify-pick-returns-clause-miss known _ =
+    let weights = known.args.weights.now in
+    omega (known.scan.invariant.1, total-all weights known.scan.i (omega (known.scan-test.is, known.len.ensures.value)))
+
+pub ruleset default_tactic = (auto, with_lists, lengths, at_bound, at_set_same, at_set_other, at_replicate)

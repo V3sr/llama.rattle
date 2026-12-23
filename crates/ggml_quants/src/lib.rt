@@ -1,0 +1,23 @@
+#![targets("x86_64-linux")]
+
+//! The 20 standard GGML tensor formats: their type numbers, their block sizes,
+//! how to read their weights as `f32`, and dot products with 8-bit activations.
+//!
+//! `types` and `geometry` are total and proven against `specs`: each size is the
+//! exact one, or `None` where it doesn't fit a `usize`. `dequant` and `dot` are
+//! safe code in the Rust dialect, so a bad index aborts and is never undefined.
+//! That they read the right weights is tested against upstream, and not proven.
+
+pub mod dequant;
+pub mod dot;
+pub mod geometry;
+mod grids;
+pub mod types;
+
+pub use dequant::{BlockCodes, QuantError, decode_block, dequantize_row};
+pub use dot::{Activations, Q8Activations, dot, dot_f32, prepare_activations};
+pub use geometry::{quant_block_bytes, quant_block_elems, quant_matrix_bytes, quant_row_bytes};
+pub use types::{QuantKind, quant_kind_of_id, quant_type_id};
+
+#[cfg(test)]
+mod tests;

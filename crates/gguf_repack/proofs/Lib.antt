@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.gguf_repack.specs use q4k_row_bytes, rotary_row, tile_index, tile_word
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul, mul-le-mul_right
+from std.Path use ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Tiles
+-- ---------------------------------------------------------------------------
+
+-- A tile of the matrix is inside the matrix.
+pub tile-inside : (row group rows groups : ℕ) → row < rows → group < groups →
+    tile_index row group groups < rows * groups
+tile-inside row group rows groups row-ok group-ok =
+    let next : row + 1 ≤ rows = omega in
+    omega (mul-le-mul_right groups next)
+
+-- The index fits a word of 64 bits, for the sizes that `pack_tile_index` allows.
+pub tile-fits : (row group rows groups : ℕ) → row < rows → group < groups →
+    rows ≤ 4294967295 → groups ≤ 4294967295 → tile_index row group groups < 18446744073709551616
+tile-fits row group rows groups row-ok group-ok rows-ok groups-ok =
+    let size : rows * groups ≤ 4294967295 * 4294967295 =
+        mul-le-mul {n₂ = 4294967295} {m₂ = 4294967295} rows-ok groups-ok in
+    omega (tile-inside row group rows groups row-ok group-ok, size)
+
+-- So all of its 1024 bytes are inside the packed matrix.
+pub tile-bytes : (row group rows groups byte : ℕ) → row < rows → group < groups → byte < 1024 →
+    tile_index row group groups * 1024 + byte < rows * groups * 1024
+tile-bytes row group rows groups byte row-ok group-ok byte-ok =
+    omega (tile-inside row group rows groups row-ok group-ok)
+
+-- Tiles of a later row come after all tiles of an earlier one, so no two of them overlap.
+pub tile-order : (row row' group group' groups : ℕ) → row < row' → group < groups →
+    tile_index row group groups < tile_index row' group' groups
+tile-order row row' group group' groups later group-ok =
+    let next : row + 1 ≤ row' = omega in
+    omega (mul-le-mul_right groups next)
+
+-- ---------------------------------------------------------------------------
+-- Words of a tile
+-- ---------------------------------------------------------------------------
+
+pub word-inside : (lane word : ℕ) → lane < 32 → word < 8 → tile_word lane word < 256
+word-inside lane word lane-ok word-ok = omega
+
+-- Different lanes or words have different places, so a tile is written whole and nothing is written twice.
+pub word-lane : (lane lane' word word' : ℕ) → lane < 32 → lane' < 32 →
+    tile_word lane word ≡ tile_word lane' word' → lane ≡ lane'
+word-lane lane lane' word word' lane-ok lane-ok' same = omega
+
+pub word-word : (lane lane' word word' : ℕ) → lane < 32 → lane' < 32 →
+    tile_word lane word ≡ tile_word lane' word' → word ≡ word'
+word-word lane lane' word word' lane-ok lane-ok' same = omega
+
+-- ---------------------------------------------------------------------------
+-- Rows
+-- ---------------------------------------------------------------------------
+
+pub q4k-whole : (width : ℕ) → width % 256 ≡ 0 → q4k_row_bytes width * 16 ≡ width * 9
+q4k-whole width whole = omega
+
+-- A block of a row is inside the row's bytes.
+pub q4k-block : (width block byte : ℕ) → block < width / 256 → byte < 144 →
+    block * 144 + byte < q4k_row_bytes width
+q4k-block width block byte block-ok byte-ok = omega
+
+pub rotary-inside : (row : ℕ) → row < 128 → rotary_row row < 128
+rotary-inside row row-ok = omega
+
+-- Each of a head's rows is read once.
+pub rotary-once : (row row' : ℕ) → row < 128 → row' < 128 → rotary_row row ≡ rotary_row row' → row ≡ row'
+rotary-once row row' row-ok row-ok' same = omega
+
+-- ---------------------------------------------------------------------------
+-- The default tactic
+-- ---------------------------------------------------------------------------
+
+pub ruleset default_tactic = (auto, tile-inside, tile-fits, word-inside, q4k-whole, rotary-inside)

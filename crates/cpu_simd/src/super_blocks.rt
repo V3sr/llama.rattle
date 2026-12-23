@@ -1,0 +1,583 @@
+//! Q4_K and Q6_K rows times activations that are rounded to eight bits, with a scale and a zero for
+//! each 256 of them.
+//!
+//! The sum of a block's products is an integer, which every kernel here gets exactly, and a row adds
+//! its blocks to one float in order. So a row gives the same bits alone, next to three others, or
+//! among eight against sixteen vectors at once.
+
+#![dialect(Rust)]
+
+use core::simd::{StdFloat, ToBytes};
+use core::simd::prelude::*;
+
+use crate::lanes::{pairs, small_floats};
+use crate::tile;
+use crate::wide::{Halves, PANEL, eight_lanes, floats, half, nearest, params, sixteen};
+
+// The rows and the vectors that a tile takes at once.
+const ROWS: usize = 8;
+const TOKENS: usize = 2 * PANEL;
+
+/// What 256 activations share. One of them is `scale` times its byte less `zero`.
+#[derive(Clone, Copy)]
+pub struct Shared {
+    /// The sums of each 32 of them, as integers.
+    pub sums: i16x8,
+    pub zero: i32,
+    pub scale: f32,
+}
+
+impl Shared {
+    pub fn none() -> Shared {
+        Shared { sums: i16x8::splat(0), zero: 0, scale: 0.0 }
+    }
+}
+
+/// A vector from `round_bytes`.
+#[derive(Clone, Copy)]
+pub struct Bytes<'a> {
+    pub x: &'a [u8],
+    pub blocks: &'a [Shared],
+}
+
+/// Rounds a vector to eight bits. A length that isn't a multiple of 256 panics.
+///
+/// The bytes of a block go from its least activation to its largest, so that they are of use where
+/// most of them are above zero too. That halves the worst errors of a scale for the largest size.
+pub fn round_bytes(x: &[f32], out: &mut [u8], blocks: &mut [Shared]) {
+    assert!(x.len() % 256 == 0 && out.len() == x.len() && blocks.len() == x.len() / 256);
+    for ((x, out), block) in x.chunks_exact(256).zip(out.chunks_exact_mut(256)).zip(blocks) {
+        let (mut least, mut most) = (f32x8::splat(0.0), f32x8::splat(0.0));
+        for v in x.chunks_exact(8) {
+            let v = f32x8::from_slice(v);
+            least = least.simd_min(v);
+            most = most.simd_max(v);
+        }
+        let least = least.to_array().into_iter().fold(0.0f32, f32::min);
+        let most = most.to_array().into_iter().fold(0.0f32, f32::max);
+        // Zero and each activation are off by half a step at most, so 254 steps fit a byte.
+        let scale = (most - least) / 254.0;
+        // The inverse of a scale below this may not be finite.
+        if !(scale > 1e-36) {
+            *block = Shared::none();
+            out.fill(0);
+            continue;
+        }
+        let inverse = f32x8::splat(1.0 / scale);
+        let zero = nearest(f32x8::splat(-least) * inverse);
+        let (low, high) = (i32x8::splat(0), i32x8::splat(255));
+        let round = |x: &[f32]| (nearest(f32x8::from_slice(x) * inverse) + zero).simd_min(high).simd_max(low);
+        let mut sums = [0i16; 8];
+        let zero_word = zero.to_array()[0];
+        for ((x, out), sum) in x.chunks_exact(32).zip(out.chunks_exact_mut(32)).zip(&mut sums) {
+            let (a, b, c, d) = (round(&x[..8]), round(&x[8..16]), round(&x[16..24]), round(&x[24..32]));
+            *sum = (((a + b) + (c + d)).reduce_sum() - 32 * zero_word) as i16;
+            let first = simd_swizzle!(a, b, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let second = simd_swizzle!(c, d, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            first.cast::<u8>().copy_to_slice(&mut out[..16]);
+            second.cast::<u8>().copy_to_slice(&mut out[16..]);
+        }
+        *block = Shared { sums: i16x8::from_array(sums), zero: zero_word, scale };
+    }
+}
+
+// The bytes of a block of 256 weights.
+#[inline(always)]
+const fn block_bytes(six: bool) -> usize {
+    if six { 210 } else { 144 }
+}
+
+// A block of activations less their zero. For each 32 of them, those in even places and then the others.
+type Columns = [i16x16; 16];
+
+fn columns(x: Bytes) -> Vec<Columns> {
+    let mut all = Vec::with_capacity(x.blocks.len());
+    let even = u32x8::splat(0x00FF_00FF);
+    for (x, own) in x.x.chunks_exact(256).zip(x.blocks) {
+        let zero = i16x16::splat(own.zero as i16);
+        let mut to = [zero; 16];
+        for (to, x) in to.chunks_exact_mut(2).zip(x.chunks_exact(32)) {
+            let x = u32x8::from_le_bytes(u8x32::from_slice(x));
+            to[0] = split(x & even) - zero;
+            to[1] = split((x >> u32x8::splat(8)) & even) - zero;
+        }
+        all.push(to);
+    }
+    all
+}
+
+// The products of a Q4_K block's 256 weights, in eight lanes, and those of its minimums with the
+// sums.
+#[inline(always)]
+fn sums_four(b: &[u8], x: &Columns, own: Shared) -> (i32x8, i32x8) {
+    let (scales, mins) = params(b);
+    let scales = eight_lanes(scales);
+    let mut total = i32x8::splat(0);
+    let low = u32x8::splat(0x000F_000F);
+    // 64 weights are in 32 bytes, half of them in the low bits. Four products fit 14 bits.
+    macro_rules! add {
+        ($g:literal, $first:literal, $second:literal) => {
+            let w = u32x8::from_le_bytes(u8x32::from_slice(&b[16 + 32 * $g..48 + 32 * $g]));
+            let first = pairs(split(w & low), x[4 * $g]) + pairs(split((w >> u32x8::splat(8)) & low), x[4 * $g + 1]);
+            let second = pairs(split((w >> u32x8::splat(4)) & low), x[4 * $g + 2])
+                + pairs(split((w >> u32x8::splat(12)) & low), x[4 * $g + 3]);
+            total += first * simd_swizzle!(scales, [$first, $first, $first, $first, $first, $first, $first, $first])
+                + second * simd_swizzle!(scales, [$second, $second, $second, $second, $second, $second, $second, $second]);
+        }
+    }
+    add!(0, 0, 1);
+    add!(1, 2, 3);
+    add!(2, 4, 5);
+    add!(3, 6, 7);
+    (total, eight_lanes(mins) * own.sums.cast::<i32>())
+}
+
+// The products of a Q6_K block's 256 weights. Each 16 of them have a scale.
+#[inline(always)]
+fn sums_six(b: &[u8], x: &Columns) -> i32x8 {
+    let scales = i8x16::from_array(core::array::from_fn(|i| b[192 + i] as i8)).cast::<i32>();
+    let (nibble, top) = (u32x8::splat(0x0F0F_0F0F), u32x8::splat(0x3030_3030));
+    let (even, offset) = (u32x8::splat(0x00FF_00FF), i16x16::splat(32));
+    let mut total = i32x8::splat(0);
+    let load = |at: usize| u32x8::from_le_bytes(u8x32::from_slice(&b[at..at + 32]));
+    // 32 weights, a byte each, with a scale for each half.
+    macro_rules! add {
+        ($k:expr, $w:expr, $one:expr, $two:expr) => {
+            let w = $w;
+            let sum = pairs(split(w & even) - offset, x[2 * $k])
+                + pairs(split((w >> u32x8::splat(8)) & even) - offset, x[2 * $k + 1]);
+            total += sum * simd_swizzle!(scales, [$one, $one, $one, $one, $two, $two, $two, $two]);
+        }
+    }
+    let (p, q, h) = (load(0), load(32), load(128));
+    add!(0, (p & nibble) | ((h << u32x8::splat(4)) & top), 0, 1);
+    add!(1, (q & nibble) | ((h << u32x8::splat(2)) & top), 2, 3);
+    add!(2, ((p >> u32x8::splat(4)) & nibble) | (h & top), 4, 5);
+    add!(3, ((q >> u32x8::splat(4)) & nibble) | ((h >> u32x8::splat(2)) & top), 6, 7);
+    let (p, q, h) = (load(64), load(96), load(160));
+    add!(4, (p & nibble) | ((h << u32x8::splat(4)) & top), 8, 9);
+    add!(5, (q & nibble) | ((h << u32x8::splat(2)) & top), 10, 11);
+    add!(6, ((p >> u32x8::splat(4)) & nibble) | (h & top), 12, 13);
+    add!(7, ((q >> u32x8::splat(4)) & nibble) | ((h >> u32x8::splat(2)) & top), 14, 15);
+    total
+}
+
+#[inline(always)]
+fn fold_two(a: i32x8, b: i32x8) -> i32x8 {
+    simd_swizzle!(a, b, [0, 1, 8, 9, 4, 5, 12, 13]) + simd_swizzle!(a, b, [2, 3, 10, 11, 6, 7, 14, 15])
+}
+
+#[inline(always)]
+fn fold_four(rows: [i32x8; 4]) -> i32x8 {
+    let (ab, cd) = (fold_two(rows[0], rows[1]), fold_two(rows[2], rows[3]));
+    simd_swizzle!(ab, cd, [0, 2, 8, 10, 4, 6, 12, 14]) + simd_swizzle!(ab, cd, [1, 3, 9, 11, 5, 7, 13, 15])
+}
+
+// Four blocks, each times a block of activations. What each gives still lacks that one's scale.
+#[inline(always)]
+fn four_blocks<const SIX: bool>(b: [&[u8]; 4], x: [&Columns; 4], own: [Shared; 4], lut: &Halves) -> f32x4 {
+    let [b0, b1, b2, b3] = b;
+    if SIX {
+        let t = fold_four([sums_six(b0, x[0]), sums_six(b1, x[1]), sums_six(b2, x[2]), sums_six(b3, x[3])]);
+        let t = floats(t + simd_swizzle!(t, [4, 5, 6, 7, 0, 1, 2, 3]));
+        let scales = f32x4::from_array([half(b0, 208, lut), half(b1, 208, lut), half(b2, 208, lut), half(b3, 208, lut)]);
+        return simd_swizzle!(t, [0, 1, 2, 3]).mul_add(scales, f32x4::splat(0.0));
+    }
+    let (r0, r1) = (sums_four(b0, x[0], own[0]), sums_four(b1, x[1], own[1]));
+    let (r2, r3) = (sums_four(b2, x[2], own[2]), sums_four(b3, x[3], own[3]));
+    let (t, m) = (fold_four([r0.0, r1.0, r2.0, r3.0]), fold_four([r0.1, r1.1, r2.1, r3.1]));
+    // The four blocks' products, then those of their minimums.
+    let both = simd_swizzle!(t, m, [0, 1, 2, 3, 8, 9, 10, 11]) + simd_swizzle!(t, m, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let both = floats(both);
+    let (t, m) = (simd_swizzle!(both, [0, 1, 2, 3]), simd_swizzle!(both, [4, 5, 6, 7]));
+    let scales = f32x4::from_array([half(b0, 0, lut), half(b1, 0, lut), half(b2, 0, lut), half(b3, 0, lut)]);
+    let minus = f32x4::from_array([-half(b0, 2, lut), -half(b1, 2, lut), -half(b2, 2, lut), -half(b3, 2, lut)]);
+    t.mul_add(scales, m * minus)
+}
+
+/// Four rows times a vector.
+#[inline(never)]
+fn four_rows<const SIX: bool>(rows: [&[u8]; 4], x: &[Columns], own: &[Shared], lut: &Halves) -> [f32; 4] {
+    let size = block_bytes(SIX);
+    let mut acc = f32x4::splat(0.0);
+    let ab = rows[0].chunks_exact(size).zip(rows[1].chunks_exact(size));
+    let cd = rows[2].chunks_exact(size).zip(rows[3].chunks_exact(size));
+    let vector = x.iter().zip(own);
+    for (((a, b), (c, d)), (x, own)) in ab.zip(cd).zip(vector) {
+        acc = four_blocks::<SIX>([a, b, c, d], [x; 4], [*own; 4], lut).mul_add(f32x4::splat(own.scale), acc);
+    }
+    acc.to_array()
+}
+
+/// A row times a vector.
+#[inline(never)]
+fn one_row<const SIX: bool>(row: &[u8], x: &[Columns], shared: &[Shared], lut: &Halves) -> f32 {
+    let size = block_bytes(SIX);
+    let mut acc = 0.0f32;
+    let vector = x.chunks_exact(4).zip(shared.chunks_exact(4));
+    for (b, (x, own)) in row.chunks_exact(4 * size).zip(vector) {
+        let b = [&b[..size], &b[size..2 * size], &b[2 * size..3 * size], &b[3 * size..]];
+        let x = [&x[0], &x[1], &x[2], &x[3]];
+        let y = four_blocks::<SIX>(b, x, [own[0], own[1], own[2], own[3]], lut).to_array();
+        for (y, own) in y.iter().zip(own) {
+            acc = y.mul_add(own.scale, acc);
+        }
+    }
+    let blocks = shared.len();
+    for k in blocks / 4 * 4..blocks {
+        let y = four_blocks::<SIX>([&row[k * size..(k + 1) * size]; 4], [&x[k]; 4], [shared[k]; 4], lut);
+        acc = y.to_array()[0].mul_add(shared[k].scale, acc);
+    }
+    acc
+}
+
+// From this size of a quarter on, the four rows come from distant parts of the matrix. That keeps
+// four of the core's prefetchers busy. A smaller part goes one row after the other.
+const FAR: usize = 128 << 10;
+
+fn project_rows<const SIX: bool>(out: &mut [f32], w: &[u8], x: Bytes, lut: &Halves) {
+    let blocks = x.blocks.len();
+    let stride = blocks * block_bytes(SIX);
+    assert!(blocks > 0 && w.len() == out.len() * stride && x.x.len() == blocks * 256);
+    let (x, own) = (columns(x), x.blocks);
+    let row = |i: usize| &w[i * stride..(i + 1) * stride];
+    let quarter = if out.len() / 4 * stride >= FAR { out.len() / 4 } else { 0 };
+    for k in 0..quarter {
+        let y = four_rows::<SIX>([row(k), row(k + quarter), row(k + 2 * quarter), row(k + 3 * quarter)], &x, own, lut);
+        for (j, y) in y.into_iter().enumerate() {
+            out[k + j * quarter] = y;
+        }
+    }
+    for i in quarter * 4..out.len() {
+        out[i] = one_row::<SIX>(row(i), &x, own, lut);
+    }
+}
+
+/// The rows of `w`, which are Q6_K if `six` and Q4_K if not, times a vector. It panics if the sizes
+/// disagree.
+pub fn project(six: bool, out: &mut [f32], w: &[u8], x: Bytes, lut: &Halves) {
+    if six { project_rows::<true>(out, w, x, lut) } else { project_rows::<false>(out, w, x, lut) }
+}
+
+// `Shared` as the tiles read it, with the sums in pairs.
+#[derive(Clone, Copy)]
+struct Known {
+    pairs: [u32; 4],
+    zero: i32,
+    scale: f32,
+}
+
+/// Eight vectors, interleaved by 32 columns.
+#[derive(Drop)]
+pub struct BytePanel {
+    x: Vec<[u8; 32 * PANEL]>,
+    // For each block, for each vector.
+    shared: Vec<Known>,
+}
+
+impl BytePanel {
+    pub fn new() -> BytePanel {
+        BytePanel { x: Vec::new(), shared: Vec::new() }
+    }
+
+    /// Makes vector `t` of the panel this one. All of them have the same length.
+    pub fn set(&mut self, t: usize, x: Bytes) {
+        let blocks = x.blocks.len();
+        assert!(t < PANEL && x.x.len() == blocks * 256);
+        self.x.resize(blocks * 8, [0; 32 * PANEL]);
+        self.shared.resize(blocks * PANEL, Known { pairs: [0; 4], zero: 0, scale: 0.0 });
+        for (src, dst) in x.x.chunks_exact(32).zip(&mut self.x) {
+            dst[32 * t..32 * t + 32].copy_from_slice(src);
+        }
+        for (k, own) in x.blocks.iter().enumerate() {
+            let s = own.sums.to_array().map(|it| it as u16 as u32);
+            self.shared[k * PANEL + t] = Known {
+                pairs: core::array::from_fn(|i| s[2 * i] | s[2 * i + 1] << 16), zero: own.zero, scale: own.scale,
+            };
+        }
+    }
+
+    fn blocks(&self) -> usize {
+        self.x.len() / 8
+    }
+}
+
+/// A block of each of eight rows.
+#[derive(Clone, Copy)]
+struct Eight {
+    // For each group of 32 columns, four neighbouring weights of each row in turn.
+    w: [[u8; 256]; 8],
+    // For each group, each row's factor twice. The first is for Q4_K. Q6_K has one for each half of a
+    // group, and it may be below zero.
+    s: [[u8; 16]; 8],
+    halves: [[u16; 32]; 8],
+    // Each row's weights times their factors, which is what a step of the activations' zero adds.
+    over: i32x8,
+    // For each two groups, each row's two minimums. Q6_K has none.
+    mins: [i16x16; 4],
+    scales: f32x8,
+    minus: f32x8,
+}
+
+macro_rules! low { ($a:expr, $b:expr) => { simd_swizzle!($a, $b, [0, 8, 1, 9, 4, 12, 5, 13]) } }
+macro_rules! high { ($a:expr, $b:expr) => { simd_swizzle!($a, $b, [2, 10, 3, 11, 6, 14, 7, 15]) } }
+macro_rules! low2 { ($a:expr, $b:expr) => { simd_swizzle!($a, $b, [0, 1, 8, 9, 4, 5, 12, 13]) } }
+macro_rules! high2 { ($a:expr, $b:expr) => { simd_swizzle!($a, $b, [2, 3, 10, 11, 6, 7, 14, 15]) } }
+macro_rules! low4 { ($a:expr, $b:expr) => { simd_swizzle!($a, $b, [0, 1, 2, 3, 8, 9, 10, 11]) } }
+macro_rules! high4 { ($a:expr, $b:expr) => { simd_swizzle!($a, $b, [4, 5, 6, 7, 12, 13, 14, 15]) } }
+
+// Turns eight rows of eight words.
+macro_rules! turned {
+    ($name:ident, $lanes:ty) => {
+        #[inline(always)]
+        fn $name(r: [$lanes; 8]) -> [$lanes; 8] {
+            let (a0, a1, a2, a3) = (low!(r[0], r[1]), high!(r[0], r[1]), low!(r[2], r[3]), high!(r[2], r[3]));
+            let (a4, a5, a6, a7) = (low!(r[4], r[5]), high!(r[4], r[5]), low!(r[6], r[7]), high!(r[6], r[7]));
+            let (b0, b1, b2, b3) = (low2!(a0, a2), high2!(a0, a2), low2!(a1, a3), high2!(a1, a3));
+            let (b4, b5, b6, b7) = (low2!(a4, a6), high2!(a4, a6), low2!(a5, a7), high2!(a5, a7));
+            [low4!(b0, b4), low4!(b1, b5), low4!(b2, b6), low4!(b3, b7),
+             high4!(b0, b4), high4!(b1, b5), high4!(b2, b6), high4!(b3, b7)]
+        }
+    };
+}
+
+turned!(turn, u32x8);
+turned!(turn_floats, f32x8);
+
+// Lanes of 32 bits as twice as many of 16.
+#[inline(always)]
+fn split(a: u32x8) -> i16x16 {
+    i16x16::from_le_bytes(a.to_le_bytes())
+}
+
+// The sums of neighbouring bytes.
+#[inline(always)]
+fn neighbours(a: u32x8) -> i16x16 {
+    let even = u32x8::splat(0x00FF_00FF);
+    split((a & even) + ((a >> u32x8::splat(8)) & even))
+}
+
+impl Eight {
+    fn new() -> Eight {
+        let none = f32x8::splat(0.0);
+        Eight {
+            w: [[0; 256]; 8], s: [[0; 16]; 8], halves: [[0; 32]; 8], over: i32x8::splat(0),
+            mins: [i16x16::splat(0); 4], scales: none, minus: none,
+        }
+    }
+
+    // `rows` are up to eight blocks of Q4_K, and the others count as zeros.
+    fn unpack_four(&mut self, rows: &[&[u8]], lut: &Halves) {
+        let (mut factors, mut mins) = ([[0u8; 8]; ROWS], [[0u8; 8]; ROWS]);
+        let (mut scales, mut minus) = ([0.0f32; ROWS], [0.0f32; ROWS]);
+        for (r, b) in rows.iter().enumerate() {
+            let (s, m) = params(b);
+            factors[r] = s.to_le_bytes();
+            mins[r] = m.to_le_bytes();
+            scales[r] = half(b, 0, lut);
+            minus[r] = -half(b, 2, lut);
+        }
+        for (g, s) in self.s.iter_mut().enumerate() {
+            *s = core::array::from_fn(|i| factors[i / 2][g]);
+        }
+        let low = u32x8::splat(0x0F0F_0F0F);
+        let mut over = i32x8::splat(0);
+        for g in 0..4 {
+            let mut lanes = [u32x8::splat(0); ROWS];
+            for (lanes, b) in lanes.iter_mut().zip(rows) {
+                *lanes = u32x8::from_le_bytes(u8x32::from_slice(&b[16 + 32 * g..48 + 32 * g]));
+            }
+            // Eight weights below 16 are less than 256 together.
+            let (mut first, mut second) = (u32x8::splat(0), u32x8::splat(0));
+            let (before, after) = self.w.split_at_mut(2 * g + 1);
+            let places = before[2 * g].chunks_exact_mut(32).zip(after[0].chunks_exact_mut(32));
+            for (it, (x, y)) in turn(lanes).into_iter().zip(places) {
+                let (a, b) = (it & low, (it >> u32x8::splat(4)) & low);
+                first += a;
+                second += b;
+                a.to_le_bytes().copy_to_slice(x);
+                b.to_le_bytes().copy_to_slice(y);
+            }
+            over += pairs(neighbours(first), sixteen(&self.s[2 * g])) + pairs(neighbours(second), sixteen(&self.s[2 * g + 1]));
+            self.mins[g] = i16x16::from_array(core::array::from_fn(|i| mins[i / 2][2 * g + i % 2] as i16));
+        }
+        self.over = over;
+        self.scales = f32x8::from_array(scales);
+        self.minus = f32x8::from_array(minus);
+    }
+
+    // The same for Q6_K.
+    fn unpack_six(&mut self, rows: &[&[u8]], lut: &Halves) {
+        let mut scales = [0.0f32; ROWS];
+        for (r, b) in rows.iter().enumerate() {
+            scales[r] = half(b, 208, lut);
+            for (g, s) in self.halves.iter_mut().enumerate() {
+                for h in 0..2 {
+                    let factor = b[192 + 2 * g + h] as i8 as u16;
+                    s[16 * h + 2 * r] = factor;
+                    s[16 * h + 2 * r + 1] = factor;
+                }
+            }
+        }
+        let lanes = |at: usize| {
+            let mut lanes = [u32x8::splat(0); ROWS];
+            for (lanes, b) in lanes.iter_mut().zip(rows) {
+                *lanes = u32x8::from_le_bytes(u8x32::from_slice(&b[at..at + 32]));
+            }
+            turn(lanes)
+        };
+        let (low, high) = (u32x8::splat(0x0F0F_0F0F), u32x8::splat(0x3030_3030));
+        let (two, four) = (u32x8::splat(2), u32x8::splat(4));
+        let mut over = i32x8::splat(0);
+        for j in 0..2 {
+            let (p, q, h) = (lanes(64 * j), lanes(64 * j + 32), lanes(128 + 32 * j));
+            for v in 0..2 {
+                // Four weights below 64 are less than 256 together.
+                let mut sums = [u32x8::splat(0); 4];
+                for k in 4 * v..4 * v + 4 {
+                    let (p, q, h) = (p[k], q[k], h[k]);
+                    let each = [(p & low) | ((h << four) & high), (q & low) | ((h << two) & high),
+                        ((p >> four) & low) | (h & high), ((q >> four) & low) | ((h >> two) & high)];
+                    for (g, it) in each.into_iter().enumerate() {
+                        sums[g] += it;
+                        it.to_le_bytes().copy_to_slice(&mut self.w[4 * j + g][32 * k..32 * k + 32]);
+                    }
+                }
+                for (g, sum) in sums.into_iter().enumerate() {
+                    let factors = u16x16::from_slice(&self.halves[4 * j + g][16 * v..16 * v + 16]).cast_signed();
+                    over += pairs(neighbours(sum) - i16x16::splat(256), factors);
+                }
+            }
+        }
+        self.over = over;
+        self.scales = f32x8::from_array(scales);
+    }
+}
+
+/// Room for a few rows of weights on their way through many panels.
+#[derive(Drop)]
+pub struct ByteTile {
+    eights: Vec<Eight>,
+    // For each eight rows, for each vector, a sum for each row.
+    acc: Vec<f32x8>,
+    // The bytes of panels `loaded` two at a time, as the tiles read them.
+    pairs: Vec<[u8; 32 * TOKENS]>,
+    loaded: usize,
+}
+
+// Adds what `meet` or `meet_six` made of a block of eight rows and a panel to `acc`.
+#[inline(always)]
+fn add_block<const SIX: bool>(w: &Eight, out: &[u32; ROWS * PANEL], shared: &[Known; PANEL], acc: &mut [f32x8; PANEL]) {
+    for t in 0..PANEL {
+        let (own, acc) = (&shared[t], &mut acc[t]);
+        let total = u32x8::from_slice(&out[t * ROWS..t * ROWS + ROWS]).cast_signed() - w.over * i32x8::splat(own.zero);
+        if SIX {
+            *acc = floats(total).mul_add(w.scales, f32x8::splat(0.0)).mul_add(f32x8::splat(own.scale), *acc);
+            continue;
+        }
+        let of = |k: usize| pairs(w.mins[k], split(u32x8::splat(own.pairs[k])));
+        let m = (of(0) + of(1)) + (of(2) + of(3));
+        let sum = floats(total).mul_add(w.scales, small_floats(m) * w.minus);
+        *acc = sum.mul_add(f32x8::splat(own.scale), *acc);
+    }
+}
+
+/// Reads a byte of each cache line. Rows that take turns, a block each, come from memory slowly, and
+/// one after the other fast. This leaves them in the cache.
+pub(crate) fn fetch(w: &[u8]) {
+    let mut all = 0u8;
+    for line in w.chunks(64) {
+        all ^= line[0];
+    }
+    core::hint::black_box(all);
+}
+
+impl ByteTile {
+    pub fn new() -> ByteTile {
+        ByteTile { eights: Vec::new(), acc: Vec::new(), pairs: Vec::new(), loaded: 0 }
+    }
+
+    /// The next panels are others.
+    pub fn renew(&mut self) {
+        self.loaded = 0;
+    }
+
+    fn load(&mut self, panels: &[&BytePanel]) {
+        let groups = panels[0].x.len();
+        let size = panels.len().div_ceil(2) * groups;
+        if self.loaded == panels.len() && self.pairs.len() == size {
+            return;
+        }
+        self.pairs.resize(size, [0; 32 * TOKENS]);
+        for (pair, to) in panels.chunks(2).zip(self.pairs.chunks_exact_mut(groups)) {
+            for (half, panel) in pair.iter().enumerate() {
+                for (to, x) in to.iter_mut().zip(&panel.x) {
+                    to[half * 32 * PANEL..(half + 1) * 32 * PANEL].copy_from_slice(x);
+                }
+            }
+        }
+        self.loaded = panels.len();
+    }
+
+    /// The rows of `w`, which are Q6_K if `six` and Q4_K if not, times the vectors of all panels, which
+    /// have the same length and are those of the last call unless `renew` came between. `out` has for
+    /// each panel, for each row, eight results. Those of vectors that weren't set mean nothing. It
+    /// panics if the sizes disagree.
+    pub fn project(&mut self, six: bool, out: &mut [f32], w: &[u8], panels: &[&BytePanel], lut: &Halves) {
+        if six {
+            self.project_rows::<true>(out, w, panels, lut)
+        } else {
+            self.project_rows::<false>(out, w, panels, lut)
+        }
+    }
+
+    fn project_rows<const SIX: bool>(&mut self, out: &mut [f32], w: &[u8], panels: &[&BytePanel], lut: &Halves) {
+        let blocks = panels[0].blocks();
+        let size = block_bytes(SIX);
+        let stride = blocks * size;
+        let rows = w.len() / stride;
+        assert!(blocks > 0 && w.len() == rows * stride && out.len() == rows * panels.len() * PANEL);
+        assert!(panels.iter().all(|it| it.blocks() == blocks));
+        fetch(w);
+        self.load(panels);
+        let eights = rows.div_ceil(ROWS);
+        self.eights.resize(eights, Eight::new());
+        self.acc.clear();
+        self.acc.resize(eights * panels.len() * PANEL, f32x8::splat(0.0));
+        for block in 0..blocks {
+            for (e, eight) in self.eights.iter_mut().enumerate() {
+                let count = ROWS.min(rows - e * ROWS);
+                let mut each: [&[u8]; ROWS] = [&[]; ROWS];
+                for (r, it) in each[..count].iter_mut().enumerate() {
+                    let at = (e * ROWS + r) * stride + block * size;
+                    *it = &w[at..at + size];
+                }
+                if SIX { eight.unpack_six(&each[..count], lut) } else { eight.unpack_four(&each[..count], lut) }
+            }
+            let vectors = panels.chunks(2).zip(self.pairs.chunks_exact(blocks * 8));
+            for ((panels, x), acc) in vectors.zip(self.acc.chunks_mut(eights * TOKENS)) {
+                let x = &x[block * 8..block * 8 + 8];
+                for (eight, acc) in self.eights.iter().zip(acc.chunks_mut(PANEL * panels.len())) {
+                    let mut out = [0u32; ROWS * TOKENS];
+                    tile::add::<SIX>(&eight.w, &eight.s, &eight.halves, x, &mut out);
+                    for ((panel, out), acc) in panels.iter().zip(out.chunks_exact(ROWS * PANEL)).zip(acc.chunks_exact_mut(PANEL)) {
+                        let shared = &panel.shared[block * PANEL..(block + 1) * PANEL];
+                        add_block::<SIX>(eight, out.try_into().unwrap(), shared.try_into().unwrap(), acc.try_into().unwrap());
+                    }
+                }
+            }
+        }
+        // Eight rows of eight tokens become eight tokens of eight rows.
+        for ((pair, acc), out) in panels.chunks(2).zip(self.acc.chunks(eights * TOKENS)).zip(out.chunks_mut(2 * rows * PANEL)) {
+            for (e, acc) in acc.chunks(PANEL * pair.len()).enumerate() {
+                for (acc, out) in acc.chunks_exact(PANEL).zip(out.chunks_exact_mut(rows * PANEL)) {
+                    let lanes: [f32x8; PANEL] = acc.try_into().unwrap();
+                    let count = ROWS.min(rows - e * ROWS);
+                    for (it, y) in turn_floats(lanes)[..count].iter().zip(out[e * ROWS * PANEL..].chunks_exact_mut(PANEL)) {
+                        it.copy_to_slice(y);
+                    }
+                }
+            }
+        }
+    }
+}

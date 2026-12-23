@@ -1,0 +1,359 @@
+//! Context-owned resources. Use on the creating thread, with the context current.
+//! Errors below zero are local. Positive codes come from the driver.
+use crate::driver::*;
+
+pub type Status<T> = Result<T, i32>;
+
+fn check(code: i32) -> Status<()> {
+    if code == 0 { Ok(()) } else { Err(code) }
+}
+
+pub struct Images<'a> {
+    pub imma: &'a [u8],
+    pub dense: &'a [u8],
+    pub fused: &'a [u8],
+    pub draft: &'a [u8],
+}
+
+#[derive(Default)]
+pub(crate) struct Functions {
+    pub quantize_act_int8: u64,
+    pub w4a8_gemv: u64,
+    pub w4a8_gemv_split: u64,
+    pub lm_head_one: u64,
+    pub w4a8_swiglu_one: u64,
+    pub w4a8_swiglu16: u64,
+    pub w4a8_imma: u64,
+    pub w4a8_imma_4096: u64,
+    pub w4a8_imma_split: u64,
+    pub w4a8_persistent64_split: u64,
+    pub lm_head_block: u64,
+    pub lm_head_reduce: u64,
+    pub reduce_splitk: u64,
+    pub w4a8_prefill64: u64,
+    pub w4a8_prefill128: u64,
+    pub draft_top16: u64,
+    pub draft_top16_reduce: u64,
+    pub qk_norm_rope_kv_store: u64,
+    pub kv_pack: u64,
+    pub kv_flashdecode: u64,
+    pub kv_flashdecode_split: u64,
+    pub direct_attention_quant: u64,
+    pub flashdecode_split: u64,
+    pub flashdecode_gate_quant: u64,
+    pub embed_lookup: u64,
+    pub embed_prenorm_quant: u64,
+    pub post_res_quant: u64,
+    pub res_rms_quant: u64,
+    pub swiglu_quant: u64,
+    pub setup_noise: u64,
+    pub f16_projection: u64,
+    pub conv_quant: u64,
+    pub conv_res_quant: u64,
+    pub draft_norm_quant: u64,
+    pub draft_store: u64,
+    pub draft_split: u64,
+    pub draft_combine_quant: u64,
+    pub selector_walk: u64,
+    pub advance_greedy: u64,
+    pub verify_greedy: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct HybridFunctions {
+    pub gdn_ba: u64,
+    pub gdn_conv: u64,
+    pub gdn_delta: u64,
+    pub gdn_filter: u64,
+    pub gdn_verify: u64,
+    pub gdn_gate: u64,
+    pub gdn_commit: u64,
+    pub gdn_checkpoint: u64,
+    pub hybrid_rope: u64,
+    pub hybrid_qsa: u64,
+    pub qsa_rank: u64,
+    pub qsa_select: u64,
+    pub hc_normalize: u64,
+    pub hc_project: u64,
+    pub hc_mix: u64,
+    pub hc_residual: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Runtime {
+    pub sms: u32,
+    pub sm: u32,
+    ctx: u64,
+    stream: u64,
+    modules: Vec<u64>,
+    memory: Vec<u64>,
+    graphs: Vec<u64>,
+    pub f: Functions,
+}
+
+fn symbol(module: u64, name: &[u8]) -> Status<u64> {
+    if module == 0 || name.last() != Some(&0) { return Err(-1); }
+    let mut func = 0;
+    check(unsafe { cuModuleGetFunction(&mut func, module, name.as_ptr()) })?;
+    Ok(func)
+}
+
+impl Runtime {
+    pub fn hybrid_functions(&mut self, image: &[u8]) -> Status<HybridFunctions> {
+        let hybrid = self.load(image)?;
+        Ok(HybridFunctions {
+            gdn_ba: symbol(hybrid, b"gdn_ba\0")?,
+            gdn_conv: symbol(hybrid, b"gdn_conv\0")?,
+            gdn_delta: symbol(hybrid, b"gdn_delta\0")?,
+            gdn_filter: symbol(hybrid, b"gdn_filter\0")?,
+            gdn_verify: symbol(hybrid, b"gdn_verify\0")?,
+            gdn_gate: symbol(hybrid, b"gdn_gate\0")?,
+            gdn_commit: symbol(hybrid, b"gdn_commit\0")?,
+            gdn_checkpoint: symbol(hybrid, b"gdn_checkpoint\0")?,
+            hybrid_rope: symbol(hybrid, b"hybrid_rope\0")?,
+            hybrid_qsa: symbol(hybrid, b"hybrid_qsa\0")?,
+            qsa_rank: symbol(hybrid, b"qsa_rank\0")?,
+            qsa_select: symbol(hybrid, b"qsa_select\0")?,
+            hc_normalize: symbol(hybrid, b"hc_normalize\0")?,
+            hc_project: symbol(hybrid, b"hc_project\0")?,
+            hc_mix: symbol(hybrid, b"hc_mix\0")?,
+            hc_residual: symbol(hybrid, b"hc_residual\0")?,
+        })
+    }
+
+    pub fn sync(&self) -> Status<()> {
+        if self.stream == 0 { return Err(-4); }
+        check(unsafe { cuStreamSynchronize(self.stream) })
+    }
+
+    fn load(&mut self, src: &[u8]) -> Status<u64> {
+        if src.is_empty() || src.contains(&0) { return Err(-1); }
+        let mut bytes = src.to_vec();
+        bytes.push(0);
+        let mut module = 0;
+        check(unsafe { cuModuleLoadData(&mut module, bytes.as_ptr()) })?;
+        self.modules.push(module);
+        Ok(module)
+    }
+
+    // Resolve all names before entering capture. No module JIT, allocations
+    // or host copies are needed inside the captured region.
+    pub fn init(&mut self, ordinal: i32, images: Images<'_>) -> Status<()> {
+        if ordinal < 0 || self.ctx != 0 { return Err(-1); }
+        let mut device = 0;
+        unsafe {
+            check(cuInit(0))?;
+            check(cuDeviceGet(&mut device, ordinal))?;
+            let mut count = 0;
+            check(cuDeviceGetAttribute(&mut count, 16, device))?;
+            if count < 1 || count > 1024 { return Err(-1); }
+            let mut major = 0;
+            let mut minor = 0;
+            check(cuDeviceGetAttribute(&mut major, 75, device))?;
+            check(cuDeviceGetAttribute(&mut minor, 76, device))?;
+            if major < 8 || major > 99 || minor < 0 || minor > 9 { return Err(-1); }
+            self.sm = (major*10 + minor) as u32;
+            self.sms = count as u32;
+            check(cuCtxCreate_v2(&mut self.ctx, 0, device))?;
+            // Ordered with the legacy default stream used by cuMemcpyHtoD_v2.
+            // A pageable upload may return after staging, before DMA completes.
+            check(cuStreamCreate(&mut self.stream, 0))?;
+        }
+        let imma = self.load(images.imma)?;
+        let dense = self.load(images.dense)?;
+        let fused = self.load(images.fused)?;
+        let draft = self.load(images.draft)?;
+        self.f = Functions {
+            quantize_act_int8: symbol(imma, b"quantize_act_int8\0")?,
+            w4a8_gemv: symbol(imma, b"w4a8_gemv\0")?,
+            w4a8_gemv_split: symbol(imma, b"w4a8_gemv_split\0")?,
+            lm_head_one: symbol(imma, b"lm_head_one\0")?,
+            w4a8_swiglu_one: symbol(imma, b"w4a8_swiglu_one\0")?,
+            w4a8_swiglu16: symbol(imma, b"w4a8_swiglu16\0")?,
+            w4a8_imma: symbol(imma, b"w4a8_imma\0")?,
+            w4a8_imma_4096: symbol(imma, b"w4a8_imma_4096\0")?,
+            w4a8_imma_split: symbol(imma, b"w4a8_imma_split\0")?,
+            w4a8_persistent64_split: symbol(imma, b"w4a8_persistent64_split\0")?,
+            lm_head_block: symbol(imma, b"lm_head_block\0")?,
+            lm_head_reduce: symbol(imma, b"lm_head_reduce\0")?,
+            reduce_splitk: symbol(imma, b"reduce_splitk\0")?,
+            w4a8_prefill64: symbol(imma, b"w4a8_prefill64\0")?,
+            w4a8_prefill128: symbol(imma, b"w4a8_prefill128\0")?,
+            draft_top16: symbol(imma, b"draft_top16\0")?,
+            draft_top16_reduce: symbol(imma, b"draft_top16_reduce\0")?,
+            qk_norm_rope_kv_store: symbol(dense, b"qk_norm_rope_kv_store\0")?,
+            kv_pack: symbol(dense, b"kv_pack\0")?,
+            kv_flashdecode_split: symbol(dense, b"kv_flashdecode_split\0")?,
+            kv_flashdecode: symbol(dense, b"kv_flashdecode\0")?,
+            direct_attention_quant: symbol(dense, b"direct_attention_quant\0")?,
+            flashdecode_split: symbol(dense, b"flashdecode_split\0")?,
+            flashdecode_gate_quant: symbol(dense, b"flashdecode_gate_quant\0")?,
+            embed_lookup: symbol(fused, b"embed_lookup\0")?,
+            embed_prenorm_quant: symbol(fused, b"embed_prenorm_quant\0")?,
+            post_res_quant: symbol(fused, b"post_res_quant\0")?,
+            res_rms_quant: symbol(fused, b"res_rms_quant\0")?,
+            swiglu_quant: symbol(fused, b"swiglu_quant\0")?,
+            setup_noise: symbol(draft, b"setup_noise\0")?,
+            f16_projection: symbol(draft, b"f16_projection\0")?,
+            conv_quant: symbol(draft, b"conv_quant\0")?,
+            conv_res_quant: symbol(draft, b"conv_res_quant\0")?,
+            draft_norm_quant: symbol(draft, b"draft_norm_quant\0")?,
+            draft_store: symbol(draft, b"draft_store\0")?,
+            draft_split: symbol(draft, b"draft_split\0")?,
+            draft_combine_quant: symbol(draft, b"draft_combine_quant\0")?,
+            selector_walk: symbol(draft, b"selector_walk\0")?,
+            advance_greedy: symbol(draft, b"advance_greedy\0")?,
+            verify_greedy: symbol(draft, b"verify_greedy\0")?,
+        };
+        // Opt in before capture. The split kernel stages 80 KiB per CTA.
+        if self.f.flashdecode_split == 0 || self.f.kv_flashdecode_split == 0 { return Err(-1); }
+        check(unsafe { cuFuncSetAttribute(self.f.kv_flashdecode_split, 8, 81920) })?;
+        check(unsafe { cuFuncSetAttribute(self.f.flashdecode_split, 8, 81920) })
+    }
+
+    pub fn alloc(&mut self, bytes: usize) -> Status<u64> {
+        if bytes == 0 { return Err(-2); }
+        let mut ptr = 0;
+        check(unsafe { cuMemAlloc_v2(&mut ptr, bytes) })?;
+        self.memory.push(ptr);
+        Ok(ptr)
+    }
+
+    pub fn upload(&mut self, bytes: &[u8]) -> Status<u64> {
+        let ptr = self.alloc(bytes.len())?;
+        Self::write(ptr, bytes)?;
+        Ok(ptr)
+    }
+
+    pub fn write(ptr: u64, bytes: &[u8]) -> Status<()> {
+        if ptr == 0 || bytes.is_empty() { return Err(-2); }
+        check(unsafe { cuMemcpyHtoD_v2(ptr, bytes) })
+    }
+
+    // Each slot is stable through cuLaunchKernel. On little-endian x86 the
+    // first four bytes carry a .u32 or .f32, all eight carry .u64 or .f64.
+    pub fn launch(&self, func: u64, x: u32, y: u32, threads: u32, args: &[u64]) -> Status<()> {
+        if func == 0 || x == 0 || y == 0 || threads == 0 || args.len() > 16 {
+            return Err(-3);
+        }
+        let mut slots = [&0u64; 16];
+        for (i, arg) in args.iter().enumerate() {
+            slots[i] = arg;
+        }
+        let p = Params { slots };
+        let shared = if func == self.f.flashdecode_split || func == self.f.kv_flashdecode_split { 81920 } else { 0 };
+        check(unsafe { cuLaunchKernel(func, x, y, 1, threads, 1, 1, shared, self.stream, &p, 0) })
+    }
+
+    pub fn begin(&self) -> Status<()> {
+        if self.stream == 0 { return Err(-4); }
+        check(unsafe { cuStreamBeginCapture_v2(self.stream, 1) })
+    }
+
+    // Always end capture, including after a failed kernel submission.
+    pub fn finish(&mut self, submitted: Status<()>) -> Status<u64> {
+        if self.stream == 0 { return Err(-4); }
+        let mut graph = 0;
+        let ended = check(unsafe { cuStreamEndCapture(self.stream, &mut graph) });
+        if let Err(code) = submitted {
+            if ended.is_ok() && graph != 0 { unsafe { cuGraphDestroy(graph); } }
+            return Err(code);
+        }
+        ended?;
+        if graph == 0 { return Err(-4); }
+        let mut exec = 0;
+        let made = check(unsafe { cuGraphInstantiateWithFlags(&mut exec, graph, 0) });
+        let freed = check(unsafe { cuGraphDestroy(graph) });
+        made?;
+        self.graphs.push(exec);
+        freed?;
+        Ok(exec)
+    }
+
+    pub fn read_logits(&self, ptr: u64, n: usize) -> Status<Vec<f32>> {
+        if ptr == 0 || n == 0 || n > 64*1048576 { return Err(-8); }
+        let mut out = vec![0.0f32; n];
+        // Blocking copy after graph synchronization. The allocation stays
+        // exclusively borrowed for exactly n contiguous float elements.
+        unsafe {
+            check(crate::driver::scores::cuMemcpyDtoH_v2(out.as_mut_ptr(), ptr, n*4))?;
+        }
+        Ok(out)
+    }
+
+    pub fn read_panel(&self, ptr: u64) -> Status<Verification> {
+        if ptr == 0 { return Err(-4); }
+        let mut host = Verification::default();
+        check(unsafe { cuMemcpyDtoH_v2(&mut host, ptr, 132) })?;
+        Ok(host)
+    }
+
+    // Each launch sees the preceding verified count on the same stream.
+    // One blocking transfer returns the final panel followed by earlier ones.
+    pub fn replay_many(&self, exec: u64, step: u64, reply: u64, ring: u64,
+                       count: usize) -> Status<[Verification; 4]> {
+        if exec == 0 || self.stream == 0 || reply == 0 || step == 0 ||
+           count < 2 || count > 4 { return Err(-4); }
+        for slot in 0..count {
+            if slot > 0 {
+                self.launch(self.f.advance_greedy, 1, 1, 64, &[step, reply, slot as u64, ring])?;
+            }
+            check(unsafe { cuGraphLaunch(exec, self.stream) })?;
+        }
+        let mut host: [Verification; 4] = Default::default();
+        // Work::reply and host each hold four contiguous 132-byte panels.
+        check(unsafe { crate::driver::panels::cuMemcpyDtoH_v2(host.as_mut_ptr(), reply, count*132) })?;
+        Ok(host)
+    }
+
+    pub fn replay(&self, exec: u64, reply: u64) -> Status<Verification> {
+        if exec == 0 || self.stream == 0 || reply == 0 { return Err(-4); }
+        // The blocking stream participates in legacy default-stream ordering.
+        // The synchronous reply copy waits for the entire graph, including
+        // draft cache injection. No explicit stream fence is needed.
+        check(unsafe { cuGraphLaunch(exec, self.stream) })?;
+        self.read_panel(reply)
+    }
+
+    pub fn close(&mut self) -> Status<()> {
+        let mut first = 0;
+        unsafe {
+            if self.stream != 0 { first = cuStreamSynchronize(self.stream); }
+            while let Some(g) = self.graphs.pop() {
+                if g != 0 {
+                    let err = cuGraphExecDestroy(g);
+                    if first == 0 { first = err; }
+                }
+            }
+            while let Some(ptr) = self.memory.pop() {
+                if ptr != 0 {
+                    let err = cuMemFree_v2(ptr);
+                    if first == 0 { first = err; }
+                }
+            }
+            while let Some(m) = self.modules.pop() {
+                if m != 0 {
+                    let err = cuModuleUnload(m);
+                    if first == 0 { first = err; }
+                }
+            }
+            if self.stream != 0 {
+                let err = cuStreamDestroy_v2(self.stream);
+                self.stream = 0;
+                if first == 0 { first = err; }
+            }
+            if self.ctx != 0 {
+                let err = cuCtxDestroy_v2(self.ctx);
+                self.ctx = 0;
+                if first == 0 { first = err; }
+            }
+        }
+        check(first)
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}

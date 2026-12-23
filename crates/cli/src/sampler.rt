@@ -1,0 +1,720 @@
+//! Choosing the next token from a model's logits.
+//!
+//! A temperature of 0 takes the likeliest token. Otherwise the steps are llama.cpp's, in its order: keep the `top_k`
+//! likeliest tokens, then the fewest of those whose probabilities add up to `top_p`, then apply the temperature. The
+//! same seed gives the same tokens for the same logits.
+
+use grammar::gbnf::{Grammar, Matcher, Vocabulary};
+use repl_server::penalties::{SamplerChain, SamplerParams};
+
+/// A seed from the clock, for a client that wants another answer each time.
+pub fn fresh_seed() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    split_mix(&mut since.map_or(0, |it| it.as_nanos() as u64))
+}
+
+/// How tokens are chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Sampling {
+    /// 0 is greedy.
+    pub temperature: f32,
+    /// 1 keeps every token.
+    pub top_p: f32,
+    /// 0 keeps every token.
+    pub top_k: usize,
+    pub seed: u64,
+    /// Leaves out tokens that are less than this many times as likely as the likeliest one. 0 keeps every token.
+    pub min_p: f32,
+    /// Divides the logits of tokens that came before. 1 is off.
+    pub repeat_penalty: f32,
+    /// How many of the last tokens the three penalties look at. 0 turns them off.
+    pub repeat_last_n: usize,
+    /// Is taken off once for each time that a token came before. 0 is off.
+    pub frequency_penalty: f32,
+    /// Is taken off once if a token came before. 0 is off.
+    pub presence_penalty: f32,
+}
+
+impl Default for Sampling {
+    fn default() -> Sampling {
+        Sampling {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 42,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+        }
+    }
+}
+
+impl Sampling {
+    /// Whether this always takes the token that the model finds likeliest.
+    pub fn is_greedy(&self) -> bool {
+        (self.temperature == 0.0 || self.top_k == 1) && !self.has_penalties()
+    }
+
+    fn has_penalties(&self) -> bool {
+        let is_off = self.repeat_penalty == 1.0 && self.frequency_penalty == 0.0 && self.presence_penalty == 0.0;
+        self.repeat_last_n > 0 && !is_off
+    }
+
+    /// The same settings for the sampler chain, in a context of so many tokens.
+    pub fn params(&self, context: usize) -> SamplerParams {
+        SamplerParams {
+            repeat_penalty: self.repeat_penalty,
+            repeat_last_n: self.repeat_last_n.min(context),
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            min_p: self.min_p,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            temp: self.temperature,
+            seed: self.seed,
+        }
+    }
+
+    pub fn from_params(params: &SamplerParams) -> Sampling {
+        Sampling {
+            temperature: params.temp,
+            top_p: params.top_p,
+            top_k: params.top_k,
+            seed: params.seed,
+            min_p: params.min_p,
+            repeat_penalty: params.repeat_penalty,
+            repeat_last_n: params.repeat_last_n,
+            frequency_penalty: params.frequency_penalty,
+            presence_penalty: params.presence_penalty,
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if !(self.temperature >= 0.0 && self.temperature.is_finite()) {
+            return Err(format!("the temperature can't be {}, only 0 or more", self.temperature));
+        }
+        if !(self.top_p > 0.0 && self.top_p <= 1.0) {
+            return Err(format!("top-p can't be {}, only more than 0 and at most 1", self.top_p));
+        }
+        if !(self.min_p >= 0.0 && self.min_p <= 1.0) {
+            return Err(format!("min-p can't be {}, only 0 to 1", self.min_p));
+        }
+        if !(self.repeat_penalty > 0.0 && self.repeat_penalty.is_finite()) {
+            return Err(format!("the repeat penalty can't be {}, only more than 0", self.repeat_penalty));
+        }
+        if !self.frequency_penalty.is_finite() || !self.presence_penalty.is_finite() {
+            return Err(String::from("the frequency and presence penalties have to be finite"));
+        }
+        Ok(())
+    }
+
+    /// For a receipt.
+    pub fn describe(&self) -> String {
+        if self.is_greedy() {
+            return String::from("greedy");
+        }
+        let mut out =
+            format!("temperature {}, top-k {}, top-p {}, seed {}", self.temperature, self.top_k, self.top_p, self.seed);
+        if self.min_p > 0.0 {
+            out.push_str(&format!(", min-p {}", self.min_p));
+        }
+        if self.has_penalties() {
+            let last = if self.repeat_last_n == usize::MAX { String::from("all") } else { self.repeat_last_n.to_string() };
+            out.push_str(&format!(
+                ", repeat penalty {}, frequency penalty {}, presence penalty {}, over the last {last} tokens",
+                self.repeat_penalty, self.frequency_penalty, self.presence_penalty
+            ));
+        }
+        out
+    }
+}
+
+// ---- Random numbers
+
+/// xoshiro256**, whose state SplitMix64 fills from the seed as its authors advise.
+#[derive(Clone)]
+pub struct Rng {
+    state: [u64; 4],
+}
+
+fn split_mix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut mixed = *state;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        let mut mixer = seed;
+        let mut state = [0; 4];
+        for word in &mut state {
+            *word = split_mix(&mut mixer);
+        }
+        Rng { state }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        let state = &mut self.state;
+        let out = state[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let shifted = state[1] << 17;
+        state[2] ^= state[0];
+        state[3] ^= state[1];
+        state[1] ^= state[2];
+        state[0] ^= state[3];
+        state[2] ^= shifted;
+        state[3] = state[3].rotate_left(45);
+        out
+    }
+
+    /// At least 0 and less than 1, in steps of 2^-53.
+    pub fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / 9007199254740992.0
+    }
+}
+
+// ---- One model's distribution
+
+/// The first of the likeliest tokens, or 0 if no logit is a number.
+pub fn argmax(logits: &[f32]) -> usize {
+    let mut best: Option<usize> = None;
+    for (token, &logit) in logits.iter().enumerate() {
+        if !logit.is_nan() && best.is_none_or(|it| logit > logits[it]) {
+            best = Some(token);
+        }
+    }
+    best.unwrap_or(0)
+}
+
+/// Likeliest first, and of two that are as likely the one with the smaller number.
+fn sort(tokens: &mut [(usize, f32)]) {
+    tokens.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+/// The `most` likeliest tokens in order, without sorting the whole vocabulary.
+fn likeliest(logits: &[f32], most: usize) -> Vec<(usize, f32)> {
+    let mut kept: Vec<(usize, f32)> = Vec::new();
+    let mut least = f32::NEG_INFINITY;
+    for (token, &logit) in logits.iter().enumerate() {
+        // One that only equals the last of `most` comes after it, since its number is larger.
+        if !(logit > least) {
+            continue;
+        }
+        // Adding 0 turns -0 into 0, so that the order of the two is their numbers' order.
+        kept.push((token, logit + 0.0));
+        if kept.len() >= most.saturating_mul(2) {
+            sort(&mut kept);
+            kept.truncate(most);
+            least = kept[most - 1].1;
+        }
+    }
+    sort(&mut kept);
+    kept.truncate(most);
+    kept
+}
+
+/// The weights `e^((logit - greatest) / temperature)`, which can't overflow.
+fn weights(tokens: &[(usize, f32)], temperature: f64) -> Vec<f64> {
+    let greatest = tokens.iter().fold(f32::NEG_INFINITY, |most, it| most.max(it.1)) as f64;
+    tokens.iter().map(|it| ((it.1 as f64 - greatest) / temperature).exp()).collect()
+}
+
+/// The tokens that can be chosen, with their probabilities.
+pub fn distribution(logits: &[f32], sampling: &Sampling) -> Vec<(usize, f64)> {
+    let best = argmax(logits);
+    let is_finite = logits.get(best).is_some_and(|it| it.is_finite());
+    if sampling.is_greedy() || !is_finite {
+        return vec![(best, 1.0)];
+    }
+
+    let mut tokens = if sampling.top_k > 0 && sampling.top_k < logits.len() {
+        likeliest(logits, sampling.top_k)
+    } else {
+        logits.iter().enumerate().filter(|it| *it.1 > f32::NEG_INFINITY).map(|it| (it.0, it.1 + 0.0)).collect()
+    };
+    let top_p = sampling.top_p as f64;
+    if top_p < 1.0 {
+        let plain = weights(&tokens, 1.0);
+        let total = plain.iter().sum::<f64>();
+        // Together, the tokens under this bound have less than `1 - top_p`, so those that are kept are all above it.
+        let bound = (1.0 - top_p) / tokens.len() as f64 * total * (1.0 - 1e-9);
+        let mut index = 0;
+        tokens.retain(|_| {
+            index += 1;
+            plain[index - 1] >= bound
+        });
+        sort(&mut tokens);
+        let mut sum = 0.0;
+        let mut kept = 0;
+        for weight in weights(&tokens, 1.0) {
+            kept += 1;
+            sum += weight;
+            if sum >= top_p * total {
+                break;
+            }
+        }
+        tokens.truncate(kept);
+    }
+
+    let scaled = weights(&tokens, sampling.temperature as f64);
+    let total = scaled.iter().sum::<f64>();
+    tokens.iter().zip(scaled).map(|(it, weight)| (it.0, weight / total)).collect()
+}
+
+/// The same distribution with a probability for each token of the vocabulary.
+pub fn probabilities(logits: &[f32], sampling: &Sampling) -> Vec<f64> {
+    let mut out = vec![0.0; logits.len()];
+    for (token, probability) in distribution(logits, sampling) {
+        if let Some(it) = out.get_mut(token) {
+            *it = probability;
+        }
+    }
+    out
+}
+
+/// Draws one of some tokens, whose weights don't have to add up to 1. None if all of them are 0.
+fn draw(tokens: impl Iterator<Item = (usize, f64)> + Clone, rng: &mut Rng) -> Option<usize> {
+    let total = tokens.clone().map(|it| it.1).sum::<f64>();
+    let mut left = rng.unit() * total;
+    let mut last = None;
+    for (token, weight) in tokens {
+        if weight > 0.0 {
+            // Rounding can leave a little after the last one, which it then gets.
+            last = Some(token);
+            if left < weight {
+                break;
+            }
+            left -= weight;
+        }
+    }
+    last
+}
+
+/// Chooses the tokens of one generation.
+pub struct Sampler {
+    sampling: Sampling,
+    rng: Rng,
+}
+
+impl Sampler {
+    pub fn new(sampling: &Sampling) -> Sampler {
+        Sampler { sampling: *sampling, rng: Rng::new(sampling.seed) }
+    }
+
+    pub fn sample(&mut self, logits: &[f32]) -> usize {
+        if self.sampling.is_greedy() {
+            return argmax(logits);
+        }
+        let tokens = distribution(logits, &self.sampling);
+        draw(tokens.iter().copied(), &mut self.rng).unwrap_or(tokens[0].0)
+    }
+}
+
+// ---- Two models' distributions
+
+/// What becomes of a token that a draft proposed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Verdict {
+    Accepted,
+    /// The target's own token, which goes in its place. The draft's later tokens are dropped.
+    Rejected(usize),
+}
+
+impl Verdict {
+    /// The token that is generated for a proposed one.
+    pub fn token(self, proposed: usize) -> usize {
+        match self {
+            Verdict::Accepted => proposed,
+            Verdict::Rejected(token) => token,
+        }
+    }
+}
+
+/// The probability of keeping a token that the draft proposed: `min(1, target / draft)`.
+pub fn acceptance(target: f64, draft: f64) -> f64 {
+    if target >= draft {
+        // This holds for a token that the draft never proposes, too. If the target never does either, it is refused.
+        if target > 0.0 { 1.0 } else { 0.0 }
+    } else {
+        target / draft
+    }
+}
+
+/// The weight of a token once a proposal is refused: what the draft gives it too little of.
+pub fn residual(target: f64, draft: f64) -> f64 {
+    (target - draft).max(0.0)
+}
+
+/// Keeps or replaces a token that was drawn from `draft`, so that the result is distributed exactly as `target` is.
+///
+/// Both have a probability for each token. A token `y` comes out with `min(p, q)` from being proposed and kept. All
+/// refusals together have the probability `1 - sum of min(p, q)`, which is also what the residuals `max(0, p - q)` add
+/// up to, so refusing gives `y` its residual. The two add up to `p`.
+pub fn verify_speculative_sample(target: &[f64], draft: &[f64], proposed: usize, rng: &mut Rng) -> Verdict {
+    let at = |of: &[f64], token: usize| of.get(token).copied().unwrap_or(0.0);
+    let kept = acceptance(at(target, proposed), at(draft, proposed));
+    if rng.unit() < kept {
+        return Verdict::Accepted;
+    }
+    let left = target.iter().enumerate().map(|(token, &it)| (token, residual(it, at(draft, token))));
+    // Only rounding can refuse a token when nothing is left, since the two are then the same.
+    match draw(left, rng).or_else(|| draw(target.iter().copied().enumerate(), rng)) {
+        Some(token) => Verdict::Rejected(token),
+        None => Verdict::Accepted,
+    }
+}
+
+// ---- With penalties and a grammar
+
+/// What the generated text has to fit.
+#[derive(Clone, Copy)]
+pub struct Constraint<'a> {
+    pub grammar: &'a Grammar,
+    /// The tokens of the model that generates.
+    pub vocabulary: &'a Vocabulary,
+}
+
+/// How a token is drawn. The first has no min-p and no penalties, and gives what it always gave for a seed.
+enum Draw {
+    Plain(Sampler),
+    Chain(SamplerChain),
+}
+
+/// Chooses the tokens of one generation by all of its settings.
+pub struct Chooser<'a> {
+    draw: Draw,
+    grammar: Option<(Matcher, &'a Vocabulary)>,
+    /// A copy of the logits, since a grammar and the penalties change them.
+    logits: Vec<f32>,
+}
+
+impl<'a> Chooser<'a> {
+    /// `size` is how many logits the model gives, and `context` how many tokens it holds.
+    pub fn new(
+        sampling: &Sampling,
+        constraint: Option<Constraint<'a>>,
+        prompt: &[u32],
+        size: usize,
+        context: usize,
+    ) -> Chooser<'a> {
+        let draw = if sampling.min_p > 0.0 || sampling.has_penalties() {
+            let mut chain = SamplerChain::new(sampling.params(context), size);
+            for &token in prompt {
+                chain.accept(token);
+            }
+            Draw::Chain(chain)
+        } else {
+            Draw::Plain(Sampler::new(sampling))
+        };
+        let grammar = constraint.map(|it| (Matcher::new(it.grammar), it.vocabulary));
+        Chooser { draw, grammar, logits: Vec::new() }
+    }
+
+    /// The next token. None if the grammar lets nothing follow, so that the text ends here.
+    pub fn choose(&mut self, logits: &[f32]) -> Option<usize> {
+        if let (Draw::Plain(sampler), None) = (&mut self.draw, &self.grammar) {
+            return Some(sampler.sample(logits));
+        }
+        self.logits.clear();
+        self.logits.extend_from_slice(logits);
+        if let Some((matcher, vocabulary)) = &mut self.grammar {
+            matcher.constrain(vocabulary, &mut self.logits)?;
+        }
+        let token = match &mut self.draw {
+            Draw::Plain(sampler) => sampler.sample(&self.logits),
+            Draw::Chain(chain) => {
+                let token = chain.sample(&mut self.logits);
+                chain.accept(token as u32);
+                token
+            }
+        };
+        if let Some((matcher, vocabulary)) = &mut self.grammar {
+            matcher.accept_token(vocabulary, token);
+        }
+        Some(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DRAWS: usize = 200_000;
+
+    fn sampling(temperature: f32, top_k: usize, top_p: f32) -> Sampling {
+        Sampling { temperature, top_p, top_k, seed: 7, ..Sampling::default() }
+    }
+
+    /// Pearson's statistic of some counts. A token that can't come must not have.
+    fn chi_square(counts: &[usize], expected: &[f64]) -> f64 {
+        let total = counts.iter().sum::<usize>() as f64;
+        let mut sum = 0.0;
+        for (&count, &probability) in counts.iter().zip(expected) {
+            if probability == 0.0 {
+                assert!(count == 0, "a token that has no probability was drawn");
+                continue;
+            }
+            let wanted = probability * total;
+            sum += (count as f64 - wanted) * (count as f64 - wanted) / wanted;
+        }
+        sum
+    }
+
+    /// A limit that a right sampler passes about once in 100000 seeds, by Wilson and Hilferty's approximation.
+    fn limit(expected: &[f64]) -> f64 {
+        let freedom = expected.iter().filter(|it| **it > 0.0).count().max(2) as f64 - 1.0;
+        let part = 2.0 / (9.0 * freedom);
+        let root = 1.0 - part + 4.265 * part.sqrt();
+        freedom * root * root * root
+    }
+
+    fn is_near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    /// The numbers of the authors' own C code, so that a seed means the same everywhere.
+    #[test]
+    fn makes_the_reference_numbers() {
+        let mut state = 1234567;
+        let mixed = [split_mix(&mut state), split_mix(&mut state), split_mix(&mut state)];
+        assert!(mixed == [6457827717110365317, 3203168211198807973, 9817491932198370423]);
+        let mut rng = Rng { state: [1, 2, 3, 4] };
+        let first = [rng.next(), rng.next(), rng.next(), rng.next(), rng.next()];
+        assert!(first == [11520, 0, 1509978240, 1215971899390074240, 1216172134540287360]);
+        let mut rng = Rng::new(42);
+        assert!([rng.next(), rng.next()] == [1546998764402558742, 6990951692964543102]);
+        assert!((0..1000).all(|_| (0.0..1.0).contains(&rng.unit())));
+    }
+
+    #[test]
+    fn is_greedy_at_zero() {
+        // The first of equals, as the engine's own choice is, and never something that isn't a number.
+        let logits = [f32::NAN, -1.0, 3.5, 3.5, f32::NEG_INFINITY];
+        assert!(argmax(&logits) == 2 && argmax(&[f32::NAN; 3]) == 0 && argmax(&[f32::NEG_INFINITY, -1e30]) == 1);
+        for seed in 0..50 {
+            let mut greedy = Sampler::new(&Sampling { seed, top_p: 0.5, ..Sampling::default() });
+            let mut only = Sampler::new(&Sampling { seed, temperature: 2.0, top_k: 1, ..Sampling::default() });
+            assert!(greedy.sample(&logits) == 2 && only.sample(&logits) == 2);
+        }
+        assert!(distribution(&logits, &Sampling::default()) == [(2, 1.0)]);
+        // An infinite logit is certain, and has no softmax.
+        assert!(distribution(&[1.0, f32::INFINITY], &sampling(1.0, 0, 1.0)) == [(1, 1.0)]);
+    }
+
+    /// Each case is worked out by hand from the probabilities 0.5, 0.25, 0.15, 0.1.
+    #[test]
+    fn cuts_the_tail() {
+        let logits = [0.1f32.ln(), 0.5f32.ln(), 0.15f32.ln(), 0.25f32.ln()];
+        let check = |sampling: Sampling, wanted: &[f64; 4]| {
+            let found = probabilities(&logits, &sampling);
+            assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6), "{sampling:?}: {found:?}");
+        };
+        check(sampling(1.0, 0, 1.0), &[0.1, 0.5, 0.15, 0.25]);
+        check(sampling(1.0, 2, 1.0), &[0.0, 2.0 / 3.0, 0.0, 1.0 / 3.0]);
+        check(sampling(1.0, 99, 1.0), &[0.1, 0.5, 0.15, 0.25]);
+        // 0.5 isn't 0.7 yet, and the next one passes it.
+        check(sampling(1.0, 0, 0.7), &[0.0, 2.0 / 3.0, 0.0, 1.0 / 3.0]);
+        check(sampling(1.0, 0, 0.8), &[0.0, 0.5 / 0.9, 0.15 / 0.9, 0.25 / 0.9]);
+        // At least one is always kept.
+        check(sampling(1.0, 0, 0.001), &[0.0, 1.0, 0.0, 0.0]);
+        // Top-k comes first: of 2/3 and 1/3, the first is enough for 0.6.
+        check(sampling(1.0, 2, 0.6), &[0.0, 1.0, 0.0, 0.0]);
+        // A half temperature squares the probabilities, after top-p has cut by the plain ones.
+        check(sampling(0.5, 0, 0.7), &[0.0, 0.8, 0.0, 0.2]);
+    }
+
+    /// Both cuts skip most of a vocabulary before they sort. This compares them with sorting all of it.
+    #[test]
+    fn cuts_as_a_whole_sort_does() {
+        let mut rng = Rng::new(5);
+        for round in 0..40 {
+            // Coarse steps, so that there are many equal logits.
+            let logits: Vec<f32> = (0..997).map(|_| (rng.unit() * 60.0) as i32 as f32 / 5.0).collect();
+            let mut sorted: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+            sort(&mut sorted);
+            let most = 1 + round * 7;
+            assert!(likeliest(&logits, most) == sorted[..most]);
+
+            let top_p = 0.02 + round as f32 * 0.024;
+            let all = weights(&sorted, 1.0);
+            let total = all.iter().sum::<f64>();
+            let (mut sum, mut kept) = (0.0, 0);
+            while sum < top_p as f64 * total {
+                sum += all[kept];
+                kept += 1;
+            }
+            let found: Vec<usize> = distribution(&logits, &sampling(1.0, 0, top_p)).iter().map(|it| it.0).collect();
+            assert!(found == sorted[..kept].iter().map(|it| it.0).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn draws_what_it_says() {
+        let logits: Vec<f32> = (0..24).map(|it| (it * 7 % 24) as f32 / 6.0).collect();
+        for sampling in [sampling(1.0, 0, 1.0), sampling(0.6, 12, 0.9), sampling(1.7, 0, 0.8)] {
+            let mut sampler = Sampler::new(&sampling);
+            let mut counts = vec![0; logits.len()];
+            for _ in 0..DRAWS {
+                counts[sampler.sample(&logits)] += 1;
+            }
+            let expected = probabilities(&logits, &sampling);
+            let found = chi_square(&counts, &expected);
+            assert!(found < limit(&expected), "{sampling:?} is off by {found}");
+        }
+        let tokens = |seed: u64| {
+            let mut sampler = Sampler::new(&Sampling { seed, ..sampling(1.0, 0, 1.0) });
+            (0..32).map(|_| sampler.sample(&logits)).collect::<Vec<_>>()
+        };
+        assert!(tokens(1) == tokens(1) && tokens(1) != tokens(2));
+    }
+
+    /// A target and a draft each: alike, far apart, with tokens that only one of them has, and with none in common.
+    fn pairs() -> Vec<(Vec<f64>, Vec<f64>)> {
+        let mut out = vec![
+            (vec![0.5, 0.3, 0.2], vec![0.5, 0.3, 0.2]),
+            (vec![0.7, 0.2, 0.1], vec![0.1, 0.2, 0.7]),
+            (vec![0.6, 0.0, 0.4], vec![0.0, 0.5, 0.5]),
+            (vec![0.25, 0.75, 0.0, 0.0], vec![0.0, 0.0, 0.5, 0.5]),
+            (vec![1.0, 0.0], vec![0.25, 0.75]),
+            (vec![0.25, 0.75], vec![1.0, 0.0]),
+        ];
+        let mut rng = Rng::new(11);
+        for (top_k, top_p) in [(0, 1.0), (8, 1.0), (0, 0.7), (10, 0.9)] {
+            let mut logits = || (0..20).map(|_| rng.unit() as f32 * 5.0).collect::<Vec<f32>>();
+            let (target, draft) = (logits(), logits());
+            out.push((
+                probabilities(&target, &sampling(0.8, top_k, top_p)),
+                probabilities(&draft, &sampling(1.1, top_k, top_p)),
+            ));
+        }
+        out
+    }
+
+    /// Adds up every way that each token can come out, without drawing anything. This is the theorem itself, for these
+    /// distributions and up to rounding.
+    #[test]
+    fn keeps_the_targets_distribution_exactly() {
+        for (target, draft) in pairs() {
+            let proposed = |token: usize| draft[token] * acceptance(target[token], draft[token]);
+            let refused = 1.0 - (0..draft.len()).map(|it| proposed(it)).sum::<f64>();
+            let left = target.iter().zip(&draft).map(|(&p, &q)| residual(p, q)).sum::<f64>();
+            assert!(is_near(refused, left));
+            for token in 0..target.len() {
+                let replaced = if left > 0.0 { refused * residual(target[token], draft[token]) / left } else { 0.0 };
+                assert!(is_near(proposed(token) + replaced, target[token]), "{target:?} from {draft:?}");
+            }
+        }
+    }
+
+    /// The same for the function that draws, and that the draft is of any use: it keeps `sum of min(p, q)` of the tokens.
+    #[test]
+    fn verifies_drafts_without_a_trace() {
+        let mut rng = Rng::new(2026);
+        for (target, draft) in pairs() {
+            let mut counts = vec![0; target.len()];
+            let mut kept = 0;
+            for _ in 0..DRAWS {
+                let proposed = draw(draft.iter().copied().enumerate(), &mut rng).unwrap();
+                let verdict = verify_speculative_sample(&target, &draft, proposed, &mut rng);
+                counts[verdict.token(proposed)] += 1;
+                kept += (verdict == Verdict::Accepted) as usize;
+            }
+            let found = chi_square(&counts, &target);
+            assert!(found < limit(&target), "{target:?} from {draft:?} is off by {found}");
+
+            let rate = target.iter().zip(&draft).map(|(p, q)| p.min(*q)).sum::<f64>();
+            // Five standard deviations.
+            let slack = 5.0 * (rate * (1.0 - rate).max(0.0) / DRAWS as f64).sqrt() + 1e-9;
+            assert!((kept as f64 / DRAWS as f64 - rate).abs() <= slack);
+        }
+    }
+
+    /// The statistic has to be able to fail. Drawing a refused token from the target itself, and not from the residual,
+    /// is the usual mistake, and it has to be seen.
+    #[test]
+    fn notices_a_wrong_verifier() {
+        let (target, draft) = (vec![0.7, 0.2, 0.1], vec![0.1, 0.2, 0.7]);
+        let mut rng = Rng::new(3);
+        let mut counts = vec![0; 3];
+        for _ in 0..DRAWS {
+            let proposed = draw(draft.iter().copied().enumerate(), &mut rng).unwrap();
+            let is_kept = rng.unit() < acceptance(target[proposed], draft[proposed]);
+            let token = if is_kept { proposed } else { draw(target.iter().copied().enumerate(), &mut rng).unwrap() };
+            counts[token] += 1;
+        }
+        assert!(chi_square(&counts, &target) > 100.0 * limit(&target));
+    }
+
+    #[test]
+    fn verifies_odd_proposals() {
+        let mut rng = Rng::new(1);
+        for _ in 0..100 {
+            // The target never has token 1, nor one past the vocabulary.
+            assert!(verify_speculative_sample(&[1.0, 0.0], &[0.0, 1.0], 1, &mut rng) == Verdict::Rejected(0));
+            assert!(verify_speculative_sample(&[1.0, 0.0], &[0.0, 1.0], 9, &mut rng) == Verdict::Rejected(0));
+            // Greedy models that agree always keep the token, and others never do.
+            assert!(verify_speculative_sample(&[0.0, 1.0], &[0.0, 1.0], 1, &mut rng) == Verdict::Accepted);
+            assert!(verify_speculative_sample(&[0.0, 1.0], &[1.0, 0.0], 0, &mut rng) == Verdict::Rejected(1));
+        }
+    }
+
+    #[test]
+    fn checks_its_settings() {
+        assert!(Sampling::default().check().is_ok() && Sampling::default().is_greedy());
+        for (temperature, top_p) in [(-0.1, 1.0), (f32::NAN, 1.0), (f32::INFINITY, 1.0), (1.0, 0.0), (1.0, 1.1), (1.0, f32::NAN)] {
+            assert!(sampling(temperature, 0, top_p).check().is_err());
+        }
+    }
+
+    #[test]
+    fn holds_back_what_came_before() {
+        let logits = [1.0, 3.0, 2.0];
+        let mut settings = Sampling { repeat_penalty: 2.0, ..Sampling::default() };
+        assert!(settings.check().is_ok() && !settings.is_greedy() && settings.describe().contains("repeat penalty 2"));
+        // Token 1 falls to 1.5 once it is in the text, and so does 2 to 1. Then 1 is likeliest again.
+        let mut chooser = Chooser::new(&settings, None, &[1], 3, 100);
+        assert!([chooser.choose(&logits), chooser.choose(&logits)] == [Some(2), Some(1)]);
+        // A window of 0 turns the penalties off.
+        settings.repeat_last_n = 0;
+        assert!(settings.is_greedy() && Chooser::new(&settings, None, &[1], 3, 100).choose(&logits) == Some(1));
+
+        // Under min-p, only the likeliest token is left at any temperature.
+        for seed in 0..20 {
+            let settings = Sampling { temperature: 5.0, min_p: 0.5, seed, ..Sampling::default() };
+            assert!(Chooser::new(&settings, None, &[], 3, 100).choose(&logits) == Some(1));
+        }
+        let changed = Sampling { temperature: 0.5, min_p: 0.25, top_k: 3, seed: 9, ..settings };
+        assert!(Sampling::from_params(&changed.params(100)) == changed);
+        for wrong in [
+            Sampling { min_p: 1.5, ..settings },
+            Sampling { repeat_penalty: 0.0, ..settings },
+            Sampling { presence_penalty: f32::NAN, ..settings },
+        ] {
+            assert!(wrong.check().is_err());
+        }
+    }
+
+    #[test]
+    fn keeps_to_a_grammar() {
+        let grammar = Grammar::parse("root ::= \"ab\" \"c\"?").unwrap();
+        let tokens: [&[u8]; 5] = [b"a", b"b", b"c", b"zz", b""];
+        let vocabulary = Vocabulary::new(&tokens, &[4]);
+        let constraint = Some(Constraint { grammar: &grammar, vocabulary: &vocabulary });
+        // The model would rather say `zz`, and has a logit more than the vocabulary has tokens.
+        let logits = [0.0, 1.0, 2.0, 9.0, 1.5, 9.5];
+        for settings in [Sampling::default(), Sampling { min_p: 0.9, ..sampling(0.1, 0, 1.0) }] {
+            let mut chooser = Chooser::new(&settings, constraint, &[], 6, 100);
+            let said: Vec<Option<usize>> = (0..4).map(|_| chooser.choose(&logits)).collect();
+            assert!(said == [Some(0), Some(1), Some(2), Some(4)], "{said:?}");
+        }
+        // Without a token that ends the text, nothing can follow it.
+        let endless = Vocabulary::new(&tokens, &[]);
+        let mut chooser =
+            Chooser::new(&Sampling::default(), Some(Constraint { grammar: &grammar, vocabulary: &endless }), &[], 6, 100);
+        let said: Vec<Option<usize>> = (0..4).map(|_| chooser.choose(&logits)).collect();
+        assert!(said == [Some(0), Some(1), Some(2), None]);
+    }
+}

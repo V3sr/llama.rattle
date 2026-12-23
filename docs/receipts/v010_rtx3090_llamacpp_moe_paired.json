@@ -1,0 +1,25 @@
+{
+  "schema": "llama-rattle-baseline/1",
+  "engine": "llama.cpp",
+  "backend": "cuda+cpu-moe",
+  "platform": "Windows 11",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-MXFP4.gguf",
+  "options": "--no-warmup --no-cache-prompt --cache-ram 0 -c 256 -b 32 -ub 32 -ngl 99 --cpu-moe -t 8 --fit off -np 1",
+  "prompt": "The capital of France is",
+  "sampling": "greedy",
+  "paired_with": "v010_rtx3090_moe_cli_warmup.json",
+  "first_pass": {
+    "prompt_tokens": 6,
+    "generated_tokens": 32,
+    "prefill_tokens_per_second": 0.7192018872816458,
+    "decode_tokens_per_second": 2.4910761215809076,
+    "content": " Paris. It is the largest city in France and one of the most visited cities in the world. Paris is known for its rich history, culture, and iconic"
+  },
+  "replay_pass": {
+    "prompt_tokens": 6,
+    "generated_tokens": 32,
+    "prefill_tokens_per_second": 36.624670377966595,
+    "decode_tokens_per_second": 30.45336214941795,
+    "content": " Paris. It is the largest city in France and one of the most visited cities in the world. Paris is known for its rich history, culture, and iconic"
+  }
+}

@@ -1,0 +1,68 @@
+//! What `-hf` takes: `[hf.co/]owner/repo[:quant]`.
+
+use crate::sanitize::is_safe_path_segment;
+
+/// A repo on Hugging Face. Each part is a safe path segment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HfSpec {
+    pub owner: String,
+    pub repo: String,
+    /// None asks for the default, which `select_files` picks.
+    pub quant_tag: Option<String>,
+    pub revision: String,
+}
+
+const HOSTS: [&str; 2] = ["hf.co/", "huggingface.co/"];
+
+fn part(what: &str, text: &str) -> Result<String, String> {
+    if !is_safe_path_segment(text.as_bytes()) {
+        return Err(format!("the {what} {text:?} has to be 1 to 128 of the characters `A-Za-z0-9._-`, and not a dot name"));
+    }
+    Ok(String::from(text))
+}
+
+/// An owner's or a repo's name. Hugging Face has no name with `--`, or with a `-` or `.` at an end, so joining two of
+/// them with `--` gives each repo a folder of its own.
+fn name(what: &str, text: &str) -> Result<String, String> {
+    let name = part(what, text)?;
+    let is_edge = |it: char| it == '-' || it == '.';
+    if name.contains("--") || name.contains("..") || name.starts_with(is_edge) || name.ends_with(is_edge) {
+        return Err(format!("Hugging Face has no {what} named {text:?}"));
+    }
+    Ok(name)
+}
+
+impl HfSpec {
+    pub fn parse(text: &str) -> Result<HfSpec, String> {
+        let bare = text.strip_prefix("https://").unwrap_or(text);
+        let host = HOSTS.iter().find_map(|host| bare.strip_prefix(*host));
+        if host.is_none() && bare.len() != text.len() {
+            return Err(format!("{text:?} isn't a link to hf.co or huggingface.co"));
+        }
+        let path = host.unwrap_or(bare);
+        let (path, quant_tag) = match path.split_once(':') {
+            Some((path, tag)) => (path, Some(part("quant", tag)?)),
+            None => (path, None),
+        };
+        let Some((owner, repo)) = path.split_once('/') else {
+            return Err(format!("{text:?} isn't of the form owner/repo or owner/repo:quant"));
+        };
+        Ok(HfSpec {
+            owner: name("owner", owner)?,
+            repo: name("repo", repo)?,
+            quant_tag,
+            revision: String::from("main"),
+        })
+    }
+
+    /// The same files at another branch, tag or commit. One with a slash, such as `refs/pr/1`, is refused.
+    pub fn at_revision(mut self, revision: &str) -> Result<HfSpec, String> {
+        self.revision = part("revision", revision)?;
+        Ok(self)
+    }
+
+    /// The repo's folder in the cache.
+    pub fn folder(&self) -> String {
+        format!("{}--{}", self.owner, self.repo)
+    }
+}

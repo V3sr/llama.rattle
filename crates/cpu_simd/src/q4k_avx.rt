@@ -1,0 +1,116 @@
+use core::simd::prelude::*;
+use core::simd::{StdFloat, ToBytes};
+
+use crate::lanes::{bytes, half, pairs, signed, small_floats};
+
+/// Four table bytes as one word.
+#[inline(always)]
+#[total]
+fn word(b: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length b.now }
+{
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// The byte of `word` that starts at bit `shift`, in every lane.
+#[inline(always)]
+#[total]
+fn lanes_of(word: u32, shift: u32) -> i16x16
+    requires { shift < 32 }
+{
+    i16x16::splat(((word >> shift) & 63) as i16)
+}
+
+/// Two groups share 32 bytes: the first has the low nibbles, the second the high ones. A product
+/// is at most 15 * 128, so two of them fit 16 bits with room to spare.
+#[inline(always)]
+#[total]
+fn two_groups(b: &[u8], at: usize, q: &[i8], from: usize, first: i16x16, second: i16x16) -> i32x8
+    requires { at + 32 ≤ length b.now × from + 64 ≤ length q.now }
+{
+    let u = bytes(b, at).cast::<i16>();
+    let v = bytes(b, at + 16).cast::<i16>();
+    let (low, four) = (i16x16::splat(15), i16x16::splat(4));
+    let l = (u & low) * signed(q, from) + (v & low) * signed(q, from + 16);
+    let h = (u >> four) * signed(q, from + 32) + (v >> four) * signed(q, from + 48);
+    pairs(l, first) + pairs(h, second)
+}
+
+/// A Q4_K row times Q8_K activations, all in integers within each block of 256.
+///
+/// For each block `q` has 256 bytes, `d` one scale and `bsums` the 16 sums of 16 neighbours in `q`.
+#[inline(never)]
+#[total]
+pub fn dot_q4_k_q8_k_fast(row: &[u8], q: &[i8], d: &[f32], bsums: &[i16], lut: &[f32]) -> f32
+    requires row { length row.now ≡ 144 * length d.now }
+    requires input { length q.now ≡ 256 * length d.now × length bsums.now ≡ 16 * length d.now }
+    requires table { length lut.now ≡ 65536 }
+{
+    let n = d.len();
+    let mut acc = f32x8::splat(0.0);
+    let mut i = 0usize;
+    while i < n {
+        let (b, x) = (i * 144, i * 256);
+        // Six bits each: four scales, four minimums, then the low four bits of the other eight,
+        // whose high bits are on top of the first two words.
+        let (s, m, rest) = (word(row, b + 4), word(row, b + 8), word(row, b + 12));
+        let s2 = (rest & 0x0F0F_0F0F) | ((s >> 2) & 0x3030_3030);
+        let m2 = ((rest >> 4) & 0x0F0F_0F0F) | ((m >> 2) & 0x3030_3030);
+
+        let g0 = two_groups(row, b + 16, q, x, lanes_of(s, 0), lanes_of(s, 8));
+        let g2 = two_groups(row, b + 48, q, x + 64, lanes_of(s, 16), lanes_of(s, 24));
+        let g4 = two_groups(row, b + 80, q, x + 128, lanes_of(s2, 0), lanes_of(s2, 8));
+        let g6 = two_groups(row, b + 112, q, x + 192, lanes_of(s2, 16), lanes_of(s2, 24));
+        // A lane is at most 32 * 63 * 15 * 128, which is less than 2^22.
+        let sum = small_floats((g0 + g2) + (g4 + g6));
+
+        let six = u8x16::splat(63);
+        let mins = u32x4::from_array([m, m2, 0, 0]).to_le_bytes() & six;
+        let mins = simd_swizzle!(mins, [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]).cast::<i16>();
+        let offset = small_floats(pairs(mins, i16x16::from_slice(&bsums[i * 16..i * 16 + 16])));
+
+        let scale = f32x8::splat(d[i]);
+        acc = (sum * scale).mul_add(f32x8::splat(half(row, b, lut)), acc);
+        acc = (offset * scale).mul_add(-f32x8::splat(half(row, b + 2, lut)), acc);
+        i += 1;
+    }
+    acc.reduce_sum()
+}
+
+/// Quantizes activations for `dot_q4_k_q8_k_fast`. It panics if the sizes disagree.
+pub fn quantize_row_q8_k(x: &[f32], q: &mut [i8], d: &mut [f32], bsums: &mut [i16]) {
+    quantize::row(x, q, d, bsums)
+}
+
+mod quantize {
+    #![dialect(Rust)]
+
+    // As in ggml, the value of the largest magnitude becomes -127, whatever its sign.
+    pub(super) fn row(x: &[f32], q: &mut [i8], d: &mut [f32], bsums: &mut [i16]) {
+        let n = d.len();
+        assert!(x.len() == n * 256 && q.len() == n * 256 && bsums.len() == n * 16);
+        let blocks = x.chunks_exact(256).zip(q.chunks_exact_mut(256));
+        for ((x, q), (d, sums)) in blocks.zip(d.iter_mut().zip(bsums.chunks_exact_mut(16))) {
+            let mut most = 0.0f32;
+            for v in x {
+                if v.abs() > most.abs() {
+                    most = *v;
+                }
+            }
+            if most == 0.0 {
+                *d = 0.0;
+                q.fill(0);
+                sums.fill(0);
+                continue;
+            }
+            let inverse = -127.0 / most;
+            for (q, v) in q.iter_mut().zip(x) {
+                *q = (inverse * *v).round_ties_even().min(127.0) as i8;
+            }
+            for (sum, part) in sums.iter_mut().zip(q.chunks_exact(16)) {
+                *sum = part.iter().map(|v| *v as i16).sum();
+            }
+            *d = 1.0 / inverse;
+        }
+    }
+}

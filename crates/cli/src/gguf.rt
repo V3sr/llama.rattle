@@ -1,0 +1,393 @@
+//! A GGUF file's metadata and tensor table.
+//!
+//! `format` checks the header, each string's bounds and each tensor's range, with proofs. This module walks the
+//! entries between them, and every read of its own goes through `Reader::take`, which can't leave the file.
+
+use std::collections::HashMap;
+
+use format::{align_up, parse_gguf_header, read_gguf_string_bounds, validate_tensor_range};
+use model_registry::{MetaValue, Metadata};
+
+const DEFAULT_ALIGNMENT: u64 = 32;
+const MAX_DIMENSIONS: u32 = 4;
+const HEADER_BYTES: usize = 24;
+
+/// Where some text is in the file.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub enum Value {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Bool(bool),
+    Text(Span),
+    Texts(Vec<Span>),
+    Integers(Vec<i64>),
+    Floats(Vec<f32>),
+}
+
+pub struct Tensor {
+    pub name: String,
+    /// The first dimension is the one whose elements are next to each other.
+    pub shape: Vec<u64>,
+    pub kind: u32,
+    /// From the start of the file, or of the first file of a set: see `shards`.
+    pub offset: usize,
+    pub size: usize,
+}
+
+impl Tensor {
+    pub fn bytes<'a>(&self, file: &'a [u8]) -> &'a [u8] {
+        &file[self.offset..self.offset + self.size]
+    }
+}
+
+pub struct Gguf {
+    pub version: u32,
+    pub alignment: u64,
+    pub data_offset: usize,
+    pub tensors: Vec<Tensor>,
+    values: HashMap<String, Value>,
+    positions: HashMap<String, usize>,
+}
+
+/// A block's elements and bytes, for the types that this reader can size.
+pub fn block_layout(kind: u32) -> Option<(u64, u64)> {
+    match kind {
+        0 => Some((1, 4)),
+        1 | 25 | 30 => Some((1, 2)),
+        2 => Some((32, 18)),
+        3 => Some((32, 20)),
+        6 => Some((32, 22)),
+        7 => Some((32, 24)),
+        8 => Some((32, 34)),
+        10 => Some((256, 84)),
+        11 => Some((256, 110)),
+        12 => Some((256, 144)),
+        13 => Some((256, 176)),
+        14 => Some((256, 210)),
+        16 => Some((256, 66)),
+        17 => Some((256, 74)),
+        18 => Some((256, 98)),
+        20 => Some((32, 18)),
+        21 => Some((256, 110)),
+        23 => Some((256, 136)),
+        24 => Some((1, 1)),
+        26 => Some((1, 4)),
+        27 | 28 => Some((1, 8)),
+        39 => Some((32, 17)),
+        _ => None,
+    }
+}
+
+pub fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        30 => "BF16",
+        39 => "MXFP4",
+        _ => "unknown",
+    }
+}
+
+struct Reader<'a> {
+    file: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, size: usize) -> Result<&'a [u8], String> {
+        let rest = self.file.get(self.at..).unwrap_or(&[]);
+        match rest.get(..size) {
+            Some(bytes) => {
+                self.at += size;
+                Ok(bytes)
+            }
+            None => Err(format!("the file ends inside its metadata, at byte {}", self.at)),
+        }
+    }
+
+    /// A little-endian number of up to 8 bytes.
+    fn word(&mut self, size: usize) -> Result<u64, String> {
+        let mut value = 0;
+        for (index, &byte) in self.take(size)?.iter().enumerate() {
+            value |= (byte as u64) << (8 * index);
+        }
+        Ok(value)
+    }
+
+    fn text(&mut self) -> Result<Span, String> {
+        match read_gguf_string_bounds(self.file, self.at) {
+            Some((start, end)) => {
+                self.at = end;
+                Ok(Span { start, end })
+            }
+            None => Err(format!("a string at byte {} leaves the file", self.at)),
+        }
+    }
+
+    fn name(&mut self) -> Result<String, String> {
+        let span = self.text()?;
+        match std::str::from_utf8(&self.file[span.start..span.end]) {
+            Ok(name) => Ok(String::from(name)),
+            Err(_) => Err(format!("the name at byte {} isn't UTF-8", span.start)),
+        }
+    }
+
+    fn value(&mut self, kind: u64) -> Result<Value, String> {
+        match kind {
+            0 => Ok(Value::Unsigned(self.word(1)?)),
+            1 => Ok(Value::Signed(self.word(1)? as u8 as i8 as i64)),
+            2 => Ok(Value::Unsigned(self.word(2)?)),
+            3 => Ok(Value::Signed(self.word(2)? as u16 as i16 as i64)),
+            4 => Ok(Value::Unsigned(self.word(4)?)),
+            5 => Ok(Value::Signed(self.word(4)? as u32 as i32 as i64)),
+            6 => Ok(Value::Float(f32::from_bits(self.word(4)? as u32) as f64)),
+            7 => Ok(Value::Bool(self.word(1)? != 0)),
+            8 => Ok(Value::Text(self.text()?)),
+            9 => self.array(),
+            10 => Ok(Value::Unsigned(self.word(8)?)),
+            11 => Ok(Value::Signed(self.word(8)? as i64)),
+            12 => Ok(Value::Float(f64::from_bits(self.word(8)?))),
+            _ => Err(format!("an unknown value type {kind} before byte {}", self.at)),
+        }
+    }
+
+    /// The vectors grow as elements are read, so a forged length can't reserve more than the file holds.
+    fn array(&mut self) -> Result<Value, String> {
+        let kind = self.word(4)?;
+        let length = self.word(8)?;
+        match kind {
+            8 => {
+                let mut texts = Vec::new();
+                for _ in 0..length {
+                    texts.push(self.text()?);
+                }
+                Ok(Value::Texts(texts))
+            }
+            6 | 12 => {
+                let mut floats = Vec::new();
+                for _ in 0..length {
+                    if let Value::Float(value) = self.value(kind)? {
+                        floats.push(value as f32);
+                    }
+                }
+                Ok(Value::Floats(floats))
+            }
+            9 => Err(String::from("arrays of arrays aren't supported")),
+            _ => {
+                let mut integers = Vec::new();
+                for _ in 0..length {
+                    integers.push(match self.value(kind)? {
+                        Value::Unsigned(value) => value as i64,
+                        Value::Signed(value) => value,
+                        Value::Bool(value) => value as i64,
+                        _ => return Err(format!("an unknown array type {kind}")),
+                    });
+                }
+                Ok(Value::Integers(integers))
+            }
+        }
+    }
+}
+
+/// How many bytes a tensor takes, if its shape is one that its type allows.
+fn tensor_size(shape: &[u64], kind: u32) -> Option<u64> {
+    let (block_elements, block_bytes) = block_layout(kind)?;
+    let mut elements: u64 = 1;
+    for &length in shape {
+        elements = elements.checked_mul(length)?;
+    }
+    if shape.first().copied().unwrap_or(1) % block_elements != 0 {
+        return None;
+    }
+    (elements / block_elements).checked_mul(block_bytes)
+}
+
+impl Gguf {
+    pub fn parse(file: &[u8]) -> Result<Gguf, String> {
+        Gguf::parse_head(file, file.len() as u64)
+    }
+
+    /// Parses the start of a file of `size` bytes, which has to hold all of the metadata and the tensor table. The
+    /// tensors' own bytes needn't be in `file`, so a caller can leave them on disk.
+    pub fn parse_head(file: &[u8], size: u64) -> Result<Gguf, String> {
+        let Some(header) = parse_gguf_header(file) else {
+            return Err(String::from("this isn't a GGUF version 3 file"));
+        };
+        let mut reader = Reader { file, at: HEADER_BYTES };
+
+        let mut values = HashMap::new();
+        for _ in 0..header.kv_count {
+            let name = reader.name()?;
+            let kind = reader.word(4)?;
+            let value = reader.value(kind)?;
+            if values.insert(name.clone(), value).is_some() {
+                return Err(format!("the key `{name}` is repeated"));
+            }
+        }
+
+        let alignment = match values.get("general.alignment") {
+            Some(Value::Unsigned(it)) if it.is_power_of_two() => *it,
+            Some(_) => return Err(String::from("`general.alignment` isn't a power of two")),
+            None => DEFAULT_ALIGNMENT,
+        };
+
+        // An offset counts from the end of the table, which isn't known until all of it is read.
+        let mut listed = Vec::new();
+        for _ in 0..header.tensor_count {
+            let name = reader.name()?;
+            let dimensions = reader.word(4)? as u32;
+            if dimensions > MAX_DIMENSIONS {
+                return Err(format!("`{name}` has {dimensions} dimensions"));
+            }
+            let mut shape = Vec::new();
+            for _ in 0..dimensions {
+                shape.push(reader.word(8)?);
+            }
+            let kind = reader.word(4)? as u32;
+            let offset = reader.word(8)?;
+            listed.push((name, shape, kind, offset));
+        }
+
+        let Some(data_offset) = align_up(reader.at as u64, alignment) else {
+            return Err(String::from("the tensor data starts past 2^64"));
+        };
+
+        let mut tensors = Vec::new();
+        let mut positions = HashMap::new();
+        for (name, shape, kind, offset) in listed {
+            let Some(bytes) = tensor_size(&shape, kind) else {
+                return Err(format!("`{name}` has an unsupported type ({kind}) or shape {shape:?}"));
+            };
+            if offset % alignment != 0 {
+                return Err(format!("`{name}` isn't aligned to {alignment} bytes"));
+            }
+            if validate_tensor_range(data_offset, offset, bytes, size).is_none() {
+                return Err(format!("`{name}` leaves the file"));
+            }
+            if positions.insert(name.clone(), tensors.len()).is_some() {
+                return Err(format!("the tensor `{name}` is repeated"));
+            }
+            tensors.push(Tensor {
+                name,
+                shape,
+                kind,
+                offset: (data_offset + offset) as usize,
+                size: bytes as usize,
+            });
+        }
+
+        Ok(Gguf { version: header.version, alignment, data_offset: data_offset as usize, tensors, values, positions })
+    }
+
+    /// Adds the tensors of a file that comes `start` bytes after this one. Its metadata is left out.
+    pub(crate) fn append(&mut self, other: Gguf, start: usize) -> Result<(), String> {
+        for mut tensor in other.tensors {
+            if self.positions.insert(tensor.name.clone(), self.tensors.len()).is_some() {
+                return Err(format!("the tensor `{}` is repeated", tensor.name));
+            }
+            tensor.offset = tensor.offset.checked_add(start).ok_or_else(|| format!("`{}` is past 2^64", tensor.name))?;
+            self.tensors.push(tensor);
+        }
+        Ok(())
+    }
+
+    /// The metadata as the model registry reads it. Lists of texts and of floats are left out, since it uses none.
+    pub fn metadata(&self, file: &[u8]) -> Metadata {
+        let mut out = Metadata::new();
+        for (key, value) in &self.values {
+            out.set(key, match value {
+                Value::Unsigned(it) => MetaValue::Unsigned(*it),
+                Value::Signed(it) => MetaValue::Signed(*it),
+                Value::Float(it) => MetaValue::Float(*it),
+                Value::Bool(it) => MetaValue::Bool(*it),
+                Value::Integers(it) => MetaValue::Integers(it.clone()),
+                Value::Text(_) => match self.text(file, key) {
+                    Some(it) => MetaValue::Text(String::from(it)),
+                    None => continue,
+                },
+                Value::Texts(_) | Value::Floats(_) => continue,
+            });
+        }
+        out
+    }
+
+    pub fn value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn value(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&Tensor> {
+        self.positions.get(name).map(|&it| &self.tensors[it])
+    }
+
+    /// The type that most of the tensors' bytes have.
+    pub fn main_kind(&self) -> &'static str {
+        let mut sizes: Vec<(u32, usize)> = Vec::new();
+        for tensor in &self.tensors {
+            match sizes.iter_mut().find(|it| it.0 == tensor.kind) {
+                Some(it) => it.1 += tensor.size,
+                None => sizes.push((tensor.kind, tensor.size)),
+            }
+        }
+        sizes.iter().max_by_key(|it| it.1).map_or("", |it| kind_name(it.0))
+    }
+
+    pub fn text<'a>(&self, file: &'a [u8], key: &str) -> Option<&'a str> {
+        match self.values.get(key) {
+            Some(Value::Text(span)) => std::str::from_utf8(&file[span.start..span.end]).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn integer(&self, key: &str) -> Option<usize> {
+        match self.values.get(key) {
+            Some(Value::Unsigned(value)) => usize::try_from(*value).ok(),
+            Some(Value::Signed(value)) => usize::try_from(*value).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn float(&self, key: &str) -> Option<f64> {
+        match self.values.get(key) {
+            Some(Value::Float(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        match self.values.get(key) {
+            Some(Value::Bool(value)) => Some(*value),
+            _ => None,
+        }
+    }
+}

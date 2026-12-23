@@ -1,0 +1,120 @@
+//! Bounded suffix lookup. Only target verification can commit a hint.
+use spec_tree::{Choice, Found, Level, ONE, SuffixIndex, TreeConfig, TreePlan};
+
+pub struct SuffixReply {
+    /// Number of target tree rows scored, or zero on a DFlash fallback.
+    pub nodes: usize,
+    pub mixed: bool,
+    pub count: u32,
+    pub tokens: [u32; 64],
+}
+
+pub struct SuffixAnchor {
+    index: SuffixIndex,
+    last: Option<u32>,
+    recent: [u32; 128],
+    seen: usize,
+}
+
+impl Default for SuffixAnchor {
+    fn default() -> Self { Self { index: SuffixIndex::new(), last: None, recent: [0; 128], seen: 0 } }
+}
+
+impl SuffixAnchor {
+    pub fn push(&mut self, token: u32) {
+        self.recent[self.seen%128] = token;
+        self.seen += 1;
+        self.index.push(token);
+        self.last = Some(token);
+    }
+
+    pub fn latest(&self) -> Option<u32> { self.last }
+
+    pub(crate) fn find(&self) -> Found { self.index.find() }
+
+    // Do not turn a nearby echo of the question into a wide copy. Its
+    // continuation often includes the answer itself. A match covering a
+    // whole period is different, since the observed period can repeat.
+    pub(crate) fn local_echo(&self, matched: usize) -> bool {
+        let n = self.seen;
+        if matched < 6 || matched > n { return false; }
+        for distance in matched+1..=128.min(n)-matched {
+            if (1..=matched).all(|i| self.recent[(n-i)%128] == self.recent[(n-distance-i)%128]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn edit_w64(&self) -> Vec<u32> {
+        let found = self.find();
+        if found.n == 0 { return Vec::new(); }
+        let run = &found.branches[0];
+        if found.spine != 0 { return run.tokens[..run.len].to_vec(); }
+        // The legacy hint API also reports two complete short periods.
+        // They never open the wide GPU gate on their own.
+        for period in 1..=found.matched[0].min(7) {
+            if found.matched[0] >= period+3 && found.n == 1 && run.len >= 2*period &&
+               run.tokens[..period] == run.tokens[period..2*period] {
+                return run.tokens[..period].to_vec();
+            }
+        }
+        Vec::new()
+    }
+}
+
+// The selector exports a single sequence. Treat its tokens as rank-one
+// hints with a fixed scheduling weight, never as probabilities for sampling.
+pub(crate) fn mixed(anchor: u32, found: &Found, draft: &[u32; 16], budget: usize) -> TreePlan {
+    let mut levels = Vec::new();
+    for &token in &draft[1..] {
+        let mut choices = [Choice { token: 0, chance: 0 }; 4];
+        choices[0] = Choice { token, chance: ONE/8*7 };
+        levels.push(Level { choices, entropy: 0 });
+    }
+    let config = TreeConfig { budget, ..TreeConfig::new() };
+    spec_tree::build(anchor,&levels,&found.branches[..found.n],&config).plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinguish_nearby_echo_from_period_and_old_copy() {
+        let mut h = SuffixAnchor::default();
+        for t in (0..67).chain(0..40) { h.push(t); }
+        assert!(h.local_echo(40));
+        for t in 40..180 { h.push(t); }
+        for t in 0..40 { h.push(t); }
+        assert!(!h.local_echo(40));
+        let mut h = SuffixAnchor::default();
+        for i in 0..40 { h.push(i%4); }
+        assert!(!h.local_echo(h.find().matched[0]));
+    }
+
+    #[test]
+    fn short_matches_require_agreement() {
+        let mut h = SuffixAnchor::default();
+        for t in [1,2,3,4,1,2,3] { h.push(t); }
+        assert!(h.edit_w64().is_empty());
+        for t in [4,1,2,3] { h.push(t); }
+        assert_eq!(h.edit_w64(),vec![4,1,2,3]);
+    }
+
+    #[test]
+    fn repeat_only_complete_periods() {
+        let mut h = SuffixAnchor::default();
+        for i in 0..30 { h.push(i%5); }
+        assert_eq!(h.edit_w64(), (0..64).map(|i| i%5).collect::<Vec<u32>>());
+        h.push(99);
+        assert!(h.edit_w64().is_empty());
+    }
+
+    #[test]
+    fn wrap_and_continue() {
+        let mut h = SuffixAnchor::default();
+        assert!(h.edit_w64().is_empty());
+        for i in 0..9000 { h.push(i%100); }
+        assert_eq!(h.edit_w64(), (0..64).collect::<Vec<u32>>());
+    }
+}

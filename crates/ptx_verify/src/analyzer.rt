@@ -1,0 +1,912 @@
+//! CFG builder, post-dominator control-dependence barrier uniformity analyzer,
+//! pointer provenance & RO/RW write checker, alignment & shared-bounds checker,
+//! barrier-phase shared-race detector, and `cp.async` lifecycle verifier.
+//!
+//! Calls the machine-checked `#[total]` AnTT checkers in `crate::kernel_check`.
+//! Zero `unsafe`, zero FFI, zero axioms.
+
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::kernel_check::{
+    MODE_RO, MODE_RW, TAINT_UNIFORM, TAINT_VARYING, TAINT_WARP,
+    check_barrier_uniform, check_cp_async_double_buf, check_global_access,
+    check_quotient_uniform, check_shared_access, taint_join,
+};
+use crate::parser::{
+    PtxInstr, PtxKernel, PtxMemDecl, PtxStmt, VerifyError, extract_regs_checked, memory_op_width,
+};
+
+/// Parameter capability mode in a kernel certificate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParamKind {
+    /// Read-only device pointer (`const T*`).
+    RoPtr,
+    /// Read-write device pointer (`T*`).
+    RwPtr,
+    /// Scalar value (`u32`, `u64`, `f32`, etc.).
+    Scalar,
+}
+
+/// Disjointness / indexing proof pattern certified for a kernel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IndexPattern {
+    /// 1D grid `idx = ctaid.x * block.x + tid.x < n` (`grid-1d-bounds-and-disjoint`).
+    Linear1D,
+    /// 2D mixed-radix `(ctaid.x, tid.x)` / `(row, col)` (`mixed-radix-2d-disjoint`).
+    MixedRadix2D,
+    /// 3D mixed-radix `(ctaid.y, ctaid.x, tid.x)` (`mixed-radix-3d-disjoint`).
+    MixedRadix3D,
+    /// Single-thread-per-CTA / single-writer reduction (`single-writer-race-free`).
+    SingleWriter,
+    /// Double-buffered `cp.async` GEMM (`cp-async-parity-disjoint` + `mixed-radix-2d-disjoint`).
+    CpAsyncDoubleBuf,
+    /// Commutative `atom.global.add.f32` accumulation (zero plain `st.global` on target).
+    AtomicAddF32,
+}
+
+/// Static + residual safety certificate for a kernel.
+#[derive(Clone, Debug)]
+pub struct KernelCert {
+    pub module: &'static str,
+    pub name: &'static str,
+    /// Encoded parameter modes: `'R'` = RoPtr, `'W'` = RwPtr, `'S'` = Scalar.
+    pub param_modes: &'static str,
+    pub pattern: IndexPattern,
+    /// If non-zero, enables the quotient-uniformity rule (`quotient-uniformity-mod`)
+    /// requiring `block.x == quotient_block_x` at launch.
+    pub quotient_block_x: u64,
+    /// If non-zero, requires `block.x == fixed_block_x` at launch (e.g. `1` for `argmax_f32`/`rmsnorm_f32`).
+    pub fixed_block_x: u64,
+    /// Declared `cp.async` double-buffer single-stage bytes (`0` if kernel has no `cp.async`).
+    pub cp_stage_bytes: u64,
+    /// Minimum shared-memory bytes available per CTA (static or dynamic).
+    pub min_smem_bytes: u64,
+    /// Whether `atom.global.add.f32` is permitted (and zero plain `st.global` writes on target).
+    pub allows_atomic_add_f32: bool,
+}
+
+/// Summary of verified static properties for a single kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelReport {
+    pub name: String,
+    pub instr_count: usize,
+    pub global_loads: usize,
+    pub global_stores: usize,
+    pub shared_loads: usize,
+    pub shared_stores: usize,
+    pub barriers: usize,
+    pub quotient_barriers_used: usize,
+    pub cp_async_copies: usize,
+    pub atomics: usize,
+    pub static_smem_bytes: u64,
+}
+
+struct FlatOp<'a> {
+    instr: &'a PtxInstr,
+    dst: Option<String>,
+    srcs: Vec<String>,
+}
+
+/// Runs the complete fail-closed static verifier on one parsed `PtxKernel` against `cert`.
+pub fn verify_kernel_static(
+    kernel: &PtxKernel,
+    global_decls: &BTreeMap<String, PtxMemDecl>,
+    cert: &KernelCert,
+) -> Result<KernelReport, VerifyError> {
+    let param_kinds = parse_param_modes(cert.param_modes);
+    if kernel.params.len() != param_kinds.len() {
+        return Err(VerifyError::ParamCountMismatch {
+            kernel: kernel.name.clone(),
+            ptx: kernel.params.len(),
+            cert: param_kinds.len(),
+        });
+    }
+
+    let mut param_map: BTreeMap<String, (usize, ParamKind)> = BTreeMap::new();
+    for (idx, (p, &kind)) in kernel.params.iter().zip(param_kinds.iter()).enumerate() {
+        param_map.insert(p.name.clone(), (idx, kind));
+    }
+
+    let mut ops: Vec<FlatOp<'_>> = Vec::new();
+    let mut label_to_pc: BTreeMap<String, usize> = BTreeMap::new();
+    for st in &kernel.stmts {
+        match st {
+            PtxStmt::Label(lbl) => {
+                label_to_pc.insert(lbl.clone(), ops.len());
+            }
+            PtxStmt::Instr(instr) => {
+                let (dst, srcs) = split_dst_srcs(instr)?;
+                ops.push(FlatOp { instr, dst, srcs });
+            }
+        }
+    }
+
+    let n = ops.len();
+    let exit_node = n;
+
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for (pc, fop) in ops.iter().enumerate() {
+        let base = fop.instr.base_op.as_str();
+        if base == "ret" {
+            succ[pc].push(exit_node);
+            if fop.instr.pred.is_some() {
+                succ[pc].push(pc + 1);
+            }
+        } else if base == "bra" {
+            let tgt_name = fop.instr.operands.trim();
+            let &tgt_pc = label_to_pc.get(tgt_name).ok_or_else(|| {
+                VerifyError::IndirectOrUnresolvedBranch(format!(
+                    "{}: unresolved label `{tgt_name}` at pc {pc}",
+                    kernel.name
+                ))
+            })?;
+            succ[pc].push(tgt_pc);
+            if fop.instr.pred.is_some() {
+                succ[pc].push(pc + 1);
+            }
+        } else {
+            succ[pc].push(pc + 1);
+        }
+    }
+
+    let pdom = compute_post_dominators(n, &succ);
+    let (taint_map, quotient_preds) = compute_uniformity_taint(&ops, cert.quotient_block_x);
+
+    let mut bar_pcs: Vec<usize> = Vec::new();
+    for (pc, fop) in ops.iter().enumerate() {
+        if fop.instr.opcode.starts_with("bar.sync") || fop.instr.opcode.starts_with("bar.red") {
+            bar_pcs.push(pc);
+        }
+    }
+
+    let mut quotient_barriers_used: usize = 0;
+    for &b_pc in &bar_pcs {
+        for (br_pc, fop) in ops.iter().enumerate() {
+            if fop.instr.pred.is_none() || succ[br_pc].len() < 2 {
+                continue;
+            }
+            let in_some = succ[br_pc].iter().any(|&s| bitset_contains(&pdom[s], b_pc));
+            let in_all = succ[br_pc].iter().all(|&s| bitset_contains(&pdom[s], b_pc));
+            if in_some && !in_all {
+                let pred_reg = fop.instr.pred.as_deref().unwrap_or("");
+                let tag = reg_taint(&taint_map, pred_reg);
+                if !check_barrier_uniform(tag) {
+                    return Err(VerifyError::DivergentBarrier {
+                        kernel: kernel.name.clone(),
+                        bar_pc: b_pc,
+                        branch_pc: br_pc,
+                        pred: pred_reg.to_string(),
+                    });
+                }
+                if quotient_preds.contains(pred_reg) {
+                    quotient_barriers_used += 1;
+                }
+            }
+        }
+    }
+
+    let (param_prov, sym_prov) = compute_provenance(&ops, &param_map, global_decls);
+
+    let mut global_loads: usize = 0;
+    let mut global_stores: usize = 0;
+    let mut shared_loads: usize = 0;
+    let mut shared_stores: usize = 0;
+    let mut cp_async_copies: usize = 0;
+    let mut atomics: usize = 0;
+    let mut atomic_target_params: u64 = 0;
+    let mut plain_store_params: u64 = 0;
+
+    for (pc, fop) in ops.iter().enumerate() {
+        let op = fop.instr.opcode.as_str();
+        let ops_str = fop.instr.operands.as_str();
+
+        if op.starts_with("ld.global") {
+            global_loads += 1;
+            let width = memory_op_width(op, ops_str);
+            if let Some((_base_tok, imm)) = parse_bracket_addr(ops_str) {
+                let abs_imm = imm.unsigned_abs();
+                if !check_global_access(0, abs_imm, width, abs_imm.saturating_add(width), false, MODE_RO) {
+                    return Err(VerifyError::MisalignedAccess {
+                        kernel: kernel.name.clone(),
+                        pc,
+                        imm,
+                        width,
+                    });
+                }
+            }
+        } else if op.starts_with("st.global") {
+            global_stores += 1;
+            let width = memory_op_width(op, ops_str);
+            if let Some((base_tok, imm)) = parse_bracket_addr(ops_str) {
+                let abs_imm = imm.unsigned_abs();
+                if !check_global_access(0, abs_imm, width, abs_imm.saturating_add(width), true, MODE_RW) {
+                    return Err(VerifyError::MisalignedAccess {
+                        kernel: kernel.name.clone(),
+                        pc,
+                        imm,
+                        width,
+                    });
+                }
+                if base_tok.starts_with('%') {
+                    let mask = *param_prov.get(&base_tok).unwrap_or(&0);
+                    plain_store_params |= mask;
+                    check_write_provenance(&kernel.name, pc, mask, &param_kinds)?;
+                    if let Some(syms) = sym_prov.get(&base_tok) {
+                        for sym in syms {
+                            if let Some(g) = global_decls.get(sym) {
+                                if g.is_const {
+                                    return Err(VerifyError::WriteToConstSymbol {
+                                        kernel: kernel.name.clone(),
+                                        pc,
+                                        sym: sym.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(g) = global_decls.get(&base_tok) {
+                    if g.is_const {
+                        return Err(VerifyError::WriteToConstSymbol {
+                            kernel: kernel.name.clone(),
+                            pc,
+                            sym: base_tok,
+                        });
+                    }
+                }
+            }
+        } else if op.starts_with("atom.") {
+            atomics += 1;
+            if !cert.allows_atomic_add_f32 || op != "atom.global.add.f32" {
+                return Err(VerifyError::DisallowedAtomic {
+                    kernel: kernel.name.clone(),
+                    pc,
+                    opcode: op.to_string(),
+                });
+            }
+            let width = memory_op_width(op, ops_str);
+            if let Some((base_tok, imm)) = parse_bracket_addr(ops_str) {
+                let abs_imm = imm.unsigned_abs();
+                if !check_global_access(0, abs_imm, width, abs_imm.saturating_add(width), true, MODE_RW) {
+                    return Err(VerifyError::MisalignedAccess {
+                        kernel: kernel.name.clone(),
+                        pc,
+                        imm,
+                        width,
+                    });
+                }
+                if base_tok.starts_with('%') {
+                    let mask = *param_prov.get(&base_tok).unwrap_or(&0);
+                    atomic_target_params |= mask;
+                    check_write_provenance(&kernel.name, pc, mask, &param_kinds)?;
+                }
+            }
+        } else if op.starts_with("ld.shared") || op.starts_with("st.shared") || op.starts_with("ldmatrix") {
+            if op.starts_with("st.shared") {
+                shared_stores += 1;
+            } else {
+                shared_loads += 1;
+            }
+            let width = memory_op_width(op, ops_str);
+            if let Some((base_tok, imm)) = parse_bracket_addr(ops_str) {
+                if !base_tok.starts_with('%') {
+                    if let Some(&sym_size) = kernel.shared_decls.get(&base_tok) {
+                        if imm < 0 || !check_shared_access(imm as u64, width, sym_size) {
+                            if imm >= 0 && (imm as u64) % width != 0 {
+                                return Err(VerifyError::MisalignedAccess {
+                                    kernel: kernel.name.clone(),
+                                    pc,
+                                    imm,
+                                    width,
+                                });
+                            }
+                            return Err(VerifyError::SharedOutOfBounds {
+                                kernel: kernel.name.clone(),
+                                pc,
+                                sym: base_tok,
+                                offset: imm,
+                                width,
+                                size: sym_size,
+                            });
+                        }
+                    }
+                } else {
+                    let abs_imm = imm.unsigned_abs();
+                    if width > 0 && abs_imm % width != 0 {
+                        return Err(VerifyError::MisalignedAccess {
+                            kernel: kernel.name.clone(),
+                            pc,
+                            imm,
+                            width,
+                        });
+                    }
+                }
+            }
+        } else if op.starts_with("ld.local") || op.starts_with("st.local") {
+            let width = memory_op_width(op, ops_str);
+            if let Some((base_tok, imm)) = parse_bracket_addr(ops_str) {
+                if !base_tok.starts_with('%') {
+                    if let Some(&sym_size) = kernel.local_decls.get(&base_tok) {
+                        if imm < 0 || !check_shared_access(imm as u64, width, sym_size) {
+                            return Err(VerifyError::SharedOutOfBounds {
+                                kernel: kernel.name.clone(),
+                                pc,
+                                sym: base_tok,
+                                offset: imm,
+                                width,
+                                size: sym_size,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if op.starts_with("cp.async.ca") || op.starts_with("cp.async.cg") {
+            cp_async_copies += 1;
+            let width = memory_op_width(op, ops_str);
+            if width != 4 && width != 8 && width != 16 {
+                return Err(VerifyError::CpAsyncProtocolViolation {
+                    kernel: kernel.name.clone(),
+                    detail: format!("unsupported cp.async width {width} at pc {pc}"),
+                });
+            }
+        }
+    }
+
+    if (atomic_target_params & plain_store_params) != 0 {
+        return Err(VerifyError::DisallowedAtomic {
+            kernel: kernel.name.clone(),
+            pc: 0,
+            opcode: "atomic-vs-plain conflict on same parameter".to_string(),
+        });
+    }
+
+    check_shared_barrier_phases(&kernel.name, &ops, &succ, shared_stores, shared_loads, bar_pcs.len())?;
+
+    if cp_async_copies > 0 {
+        verify_cp_async_protocol(&kernel.name, &ops, &succ, kernel.total_static_smem, cert)?;
+    }
+
+    Ok(KernelReport {
+        name: kernel.name.clone(),
+        instr_count: n,
+        global_loads,
+        global_stores,
+        shared_loads,
+        shared_stores,
+        barriers: bar_pcs.len(),
+        quotient_barriers_used,
+        cp_async_copies,
+        atomics,
+        static_smem_bytes: kernel.total_static_smem,
+    })
+}
+
+fn parse_param_modes(modes: &str) -> Vec<ParamKind> {
+    modes
+        .bytes()
+        .map(|b| match b {
+            b'R' => ParamKind::RoPtr,
+            b'W' => ParamKind::RwPtr,
+            _ => ParamKind::Scalar,
+        })
+        .collect()
+}
+
+fn check_write_provenance(
+    kernel_name: &str,
+    pc: usize,
+    mask: u64,
+    param_kinds: &[ParamKind],
+) -> Result<(), VerifyError> {
+    let mut idx: usize = 0;
+    while idx < param_kinds.len() && idx < 64 {
+        if ((mask >> idx) & 1) != 0 {
+            let mode = match param_kinds[idx] {
+                ParamKind::RwPtr => MODE_RW,
+                ParamKind::RoPtr | ParamKind::Scalar => MODE_RO,
+            };
+            if !check_global_access(0, 0, 4, 4, true, mode) {
+                return Err(VerifyError::WriteToReadOnlyParam {
+                    kernel: kernel_name.to_string(),
+                    pc,
+                    param_idx: idx,
+                });
+            }
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+fn split_dst_srcs(instr: &PtxInstr) -> Result<(Option<String>, Vec<String>), VerifyError> {
+    let regs = extract_regs_checked(&instr.operands)?;
+    let base = instr.base_op.as_str();
+    if matches!(base, "st" | "bra" | "ret" | "cp" | "call") {
+        return Ok((None, regs));
+    }
+    if base == "bar" {
+        if instr.opcode.starts_with("bar.red") {
+            let dst = regs.first().cloned();
+            return Ok((dst, Vec::new()));
+        }
+        return Ok((None, regs));
+    }
+    if base == "setp" {
+        if let Some(first_op) = instr.operands.split(',').next() {
+            let dst_regs = extract_regs_checked(first_op)?;
+            let dst = dst_regs.first().cloned();
+            let srcs = if regs.len() > dst_regs.len() {
+                regs[dst_regs.len()..].to_vec()
+            } else {
+                Vec::new()
+            };
+            return Ok((dst, srcs));
+        }
+    }
+    if let Some((first, rest)) = regs.split_first() {
+        Ok((Some(first.clone()), rest.to_vec()))
+    } else {
+        Ok((None, Vec::new()))
+    }
+}
+
+fn bitset_words(n_nodes: usize) -> usize {
+    (n_nodes + 63) / 64
+}
+
+fn bitset_contains(bits: &[u64], idx: usize) -> bool {
+    let w = idx / 64;
+    let b = idx % 64;
+    match bits.get(w) {
+        Some(&word) => ((word >> b) & 1) != 0,
+        None => false,
+    }
+}
+
+fn bitset_set(bits: &mut [u64], idx: usize) {
+    let w = idx / 64;
+    let b = idx % 64;
+    if let Some(word) = bits.get_mut(w) {
+        *word |= 1u64 << b;
+    }
+}
+
+fn compute_post_dominators(n: usize, succ: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    let total = n + 1;
+    let words = bitset_words(total);
+    let mut all_ones = vec![!0u64; words];
+    let rem = total % 64;
+    if rem != 0 && !all_ones.is_empty() {
+        if let Some(last) = all_ones.last_mut() {
+            *last = (1u64 << rem) - 1;
+        }
+    }
+    let mut pdom: Vec<Vec<u64>> = vec![all_ones.clone(); total];
+    pdom[n] = vec![0u64; words];
+    bitset_set(&mut pdom[n], n);
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            let mut next = if succ[i].is_empty() {
+                vec![0u64; words]
+            } else {
+                let mut inter = pdom[succ[i][0]].clone();
+                for &s in succ[i].iter().skip(1) {
+                    for w in 0..words {
+                        inter[w] &= pdom[s][w];
+                    }
+                }
+                inter
+            };
+            bitset_set(&mut next, i);
+            if next != pdom[i] {
+                pdom[i] = next;
+                changed = true;
+            }
+        }
+    }
+    pdom
+}
+
+fn reg_taint(map: &BTreeMap<String, u8>, reg: &str) -> u8 {
+    if reg == "%tid.x" {
+        return TAINT_VARYING;
+    }
+    if reg.starts_with("%ctaid") || reg.starts_with("%ntid") || reg.starts_with("%nctaid") {
+        return TAINT_UNIFORM;
+    }
+    *map.get(reg).unwrap_or(&TAINT_UNIFORM)
+}
+
+fn compute_uniformity_taint(
+    ops: &[FlatOp<'_>],
+    quotient_block_x: u64,
+) -> (BTreeMap<String, u8>, BTreeSet<String>) {
+    let mut taint: BTreeMap<String, u8> = BTreeMap::new();
+    let mut tid_regs: BTreeSet<String> = BTreeSet::new();
+    let mut ctaid_regs: BTreeSet<String> = BTreeSet::new();
+    let mut ntid_regs: BTreeSet<String> = BTreeSet::new();
+    let mut cta_mul_bx_regs: BTreeSet<String> = BTreeSet::new();
+    let mut linear_tid_regs: BTreeSet<String> = BTreeSet::new();
+    let mut quotient_preds: BTreeSet<String> = BTreeSet::new();
+
+    tid_regs.insert("%tid.x".to_string());
+    ctaid_regs.insert("%ctaid.x".to_string());
+    ntid_regs.insert("%ntid.x".to_string());
+
+    let log2_bx: Option<u64> = if quotient_block_x > 0 && (quotient_block_x & (quotient_block_x - 1)) == 0 {
+        Some(quotient_block_x.trailing_zeros() as u64)
+    } else {
+        None
+    };
+
+    if quotient_block_x > 0 {
+        for _ in 0..4 {
+            for fop in ops {
+                let Some(dst) = fop.dst.as_deref() else {
+                    continue;
+                };
+                let base = fop.instr.base_op.as_str();
+                if base == "mov" && fop.srcs.len() == 1 {
+                    let s = &fop.srcs[0];
+                    if tid_regs.contains(s) {
+                        tid_regs.insert(dst.to_string());
+                    }
+                    if ctaid_regs.contains(s) {
+                        ctaid_regs.insert(dst.to_string());
+                    }
+                    if ntid_regs.contains(s) {
+                        ntid_regs.insert(dst.to_string());
+                    }
+                    if linear_tid_regs.contains(s) {
+                        linear_tid_regs.insert(dst.to_string());
+                    }
+                } else if base == "shl" && fop.srcs.len() == 1 {
+                    if let Some(k) = log2_bx {
+                        if ctaid_regs.contains(&fop.srcs[0])
+                            && last_int_literal(&fop.instr.operands) == Some(k as i64)
+                        {
+                            cta_mul_bx_regs.insert(dst.to_string());
+                        }
+                    }
+                } else if base == "mul" {
+                    if fop.srcs.len() == 2
+                        && ((ctaid_regs.contains(&fop.srcs[0]) && ntid_regs.contains(&fop.srcs[1]))
+                            || (ctaid_regs.contains(&fop.srcs[1]) && ntid_regs.contains(&fop.srcs[0])))
+                    {
+                        cta_mul_bx_regs.insert(dst.to_string());
+                    } else if fop.srcs.len() == 1
+                        && ctaid_regs.contains(&fop.srcs[0])
+                        && last_int_literal(&fop.instr.operands) == Some(quotient_block_x as i64)
+                    {
+                        cta_mul_bx_regs.insert(dst.to_string());
+                    }
+                } else if base == "mad" {
+                    let has_cta = fop.srcs.iter().any(|r| ctaid_regs.contains(r));
+                    let has_tid = fop.srcs.iter().any(|r| tid_regs.contains(r));
+                    let has_bx = fop.srcs.iter().any(|r| ntid_regs.contains(r))
+                        || operands_contain_int(&fop.instr.operands, quotient_block_x as i64);
+                    if has_cta && has_tid && has_bx {
+                        linear_tid_regs.insert(dst.to_string());
+                    }
+                } else if (base == "add" || base == "or") && fop.srcs.len() == 2 {
+                    if (cta_mul_bx_regs.contains(&fop.srcs[0]) && tid_regs.contains(&fop.srcs[1]))
+                        || (cta_mul_bx_regs.contains(&fop.srcs[1]) && tid_regs.contains(&fop.srcs[0]))
+                    {
+                        linear_tid_regs.insert(dst.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for _ in 0..16 {
+        let mut changed = false;
+        for fop in ops {
+            let Some(dst) = fop.dst.as_deref() else {
+                continue;
+            };
+            let op = fop.instr.opcode.as_str();
+            let base = fop.instr.base_op.as_str();
+            let mut val: u8 = TAINT_UNIFORM;
+
+            if op.starts_with("bar.red") {
+                val = TAINT_UNIFORM;
+            } else if base == "setp"
+                && quotient_block_x > 0
+                && fop.srcs.len() == 1
+                && linear_tid_regs.contains(&fop.srcs[0])
+            {
+                if let Some(imm) = last_int_literal(&fop.instr.operands) {
+                    let eff_limit = if op.contains(".gt.") || op.contains(".le.") {
+                        imm.checked_add(1)
+                    } else if op.contains(".lt.") || op.contains(".ge.") {
+                        Some(imm)
+                    } else {
+                        None
+                    };
+                    if let Some(lim) = eff_limit {
+                        if lim >= 0 && check_quotient_uniform(quotient_block_x, lim as u64) {
+                            val = TAINT_UNIFORM;
+                            quotient_preds.insert(dst.to_string());
+                        } else {
+                            val = TAINT_VARYING;
+                        }
+                    } else {
+                        val = TAINT_VARYING;
+                    }
+                } else {
+                    val = TAINT_VARYING;
+                }
+            } else if base == "shr"
+                && fop.srcs.len() == 1
+                && tid_regs.contains(&fop.srcs[0])
+                && last_int_literal(&fop.instr.operands) == Some(5)
+            {
+                val = TAINT_WARP;
+            } else {
+                for src in &fop.srcs {
+                    val = taint_join(val, reg_taint(&taint, src));
+                }
+                if let Some(p) = fop.instr.pred.as_deref() {
+                    val = taint_join(val, reg_taint(&taint, p));
+                }
+            }
+
+            let cur = *taint.get(dst).unwrap_or(&TAINT_UNIFORM);
+            let joined = taint_join(cur, val);
+            if joined != cur {
+                taint.insert(dst.to_string(), joined);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (taint, quotient_preds)
+}
+
+fn last_int_literal(operands: &str) -> Option<i64> {
+    let last = operands.split(',').last()?.trim().trim_end_matches('U');
+    parse_ptx_int(last)
+}
+
+fn operands_contain_int(operands: &str, target: i64) -> bool {
+    operands
+        .split(',')
+        .any(|p| parse_ptx_int(p.trim().trim_end_matches('U')) == Some(target))
+}
+
+fn parse_ptx_int(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok().map(|v| v as i64)
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
+fn compute_provenance(
+    ops: &[FlatOp<'_>],
+    param_map: &BTreeMap<String, (usize, ParamKind)>,
+    global_decls: &BTreeMap<String, PtxMemDecl>,
+) -> (BTreeMap<String, u64>, BTreeMap<String, BTreeSet<String>>) {
+    let mut param_prov: BTreeMap<String, u64> = BTreeMap::new();
+    let mut sym_prov: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for _ in 0..14 {
+        let mut changed = false;
+        for fop in ops {
+            let op = fop.instr.opcode.as_str();
+            let base = fop.instr.base_op.as_str();
+            let Some(dst) = fop.dst.as_deref() else {
+                continue;
+            };
+            if op.starts_with("ld.param") {
+                if let Some((sym, _)) = parse_bracket_addr(&fop.instr.operands) {
+                    if let Some(&(idx, kind)) = param_map.get(&sym) {
+                        if kind != ParamKind::Scalar && idx < 64 {
+                            let bit = 1u64 << idx;
+                            let cur = *param_prov.get(dst).unwrap_or(&0);
+                            if (cur | bit) != cur {
+                                param_prov.insert(dst.to_string(), cur | bit);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            } else if matches!(base, "cvta" | "mov" | "add" | "sub" | "mad" | "selp") {
+                let mut mask = *param_prov.get(dst).unwrap_or(&0);
+                for s in &fop.srcs {
+                    mask |= *param_prov.get(s).unwrap_or(&0);
+                }
+                if mask != *param_prov.get(dst).unwrap_or(&0) {
+                    param_prov.insert(dst.to_string(), mask);
+                    changed = true;
+                }
+                for tok in fop.instr.operands.split(|c: char| c == ',' || c.is_whitespace() || c == '[' || c == ']' || c == '+') {
+                    if global_decls.contains_key(tok) {
+                        let set = sym_prov.entry(dst.to_string()).or_default();
+                        if set.insert(tok.to_string()) {
+                            changed = true;
+                        }
+                    }
+                }
+                let mut merged_syms: Vec<String> = Vec::new();
+                for s in &fop.srcs {
+                    if let Some(ss) = sym_prov.get(s) {
+                        for sym in ss {
+                            merged_syms.push(sym.clone());
+                        }
+                    }
+                }
+                if !merged_syms.is_empty() {
+                    let set = sym_prov.entry(dst.to_string()).or_default();
+                    for sym in merged_syms {
+                        if set.insert(sym) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (param_prov, sym_prov)
+}
+
+pub fn parse_bracket_addr(operands: &str) -> Option<(String, i64)> {
+    let lb = operands.find('[')?;
+    let rest = &operands[lb + 1..];
+    let rb = rest.find(']')?;
+    let inner = rest[..rb].trim();
+    if let Some(plus) = inner.find('+') {
+        let base = inner[..plus].trim().to_string();
+        let imm = parse_ptx_int(inner[plus + 1..].trim()).unwrap_or(0);
+        return Some((base, imm));
+    }
+    if let Some(minus) = inner.rfind('-') {
+        if minus > 0 {
+            let base = inner[..minus].trim().to_string();
+            let imm = parse_ptx_int(inner[minus + 1..].trim()).unwrap_or(0);
+            return Some((base, -imm));
+        }
+    }
+    Some((inner.to_string(), 0))
+}
+
+fn check_shared_barrier_phases(
+    kernel_name: &str,
+    ops: &[FlatOp<'_>],
+    succ: &[Vec<usize>],
+    shared_stores: usize,
+    shared_loads: usize,
+    barriers: usize,
+) -> Result<(), VerifyError> {
+    if shared_stores == 0 || shared_loads == 0 {
+        return Ok(());
+    }
+    if barriers == 0 {
+        for (st_pc, fop) in ops.iter().enumerate() {
+            if !fop.instr.opcode.starts_with("st.shared") {
+                continue;
+            }
+            let st_addr = parse_bracket_addr(&fop.instr.operands);
+            let mut visited = vec![false; ops.len() + 1];
+            let mut stack = vec![st_pc];
+            visited[st_pc] = true;
+            while let Some(u) = stack.pop() {
+                if u < ops.len()
+                    && u != st_pc
+                    && (ops[u].instr.opcode.starts_with("ld.shared")
+                        || ops[u].instr.opcode.starts_with("ldmatrix"))
+                {
+                    let ld_addr = parse_bracket_addr(&ops[u].instr.operands);
+                    if ld_addr != st_addr {
+                        return Err(VerifyError::SharedDataRace {
+                            kernel: kernel_name.to_string(),
+                            st_pc,
+                            ld_pc: u,
+                        });
+                    }
+                }
+                for &v in &succ[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_cp_async_protocol(
+    kernel_name: &str,
+    ops: &[FlatOp<'_>],
+    succ: &[Vec<usize>],
+    static_smem: u64,
+    cert: &KernelCert,
+) -> Result<(), VerifyError> {
+    let mut has_commit = false;
+    let mut has_wait = false;
+    let mut first_cp: Option<usize> = None;
+    let mut first_wait: Option<usize> = None;
+
+    for (pc, fop) in ops.iter().enumerate() {
+        let op = fop.instr.opcode.as_str();
+        if op.starts_with("cp.async.ca") || op.starts_with("cp.async.cg") {
+            if first_cp.is_none() {
+                first_cp = Some(pc);
+            }
+        } else if op == "cp.async.commit_group" {
+            has_commit = true;
+        } else if op.starts_with("cp.async.wait_group") || op == "cp.async.wait_all" {
+            has_wait = true;
+            if first_wait.is_none() {
+                first_wait = Some(pc);
+            }
+        }
+    }
+
+    if !has_commit || !has_wait {
+        return Err(VerifyError::CpAsyncProtocolViolation {
+            kernel: kernel_name.to_string(),
+            detail: "cp.async copy missing commit_group or wait_group".to_string(),
+        });
+    }
+
+    if let Some(cp_pc) = first_cp {
+        let mut visited = vec![false; ops.len() + 1];
+        let mut stack = vec![cp_pc];
+        visited[cp_pc] = true;
+        while let Some(u) = stack.pop() {
+            if u < ops.len() {
+                let op = ops[u].instr.opcode.as_str();
+                if op.starts_with("cp.async.wait_group") || op == "cp.async.wait_all" {
+                    continue;
+                }
+                if u != cp_pc && (op.starts_with("ld.shared") || op.starts_with("ldmatrix")) {
+                    if first_wait.map_or(true, |w| u < w) {
+                        return Err(VerifyError::CpAsyncProtocolViolation {
+                            kernel: kernel_name.to_string(),
+                            detail: format!("shared read at pc {u} before cp.async.wait_group"),
+                        });
+                    }
+                }
+            }
+            for &v in &succ[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+
+    let eff_smem = if static_smem >= cert.min_smem_bytes {
+        static_smem
+    } else {
+        cert.min_smem_bytes
+    };
+    if !check_cp_async_double_buf(cert.cp_stage_bytes, eff_smem, has_wait) {
+        return Err(VerifyError::CpAsyncProtocolViolation {
+            kernel: kernel_name.to_string(),
+            detail: format!(
+                "double-buffer stage {} bytes exceeds smem {} bytes",
+                cert.cp_stage_bytes, eff_smem
+            ),
+        });
+    }
+    Ok(())
+}

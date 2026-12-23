@@ -1,0 +1,427 @@
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+
+// One-lane operations retain IEEE behavior for exceptional input just like
+// the wide loops. In particular their contracts allow a NaN result.
+#[inline(always)]
+pub(crate) fn mul(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) * f32x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+pub(crate) fn div(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) / f32x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+fn add(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) + f32x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+fn sub(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) - f32x1::splat(b)).to_array()[0]
+}
+
+// A count rounds to the nearest float, as a vector cast does. An exact scalar
+// cast would have to prove that no bit is lost.
+#[inline(always)]
+pub(crate) fn count_f32(n: usize) -> f32 {
+    u64x1::splat(n as u64).cast::<f32>().to_array()[0]
+}
+
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    assert!(a.len() == b.len());
+    let mut sums = f32x8::splat(0.0);
+    let end = a.len() / 8 * 8;
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        sums = f32x8::from_slice(x).mul_add(f32x8::from_slice(y), sums);
+    }
+    let mut sum = sums.reduce_sum();
+    for i in end..a.len() {
+        sum = a[i].mul_add(b[i], sum);
+    }
+    sum
+}
+
+pub(crate) fn add_scaled(dst: &mut [f32], x: &[f32], scale: f32) {
+    assert!(dst.len() == x.len());
+    let end = x.len() / 8 * 8;
+    for (y, a) in dst.chunks_exact_mut(8).zip(x.chunks_exact(8)) {
+        let v = f32x8::from_slice(a).mul_add(f32x8::splat(scale), f32x8::from_slice(y));
+        v.copy_to_slice(y);
+    }
+    for i in end..x.len() {
+        dst[i] = x[i].mul_add(scale, dst[i]);
+    }
+}
+
+pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], eps: f32) {
+    assert!(!x.is_empty() && x.len() == out.len() && x.len() == weight.len());
+    let mean = div(dot(x, x), count_f32(x.len()));
+    let inv = div(1.0, mean.mul_add(1.0, eps).sqrt());
+    let end = x.len() / 8 * 8;
+    for ((dst, a), w) in out.chunks_exact_mut(8).zip(x.chunks_exact(8)).zip(weight.chunks_exact(8)) {
+        let y = f32x8::from_slice(a) * f32x8::splat(inv) * f32x8::from_slice(w);
+        y.copy_to_slice(dst);
+    }
+    for i in end..x.len() {
+        out[i] = mul(mul(x[i], inv), weight[i]);
+    }
+}
+
+/// Llama 3 frequency scaling. A factor of one disables scaling.
+#[derive(Clone, Copy)]
+pub struct RopeScaling {
+    pub factor: f32,
+    pub low_freq_factor: f32,
+    pub high_freq_factor: f32,
+    pub orig_ctx_len: usize,
+}
+
+impl RopeScaling {
+    fn validate(self) {
+        assert!(self.factor.is_finite() && self.factor >= 1.0);
+        if self.factor > 1.0 {
+            assert!(self.orig_ctx_len > 0 && self.low_freq_factor > 0.0);
+            assert!(self.high_freq_factor.is_finite() && self.high_freq_factor > self.low_freq_factor);
+        }
+    }
+
+    // Cycles in the original context determine the frequency band.
+    fn divisor(self, base: f32) -> f32 {
+        if self.factor == 1.0 {
+            return base;
+        }
+        let cycles = div(count_f32(self.orig_ctx_len), mul(core::f32::consts::TAU, base));
+        if cycles >= self.high_freq_factor {
+            return base;
+        }
+        if cycles <= self.low_freq_factor {
+            return mul(base, self.factor);
+        }
+        let blend = div(sub(cycles, self.low_freq_factor), sub(self.high_freq_factor, self.low_freq_factor));
+        div(base, add(blend, div(sub(1.0, blend), self.factor)))
+    }
+}
+
+// Position-major, separate cosine and sine rows for contiguous SIMD loads.
+#[derive(Drop)]
+pub(crate) struct RopeTable {
+    half: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl RopeTable {
+    pub(crate) fn new(max_ctx: usize, dim: usize, theta: f32, scaling: Option<RopeScaling>) -> Self {
+        assert!(max_ctx > 0 && dim > 0 && dim % 2 == 0 && theta.is_finite() && theta > 0.0);
+        if let Some(scale) = scaling {
+            scale.validate();
+        }
+        let half = dim / 2;
+        let size = max_ctx.checked_mul(half).unwrap();
+        let mut divisors = Vec::with_capacity(half);
+        for i in 0..half {
+            let base = theta.powf(div(count_f32(i), count_f32(half)));
+            divisors.push(match scaling {
+                Some(scale) => scale.divisor(base),
+                None => base,
+            });
+        }
+        let mut cos = Vec::with_capacity(size);
+        let mut sin = Vec::with_capacity(size);
+        for pos in 0..max_ctx {
+            for &base in &divisors {
+                // Keep the division used by apply_rope. A rounded reciprocal
+                // can perturb the phase at long context lengths.
+                let (s, c) = div(count_f32(pos), base).sin_cos();
+                cos.push(c);
+                sin.push(s);
+            }
+        }
+        Self { half, cos, sin }
+    }
+
+    pub(crate) fn apply(&self, data: &mut [f32], pos: usize) {
+        let half = self.half;
+        assert!(half > 0 && pos < self.cos.len() / half && self.sin.len() == self.cos.len());
+        let dim = half.checked_mul(2).unwrap();
+        assert!(data.len() % dim == 0);
+        if pos == 0 {
+            return;
+        }
+        let start = pos * half;
+        let cos = &self.cos[start..start + half];
+        let sin = &self.sin[start..start + half];
+        let wide = half / 8 * 8;
+        for head in data.chunks_exact_mut(dim) {
+            assert!(head.len() == dim);
+            let (left, right) = head.split_at_mut(half);
+            let pairs = left.chunks_exact_mut(8).zip(right.chunks_exact_mut(8));
+            for ((l, r), (c, s)) in pairs.zip(cos.chunks_exact(8).zip(sin.chunks_exact(8))) {
+                let a = f32x8::from_slice(l);
+                let b = f32x8::from_slice(r);
+                let c = f32x8::from_slice(c);
+                let s = f32x8::from_slice(s);
+                a.mul_add(c, -(b * s)).copy_to_slice(l);
+                a.mul_add(s, b * c).copy_to_slice(r);
+            }
+            for i in wide..half {
+                let a = left[i];
+                let b = right[i];
+                left[i] = a.mul_add(cos[i], mul(-1.0, mul(b, sin[i])));
+                right[i] = a.mul_add(sin[i], mul(b, cos[i]));
+            }
+        }
+    }
+}
+
+// NeoX layout, with the two coordinates of a pair half a head apart.
+// Evaluate each frequency once across all heads.
+pub fn apply_rope(vec: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32) {
+    assert!(head_dim > 0 && head_dim % 2 == 0 && theta > 0.0);
+    assert!(vec.len() == n_heads.checked_mul(head_dim).unwrap());
+    if pos == 0 {
+        return;
+    }
+    let half = head_dim / 2;
+    for i in 0..half {
+        let angle = div(count_f32(pos), theta.powf(div(count_f32(i), count_f32(half))));
+        let (s, c) = angle.sin_cos();
+        for head in vec.chunks_exact_mut(head_dim) {
+            assert!(head.len() == head_dim);
+            let a = head[i];
+            let b = head[i + half];
+            head[i] = a.mul_add(c, mul(-1.0, mul(b, s)));
+            head[i + half] = a.mul_add(s, mul(b, c));
+        }
+    }
+}
+
+pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) {
+    lanes::swiglu(gate, up)
+}
+
+pub fn softmax_inplace(logits: &mut [f32]) {
+    lanes::softmax(logits)
+}
+
+pub(crate) use lanes::attend;
+
+// The float loops of a token that aren't matrix products. A bad length panics here as in Rust.
+mod lanes {
+    #![dialect(Rust)]
+
+    use core::simd::StdFloat;
+    use core::simd::prelude::*;
+    use super::{add_scaled, count_f32, dot};
+
+    // 1.5 * 2^23. Adding it to a small float leaves the nearest integer in the fraction.
+    const BIAS: f32 = 12582912.0;
+
+    // Lanes to and from their bits. Both are no instruction at all.
+    #[inline(always)]
+    fn bits(x: f32x8) -> u32x8 {
+        let f = x.to_array();
+        u32x8::from_array([f[0].to_bits(), f[1].to_bits(), f[2].to_bits(), f[3].to_bits(),
+                           f[4].to_bits(), f[5].to_bits(), f[6].to_bits(), f[7].to_bits()])
+    }
+
+    #[inline(always)]
+    fn floats(x: u32x8) -> f32x8 {
+        let b = x.to_array();
+        f32x8::from_array([f32::from_bits(b[0]), f32::from_bits(b[1]), f32::from_bits(b[2]), f32::from_bits(b[3]),
+                           f32::from_bits(b[4]), f32::from_bits(b[5]), f32::from_bits(b[6]), f32::from_bits(b[7])])
+    }
+
+    /// `e` to each lane, to about two units in the last place. `Simd::exp` rounds correctly, at several
+    /// times the cost. Lanes below -87 count as -87, and those above 88 as 88.
+    #[inline(always)]
+    pub(crate) fn exp(x: f32x8) -> f32x8 {
+        let s = f32x8::splat;
+        let x = x.simd_max(s(-87.0)).simd_min(s(88.0));
+        let shifted = x.mul_add(s(core::f32::consts::LOG2_E), s(BIAS));
+        let n = shifted - s(BIAS);
+        // ln 2 in two parts, so that r keeps all its bits.
+        let r = n.mul_add(s(-0.693145751953125), x);
+        let r = n.mul_add(s(-1.428606765330187e-6), r);
+        let p = r.mul_add(s(1.9875691500e-4), s(1.3981999507e-3));
+        let p = p.mul_add(r, s(8.3334519073e-3));
+        let p = p.mul_add(r, s(4.1665795894e-2));
+        let p = p.mul_add(r, s(1.6666665459e-1));
+        let p = p.mul_add(r, s(5.0000001201e-1));
+        let p = (p * r).mul_add(r, r) + s(1.0);
+        floats(bits(p) + (bits(shifted) << u32x8::splat(23)))
+    }
+
+    // A last group of fewer than eight, padded with a value.
+    #[inline(always)]
+    fn padded(x: &[f32], fill: f32) -> f32x8 {
+        let mut all = [fill; 8];
+        all[..x.len()].copy_from_slice(x);
+        f32x8::from_array(all)
+    }
+
+    pub(super) fn swiglu(gate: &mut [f32], up: &[f32]) {
+        assert!(gate.len() == up.len());
+        let one = |g: f32x8, x: f32x8| g / (f32x8::splat(1.0) + exp(-g)) * x;
+        let end = up.len() / 8 * 8;
+        for (dst, x) in gate.chunks_exact_mut(8).zip(up.chunks_exact(8)) {
+            one(f32x8::from_slice(dst), f32x8::from_slice(x)).copy_to_slice(dst);
+        }
+        if end < up.len() {
+            let y = one(padded(&gate[end..], 0.0), padded(&up[end..], 0.0)).to_array();
+            let count = up.len() - end;
+            gate[end..].copy_from_slice(&y[..count]);
+        }
+    }
+
+    pub(super) fn softmax(logits: &mut [f32]) {
+        if logits.is_empty() {
+            return;
+        }
+        let end = logits.len() / 8 * 8;
+        let least = f32x8::splat(f32::NEG_INFINITY);
+        let mut most = padded(&logits[end..], f32::NEG_INFINITY).simd_max(least);
+        for v in logits.chunks_exact(8) {
+            most = most.simd_max(f32x8::from_slice(v));
+        }
+        let peak = most.to_array().into_iter().fold(f32::NEG_INFINITY, f32::max);
+        if peak.is_infinite() {
+            // Share mass between tied positive infinities, or all masked entries.
+            let ties = logits.iter().filter(|it| **it == peak).count();
+            let share = 1.0 / count_f32(ties);
+            for v in logits.iter_mut() {
+                *v = if *v == peak { share } else { 0.0 };
+            }
+            return;
+        }
+        // What is far below the peak has no weight at all.
+        let weigh = |v: f32x8| {
+            let v = v - f32x8::splat(peak);
+            v.simd_ge(f32x8::splat(-87.0)).select(exp(v), f32x8::splat(0.0))
+        };
+        let mut sums = f32x8::splat(0.0);
+        for v in logits.chunks_exact_mut(8) {
+            let y = weigh(f32x8::from_slice(v));
+            sums += y;
+            y.copy_to_slice(v);
+        }
+        if end < logits.len() {
+            let y = weigh(padded(&logits[end..], f32::NEG_INFINITY));
+            sums += y;
+            let count = logits.len() - end;
+            logits[end..].copy_from_slice(&y.to_array()[..count]);
+        }
+        let inverse = 1.0 / sums.reduce_sum();
+        for v in logits.chunks_exact_mut(8) {
+            (f32x8::from_slice(v) * f32x8::splat(inverse)).copy_to_slice(v);
+        }
+        for v in &mut logits[end..] {
+            *v *= inverse;
+        }
+    }
+
+    #[inline(always)]
+    fn at(x: &[f32], i: usize) -> f32x8 {
+        f32x8::from_slice(&x[i * 8..i * 8 + 8])
+    }
+
+    /// Four keys at once, with two accumulators each. A key has a multiple of 16 floats.
+    #[inline(never)]
+    fn four_scores(q: &[f32], keys: &[f32]) -> f32x4 {
+        let dim = q.len();
+        let (k0, rest) = keys.split_at(dim);
+        let (k1, rest) = rest.split_at(dim);
+        let (k2, k3) = rest.split_at(dim);
+        let zero = f32x8::splat(0.0);
+        let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+        let (mut b0, mut b1, mut b2, mut b3) = (zero, zero, zero, zero);
+        let keys = k0.chunks_exact(16).zip(k1.chunks_exact(16)).zip(k2.chunks_exact(16).zip(k3.chunks_exact(16)));
+        for (q, ((k0, k1), (k2, k3))) in q.chunks_exact(16).zip(keys) {
+            let (l, h) = (at(q, 0), at(q, 1));
+            a0 = at(k0, 0).mul_add(l, a0);
+            a1 = at(k1, 0).mul_add(l, a1);
+            a2 = at(k2, 0).mul_add(l, a2);
+            a3 = at(k3, 0).mul_add(l, a3);
+            b0 = at(k0, 1).mul_add(h, b0);
+            b1 = at(k1, 1).mul_add(h, b1);
+            b2 = at(k2, 1).mul_add(h, b2);
+            b3 = at(k3, 1).mul_add(h, b3);
+        }
+        cpu_simd::wide::sums([a0 + b0, a1 + b1, a2 + b2, a3 + b3])
+    }
+
+    /// 64 floats of each value, weighted and summed in registers.
+    #[inline(never)]
+    fn blend(out: &mut [f32], values: &[f32], dim: usize, scores: &[f32]) {
+        let zero = f32x8::splat(0.0);
+        let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+        let (mut s4, mut s5, mut s6, mut s7) = (zero, zero, zero, zero);
+        for (v, &p) in values.chunks(dim).zip(scores) {
+            let (v, p) = (&v[..64], f32x8::splat(p));
+            s0 = at(v, 0).mul_add(p, s0);
+            s1 = at(v, 1).mul_add(p, s1);
+            s2 = at(v, 2).mul_add(p, s2);
+            s3 = at(v, 3).mul_add(p, s3);
+            s4 = at(v, 4).mul_add(p, s4);
+            s5 = at(v, 5).mul_add(p, s5);
+            s6 = at(v, 6).mul_add(p, s6);
+            s7 = at(v, 7).mul_add(p, s7);
+        }
+        for (out, s) in out.chunks_exact_mut(8).zip([s0, s1, s2, s3, s4, s5, s6, s7]) {
+            s.copy_to_slice(out);
+        }
+    }
+
+    /// One query head of a token over every position that it sees. `keys` and `values` have the
+    /// head's floats for each position, one position after the other.
+    pub(crate) fn attend(q: &[f32], keys: &[f32], values: &[f32], scores: &mut [f32], out: &mut [f32]) {
+        let dim = q.len();
+        assert!(dim > 0 && out.len() == dim && !scores.is_empty());
+        assert!(keys.len() == scores.len() * dim && values.len() == keys.len());
+        let scale = 1.0 / count_f32(dim).sqrt();
+        let mut done = 0;
+        if dim % 16 == 0 {
+            for (y, keys) in scores.chunks_exact_mut(4).zip(keys.chunks_exact(4 * dim)) {
+                (four_scores(q, keys) * f32x4::splat(scale)).copy_to_slice(y);
+                done += 4;
+            }
+        }
+        for (y, key) in scores[done..].iter_mut().zip(keys[done * dim..].chunks_exact(dim)) {
+            *y = dot(q, key) * scale;
+        }
+        softmax(scores);
+        if dim % 64 == 0 {
+            for (i, out) in out.chunks_exact_mut(64).enumerate() {
+                blend(out, &values[i * 64..], dim, scores);
+            }
+        } else {
+            out.fill(0.0);
+            for (v, &p) in values.chunks_exact(dim).zip(scores.iter()) {
+                add_scaled(out, v, p);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[total]
+fn pick(better: bool, old: usize, candidate: usize) -> usize
+    ensures { result ≡ specs.pick better old candidate }
+{
+    if better { candidate } else { old }
+}
+
+#[total]
+pub fn argmax(logits: &[f32]) -> usize
+    requires { 0 < length logits.now }
+    ensures { result < length logits.now }
+{
+    let mut best = 0usize;
+    for i in 1..logits.len() {
+        best = pick(logits[i] > logits[best], best, i);
+    }
+    best
+}

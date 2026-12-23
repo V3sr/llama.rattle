@@ -1,0 +1,79 @@
+-- `meet_vnni8` in AVX-512 VNNI: two tokens at a time.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, above_or_equal, add, at, cmp, imm, indexed, jcc, jmp, label, mov, rax, rcx, rdi,
+    rdx, ret, rsi, size32, size8, vaddress, vinsert, vmov, vmovd, vpadd, vpbroadcast, vpminu, vpmull,
+    vpshufd, vreg, vstore, vxor, vzeroupper
+from RattleAssembly.WideNotation use vpdpbusd, vshufi64x2, wide
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub turn : ℕ
+turn = 0
+
+abbrev pub finish : ℕ
+finish = 1
+
+-- Both halves of the vector get the 256 bits at this address.
+abbrev pub twice : (to : ℕ) → List Instruction
+twice to = [ wide (vinsert to to to) ]
+
+abbrev pub weights : ℕ → List Instruction
+weights k = vpminu size8 k 15 (vaddress (at rdi (32 * k))) ∷ twice k
+
+-- Picks a token's activations from 0 to 15 or from 16 to 31, in both halves.
+abbrev pub low_blocks : ℕ
+low_blocks = 0xa0
+
+abbrev pub high_blocks : ℕ
+high_blocks = 0xf5
+
+-- Adds the products of four activations, which are unsigned, with the weights in `k`, which are signed.
+abbrev pub more : (to from order k : ℕ) → List Instruction
+more to from order k = [ wide (vpshufd 20 from order), vpdpbusd to 20 (vreg k) ]
+
+-- Sixteen products for each row and each of two tokens. `k` is the first vector of weights.
+abbrev pub sixteen : (to from k : ℕ) → List Instruction
+sixteen to from k =
+    wide (vxor size32 to to (vreg to))
+    ∷ more to from 0x00 k ++ more to from 0x55 (k + 1) ++ more to from 0xaa (k + 2)
+    ++ more to from 0xff (k + 3)
+
+-- The activations of two tokens, and each half of theirs.
+abbrev pub sources : List Instruction
+sources = [ wide (vmov 14 (vaddress (indexed rsi rax size32 0))),
+    vshufi64x2 16 14 (vreg 14) low_blocks, vshufi64x2 18 14 (vreg 14) high_blocks ]
+
+-- Adds what is in 10 to `out`.
+abbrev pub sinks : List Instruction
+sinks = [ wide (vpadd size32 10 10 (vaddress (indexed rcx rax size32 0))),
+    wide (vstore (indexed rcx rax size32 0) 10), add rax (imm 16), jmp turn, label finish, vzeroupper,
+    ret ]
+
+abbrev pub all_weights : (ℕ → List Instruction) → List Instruction
+all_weights each =
+    each 0 ++ each 1 ++ each 2 ++ each 3 ++ each 4 ++ each 5 ++ each 6 ++ each 7
+
+-- `w` is in rdi, `x` in rsi, `s` in rdx and `out` in rcx. rax is the index in `out`.
+abbrev pub code : List Instruction
+code =
+    mov rax (imm 0x0f0f_0f0f)
+    ∷ vmovd 15 rax
+    ∷ vpbroadcast size32 15 (vreg 15)
+    ∷ all_weights weights
+    ++ vmov 8 (vaddress (at rdx 0))
+    ∷ twice 8
+    ++ mov rax (imm 0)
+    ∷ label turn
+    ∷ cmp rax (imm 128)
+    ∷ jcc above_or_equal finish
+    ∷ sources
+    ++ sixteen 10 16 0
+    ++ sixteen 12 18 4
+    ++ wide (vpadd size32 10 10 (vreg 12))
+    ∷ wide (vpmull size32 10 10 (vreg 8))
+    ∷ sinks
+
+abbrev pub body : Body
+body = record { code = code; Claims = Unit }

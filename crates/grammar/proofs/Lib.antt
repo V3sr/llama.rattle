@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same
+from Rattle.grammar.crate.needs use
+    mask-mask_allowed_count-loop-i-preserved-goal, mask-mask_allowed_count-returns-goal
+from Rattle.grammar.specs use count_allowed
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, take, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?, lengths, set
+from std.Path use ap, sym, ◌∙◌
+
+-- One more token of a mask adds one to its count if it is allowed.
+pub count-more : (allowed : List Bool) (i : ℕ) (it : Bool) → get_elem? allowed i ≡ Some it →
+    count_allowed (take (i + 1) allowed) ≡ count_allowed (take i allowed) + cond it 1 0
+count-more [] i it found = absurd (grind only found)
+count-more (true ∷ rest) zero it found = grind only found
+count-more (false ∷ rest) zero it found = grind only found
+count-more (true ∷ rest) (suc i) it found = grind (count-more rest i it found)
+count-more (false ∷ rest) (suc i) it found = grind (count-more rest i it found)
+
+-- A prefix that is as long as the list is the list.
+pub take-all : (allowed : List Bool) (n : ℕ) → length allowed ≤ n → take n allowed ≡ allowed
+take-all [] zero _ = refl
+take-all [] (suc n) _ = refl
+take-all (_ ∷ _) zero short = absurd (omega only short)
+take-all (it ∷ rest) (suc n) short = ap (λ tail. it ∷ tail) (take-all rest n (omega only short))
+
+pub mask-mask_allowed_count-loop-i-preserved {𝓁} : mask-mask_allowed_count-loop-i-preserved-goal {𝓁}
+mask-mask_allowed_count-loop-i-preserved known =
+    let old = known.loop-i.invariant in
+    let more = count-more known.args.allowed.now known.loop-i.i known.element-allowed.value known.element-allowed.is in
+    (grind, elim known.if-allowed-1.branch [ inl way ↦ grind | inr way ↦ grind ],
+     elim known.if-allowed-1.branch [ inl way ↦ grind (more) | inr way ↦ grind (more) ])
+
+pub mask-mask_allowed_count-returns {𝓁} : mask-mask_allowed_count-returns-goal {𝓁}
+mask-mask_allowed_count-returns known =
+    grind (take-all known.args.allowed.now known.loop-i.i grind, known.loop-i.invariant)
+
+pub ruleset default_tactic = (auto, with_lists, lengths, at_bound, at_set, at_set_same, at_set_other)

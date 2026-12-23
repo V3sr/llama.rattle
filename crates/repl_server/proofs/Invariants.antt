@@ -1,0 +1,70 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.repl_server.crate.given use
+    penalties-apply_penalties-given, penalties-argmax-given, penalties-candidates-given,
+    penalties-draw-given, penalties-nucleus-given, penalties-total_weight-given,
+    slots-impl-SlotManager-first_idle-given, slots-impl-SlotManager-idle_count-given, slots-next_turn-given
+from RattleGenerated.Prelude use Some, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+-- A token without a count keeps its logit.
+abbrev pub penalties-apply_penalties {𝓁} : penalties-apply_penalties-given {𝓁, _}
+penalties-apply_penalties = record {
+    loop-i = λ now.
+        let first = now.args.logits.old in
+        let current = now.logits.old in
+        (length current ≡ length first)
+        × ((j : ℕ) → get_elem? now.counts.now j ≡ Some 0 → get_elem? current j ≡ get_elem? first j);
+    loop-i-measure = λ now. length now.logits - now.i;
+}
+
+abbrev pub penalties-argmax {𝓁} : penalties-argmax-given {𝓁, _}
+penalties-argmax = record {
+    loop-i = λ now. (now.i ≤ length now.logits.now) × (0 < length now.logits.now → now.best < length now.logits.now);
+    loop-i-measure = λ now. length now.logits - now.i;
+}
+
+abbrev pub penalties-candidates {𝓁} : penalties-candidates-given {𝓁, _}
+penalties-candidates = record {
+    loop-i = λ now. (now.i ≤ length now.logits.now) × (length now.ranks ≤ now.i);
+    loop-i-measure = λ now. length now.logits - now.i;
+}
+
+abbrev pub penalties-total_weight {𝓁} : penalties-total_weight-given {𝓁, _}
+penalties-total_weight = record {
+    loop-i = λ now. now.i ≤ length now.ranks.now;
+    loop-i-measure = λ now. length now.ranks - now.i;
+}
+
+abbrev pub penalties-nucleus {𝓁} : penalties-nucleus-given {𝓁, _}
+penalties-nucleus = record {
+    loop-kept = λ now. (0 < now.kept) × (now.kept ≤ length now.sorted.now);
+    loop-kept-measure = λ now. length now.sorted - now.kept;
+}
+
+abbrev pub penalties-draw {𝓁} : penalties-draw-given {𝓁, _}
+penalties-draw = record {
+    loop-i = λ now. now.i ≤ length now.ranks.now;
+    loop-i-measure = λ now. length now.ranks - now.i;
+}
+
+abbrev pub slots-next_turn {𝓁} : slots-next_turn-given {𝓁, _}
+slots-next_turn = record {
+    loop-i = λ now.
+        (now.i ≤ length now.waits.now)
+        × (now.first < length now.waits.now → get_elem? now.waits.now now.first ≡ Some true);
+    loop-i-measure = λ now. length now.waits - now.i;
+}
+
+abbrev pub slots-impl-SlotManager-first_idle {𝓁} : slots-impl-SlotManager-first_idle-given {𝓁, _}
+slots-impl-SlotManager-first_idle = record {
+    loop-i = λ now. now.i ≤ length now.self.now.slots;
+    loop-i-measure = λ now. length now.self.slots - now.i;
+}
+
+abbrev pub slots-impl-SlotManager-idle_count {𝓁} : slots-impl-SlotManager-idle_count-given {𝓁, _}
+slots-impl-SlotManager-idle_count = record {
+    loop-i = λ now. (now.i ≤ length now.self.now.slots) × (now.count ≤ now.i);
+    loop-i-measure = λ now. length now.self.slots - now.i;
+}

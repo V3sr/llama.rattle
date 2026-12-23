@@ -1,0 +1,151 @@
+//! Dot products of a row of weights and a vector of activations.
+//!
+//! `dot_f32` reads the weights as floats and is the reference. `dot` is the fast
+//! path: it multiplies 8-bit activations with a block's codes in integers, and
+//! only the two factors of each block are floats.
+
+#![dialect(Rust)]
+
+use std::simd::prelude::*;
+
+use crate::dequant::{BlockCodes, MAX_BLOCK_ELEMS, QuantError, RUN, check_row, decode_block, dequantize_row};
+use crate::geometry::{quant_block_bytes, quant_block_elems};
+use crate::types::QuantKind;
+
+/// Activations in 8 bits, with a scale for each group of as many as the weights' blocks have.
+///
+/// The rounding is that of upstream's `Q8_K`, for blocks of 32 too, where upstream rounds the scale to an `f16`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q8Activations {
+    group: usize,
+    scales: Vec<f32>,
+    codes: Vec<i8>,
+    /// The sum of each run of 16 codes, for formats with minimums.
+    sums: Vec<i32>,
+}
+
+/// A vector that is ready to be multiplied with many rows of the same format.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Activations {
+    /// For F32, F16 and BF16 weights.
+    Floats(Vec<f32>),
+    Bytes(Q8Activations),
+}
+
+impl Q8Activations {
+    fn new(x: &[f32], group: usize) -> Q8Activations {
+        let mut q8 = Q8Activations {
+            group,
+            scales: Vec::with_capacity(x.len() / group),
+            codes: Vec::with_capacity(x.len()),
+            sums: Vec::with_capacity(x.len() / RUN),
+        };
+        for values in x.chunks_exact(group) {
+            // The value that is furthest from 0, with its sign.
+            let mut peak = 0.0f32;
+            for &value in values {
+                if value.abs() > peak.abs() {
+                    peak = value;
+                }
+            }
+            let inverse = if peak == 0.0 { 0.0 } else { -127.0 / peak };
+            q8.scales.push(if peak == 0.0 { 0.0 } else { 1.0 / inverse });
+            for run in values.chunks_exact(RUN) {
+                let mut sum = 0;
+                for &value in run {
+                    let code = (inverse * value).round_ties_even() as i8;
+                    sum += code as i32;
+                    q8.codes.push(code);
+                }
+                q8.sums.push(sum);
+            }
+        }
+        q8
+    }
+
+    /// The number of activations.
+    pub fn len(&self) -> usize {
+        self.codes.len()
+    }
+
+    /// The activations that the codes stand for.
+    pub fn to_f32(&self) -> Vec<f32> {
+        self.codes.iter().enumerate().map(|(i, &code)| self.scales[i / self.group] * code as f32).collect()
+    }
+}
+
+/// Prepares activations for rows of this format.
+pub fn prepare_activations(kind: QuantKind, x: &[f32]) -> Result<Activations, QuantError> {
+    let group = quant_block_elems(kind);
+    if x.len() % group != 0 {
+        return Err(QuantError::PartialBlock { elems: x.len() });
+    }
+    Ok(if group == 1 { Activations::Floats(x.to_vec()) } else { Activations::Bytes(Q8Activations::new(x, group)) })
+}
+
+fn dot_floats(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = Simd::<f32, 16>::splat(0.0);
+    let (left, right) = (a.chunks_exact(16), b.chunks_exact(16));
+    let mut rest = 0.0;
+    for (&x, &y) in left.remainder().iter().zip(right.remainder()) {
+        rest += x * y;
+    }
+    for (x, y) in left.zip(right) {
+        sums += Simd::from_slice(x) * Simd::from_slice(y);
+    }
+    sums.reduce_sum() + rest
+}
+
+/// The dot product with the weights read as `f32`, for any format.
+pub fn dot_f32(kind: QuantKind, row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
+    check_row(kind, row, x.len())?;
+    let mut weights = [0.0f32; MAX_BLOCK_ELEMS];
+    let mut sum = 0.0;
+    // 256 weights are whole blocks of every format.
+    let bytes = MAX_BLOCK_ELEMS / quant_block_elems(kind) * quant_block_bytes(kind);
+    for (row, x) in row.chunks(bytes).zip(x.chunks(MAX_BLOCK_ELEMS)) {
+        dequantize_row(kind, row, &mut weights[..x.len()])?;
+        sum += dot_floats(&weights[..x.len()], x);
+    }
+    Ok(sum)
+}
+
+/// The sum of each code times its activation and its run's factor.
+///
+/// No lane overflows: a product has at most 14 bits and a sign, and of the formats with factors none
+/// passes 127 * 127 * 32 a run, for 16 runs.
+fn dot_codes(block: &BlockCodes, x: &[i8]) -> i32 {
+    let mut sums = Simd::<i32, 16>::splat(0);
+    for (run, x) in x.chunks_exact(RUN).enumerate() {
+        let codes = Simd::<i8, 16>::from_slice(&block.codes[run * RUN..run * RUN + RUN]);
+        let products = codes.cast::<i16>() * Simd::<i8, 16>::from_slice(x).cast::<i16>();
+        sums += products.cast::<i32>() * Simd::splat(block.factors[run]);
+    }
+    sums.reduce_sum()
+}
+
+/// The dot product with prepared activations. In formats with blocks, the sums within a block are exact integers.
+pub fn dot(kind: QuantKind, row: &[u8], x: &Activations) -> Result<f32, QuantError> {
+    let group = quant_block_elems(kind);
+    let x = match x {
+        Activations::Floats(x) if group == 1 => return dot_f32(kind, row, x),
+        Activations::Bytes(x) if group == x.group => x,
+        _ => return Err(QuantError::Activations),
+    };
+    check_row(kind, row, x.len())?;
+    let mut block = BlockCodes::new();
+    let mut sum = 0.0;
+    for (index, bytes) in row.chunks_exact(quant_block_bytes(kind)).enumerate() {
+        decode_block(kind, bytes, &mut block);
+        let products = dot_codes(&block, &x.codes[index * group..(index + 1) * group]);
+        let mut part = block.scale * products as f32;
+        if block.min_scale != 0.0 {
+            let runs = group / RUN;
+            let sums = &x.sums[index * runs..(index + 1) * runs];
+            let mins: i32 = block.mins.iter().zip(sums).map(|(min, sum)| min * sum).sum();
+            part -= block.min_scale * mins as f32;
+        }
+        sum += x.scales[index] * part;
+    }
+    Ok(sum)
+}

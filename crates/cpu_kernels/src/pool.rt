@@ -1,0 +1,1020 @@
+//! One decoder publishes a job at a time. Workers never borrow its stack.
+//! The read guard pins the activation until a worker has finished all of
+//! its chunks. A late worker can safely skip any number of epochs.
+use core::simd::prelude::*;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use cpu_simd::super_blocks;
+use cpu_simd::wide::{Panel, Tile};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use crate::transformer::{CpuLayer, CpuMatrix, CpuModelConfig};
+use crate::quant::QuantType;
+use crate::simd_ops::RopeTable;
+
+// The fewest rows of a projection, and of the head, that are worth a task.
+const TILE: usize = 32;
+const HEAD: usize = 256;
+// The rows of a batch's tasks. The last quarter of a projection goes out in small tasks, which leave
+// little to wait for at its end.
+const SLAB: usize = 32;
+const LAST: usize = 8;
+// How often an idle worker looks for work before it sleeps.
+const PATIENCE: usize = 1 << 16;
+// Tasks per thread, so that a slow core leaves some of its share to others.
+const SPLIT: usize = 8;
+// Prompt tokens per micro-batch, and the panels of eight that they fill.
+pub(crate) const BATCH: usize = 128;
+const PANELS: usize = 16;
+
+// How many of a batch's tasks have `SLAB` rows, and where the others begin. Those have `LAST`.
+fn large_slabs(height: usize) -> (usize, usize) {
+    let large = (height - height / 4) / SLAB;
+    (large, large.checked_mul(SLAB).unwrap())
+}
+
+fn slabs(height: usize) -> usize {
+    let (large, end) = large_slabs(height);
+    height.checked_sub(end).unwrap().div_ceil(LAST).checked_add(large).unwrap()
+}
+
+// A task's first row and its number of rows.
+fn slab(height: usize, index: usize) -> (usize, usize) {
+    let (large, end) = large_slabs(height);
+    if index < large {
+        return (index.checked_mul(SLAB).unwrap(), SLAB);
+    }
+    let first = (index - large).checked_mul(LAST).unwrap().checked_add(end).unwrap();
+    (first, LAST.min(height.checked_sub(first).unwrap()))
+}
+
+#[derive(Drop)]
+pub(crate) struct Weights {
+    pub cfg: CpuModelConfig,
+    pub layers: Vec<CpuLayer>,
+    pub embedding: CpuMatrix,
+    pub output: Option<CpuMatrix>,
+    pub final_norm: Vec<f32>,
+    pub lut: Vec<f32>,
+    pub rope: RopeTable,
+}
+
+impl Weights {
+    // A bad layer index panics here, once per dispatch.
+    pub(crate) fn layer(&self, i: usize) -> &CpuLayer {
+        assert!(i < self.layers.len());
+        &self.layers[i]
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Op {
+    Qkv(usize),
+    AttentionOut(usize),
+    GateUp(usize),
+    Down(usize),
+    Head(bool),
+    // Batched prefill. The rows of these are tasks of their own size.
+    Pack(Stage, usize),
+    Wide(Stage, usize),
+    // Norms and turns queries and keys.
+    Turn(usize),
+    AttendBatch,
+    // Ends the last layer.
+    Rest,
+    // The same, and readies a batch's hidden states for the language head.
+    PackHead,
+    // The likeliest token after each of a batch's. A task has `HEAD` rows, and keeps no logits.
+    Tops,
+    // One token's heads.
+    Attend,
+}
+
+// The projections of a layer, in the order that a batch runs them.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Qkv,
+    Out,
+    GateUp,
+    Down,
+}
+
+impl CpuMatrix {
+    // None for floats.
+    fn kind(&self, default: QuantType) -> Option<QuantType> {
+        match self {
+            Self::F32(_) => None,
+            Self::Packed(_) => Some(default),
+            Self::Typed(kind, _) => Some(*kind),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Job {
+    epoch: usize,
+    op: Op,
+    rows: usize,
+    // Rows per task.
+    width: usize,
+    input: Input,
+    batch: Batch,
+}
+
+// What the workers read of a micro-batch, or of one token's attention. The buffers are moved in from
+// the model for one dispatch and moved back after it, so nothing is copied.
+#[derive(Drop)]
+struct Batch {
+    tokens: usize,
+    start: usize,
+    // The first layer that it runs.
+    first: usize,
+    // One token's queries.
+    input: Vec<f32>,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+
+// One token's activations. Each format is filled only if a matrix reads it.
+#[derive(Drop)]
+struct Input {
+    cols: usize,
+    // Floats, after the norm if there is one.
+    x: Vec<f32>,
+    // 16-bit integers with one scale, for the formats with integer kernels.
+    wide: Vec<i16x16>,
+    scale: f32,
+    // Bytes, and what each 256 of them share, for Q4_K and Q6_K. They are empty if no matrix reads
+    // them.
+    bytes: Vec<u8>,
+    blocks: Vec<super_blocks::Shared>,
+}
+
+impl Input {
+    // The buffers grow on first use and are kept after that.
+    fn new() -> Self {
+        Self {
+            cols: 0, x: Vec::new(), wide: Vec::new(), scale: 0.0,
+            bytes: Vec::new(), blocks: Vec::new(),
+        }
+    }
+}
+
+// Eight tokens of a batch on their way through the layers. A thread moves all of a panel's state from
+// one projection to the next, so what it reads is mostly still in its cache.
+#[derive(Drop)]
+struct Batch8 {
+    // The hidden states, token-major as everything here.
+    x: Vec<f32>,
+    // Queries, keys and values.
+    qkv: Vec<f32>,
+    // What the last projection made.
+    made: Vec<f32>,
+    // A head.
+    head: Vec<f32>,
+    // The activations that the next projection reads, also interleaved for the integer kernels.
+    tokens: Vec<Input>,
+    panel: Panel,
+}
+
+// What a thread keeps to itself.
+#[derive(Drop)]
+struct Own {
+    tile: Tile,
+    up: Vec<f32>,
+    part: Vec<f32>,
+}
+
+impl Own {
+    fn new() -> Self {
+        Self { tile: Tile::new(), up: Vec::new(), part: Vec::new() }
+    }
+}
+
+// Routing one chunk of rows to a kernel is host arithmetic, a few times per
+// layer and never per element. This module is in the Rust dialect: a bad
+// index or an overflow here panics as it would in Rust. The kernels and the
+// locks around this stay in plain Rattle.
+mod routing {
+    #![dialect(Rust)]
+
+    use core::simd::prelude::*;
+    use std::sync::RwLockReadGuard;
+    use cpu_simd::super_blocks::{self, Bytes};
+    use cpu_simd::wide::{self, Halves, PANEL, Rounded, Tile};
+    use crate::quant;
+    use crate::simd_ops::{add_scaled, attend, dot, rmsnorm, swiglu_inplace};
+    use crate::transformer::{CpuKvCache, CpuMatrix, norm_heads};
+    use super::{BATCH, Batch8, Chunk, HEAD, Input, Job, Op, Own, SLAB, SPLIT, Shared, Stage, TILE, ThreadPool, Weights, slab, slabs};
+
+    // The matrices that read one input.
+    fn readers(w: &Weights, op: Op) -> [&CpuMatrix; 3] {
+        match op {
+            Op::Qkv(i) => [&w.layers[i].q, &w.layers[i].k, &w.layers[i].v],
+            Op::AttentionOut(i) => [&w.layers[i].o; 3],
+            Op::GateUp(i) => [&w.layers[i].gate, &w.layers[i].up, &w.layers[i].up],
+            Op::Down(i) => [&w.layers[i].down; 3],
+            Op::Head(_) => [w.output.as_ref().unwrap_or(&w.embedding); 3],
+            _ => unreachable!(),
+        }
+    }
+
+    // The half-precision table. Only models with integer formats have to have one.
+    fn halves(w: &Weights) -> &Halves {
+        w.lut.as_slice().try_into().unwrap()
+    }
+
+    // The packed rows of a matrix from `first` on.
+    fn rows(m: &CpuMatrix, stride: usize, first: usize, count: usize) -> &[u8] {
+        match m {
+            CpuMatrix::Packed(data) | CpuMatrix::Typed(_, data) => &data[first * stride..(first + count) * stride],
+            CpuMatrix::F32(_) => unreachable!(),
+        }
+    }
+
+    impl Input {
+        pub(super) fn fill(&mut self, w: &Weights, matrices: [&CpuMatrix; 3], x: &[f32], norm: Option<&[f32]>) {
+            let n = x.len();
+            let (mut floats, mut integers, mut bytes) = (false, false, false);
+            for m in matrices {
+                match m.kind(w.cfg.quant_type).and_then(|it| it.packed()) {
+                    None => floats = true,
+                    Some(it) if it.is_super() => bytes = true,
+                    Some(_) => integers = true,
+                }
+            }
+            self.cols = n;
+            let mut source = x;
+            if let Some(weight) = norm {
+                grow(&mut self.x, n, 0.0);
+                rmsnorm(&mut self.x[..n], x, weight, w.cfg.rms_eps);
+                source = &self.x[..n];
+            } else if floats {
+                grow(&mut self.x, n, 0.0);
+                self.x[..n].copy_from_slice(x);
+            }
+            self.wide.resize(if integers { n / 16 } else { 0 }, i16x16::splat(0));
+            if integers {
+                self.scale = wide::round_wide(source, &mut self.wide);
+            }
+            let blocks = if bytes { n / 256 } else { 0 };
+            self.bytes.resize(blocks * 256, 0);
+            self.blocks.resize(blocks, super_blocks::Shared::none());
+            if bytes {
+                super_blocks::round_bytes(source, &mut self.bytes, &mut self.blocks);
+            }
+        }
+
+        fn rounded(&self) -> Rounded {
+            let bytes = Bytes { x: &self.bytes, blocks: &self.blocks };
+            Rounded { x: &self.wide, scale: self.scale, bytes }
+        }
+
+        // Rows of a matrix from `first` on, as many as `out` holds.
+        fn project(&self, w: &Weights, m: &CpuMatrix, first: usize, out: &mut [f32]) {
+            let n = self.cols;
+            if let CpuMatrix::F32(values) = m {
+                for (y, row) in out.iter_mut().zip(values[first * n..].chunks_exact(n)) {
+                    *y = dot(row, &self.x[..n]);
+                }
+                return;
+            }
+            let kind = m.kind(w.cfg.quant_type).unwrap();
+            let stride = kind.row_bytes(n);
+            let bytes = rows(m, stride, first, out.len());
+            if let Some(kind) = kind.packed() {
+                wide::project(kind, out, bytes, self.rounded(), halves(w));
+                return;
+            }
+            // The other formats become floats, a row at a time.
+            let mut weights = vec![0.0f32; n];
+            for (y, row) in out.iter_mut().zip(bytes.chunks_exact(stride)) {
+                quant::dequantize_row(kind, row, &w.lut, &mut weights);
+                *y = dot(&weights, &self.x[..n]);
+            }
+        }
+    }
+
+    // Rows first..first + out.len() of matrices that lie on top of each other.
+    fn stacked(parts: [(&CpuMatrix, usize); 3], first: usize, size: usize,
+               mut run: impl FnMut(&CpuMatrix, usize, usize, usize)) {
+        let mut offset = 0;
+        for (matrix, height) in parts {
+            let lo = first.max(offset);
+            let hi = (first + size).min(offset + height);
+            if lo < hi {
+                run(matrix, lo - offset, lo - first, hi - lo);
+            }
+            offset += height;
+        }
+    }
+
+    fn qkv(w: &Weights, i: usize) -> [(&CpuMatrix, usize); 3] {
+        let layer = &w.layers[i];
+        [(&layer.q, w.cfg.q_width()), (&layer.k, w.cfg.kv_width()), (&layer.v, w.cfg.kv_width())]
+    }
+
+    impl Job {
+        pub(super) fn prepare(&mut self, w: &Weights, op: Op, x: &[f32], norm: Option<&[f32]>, rows: usize, threads: usize) {
+            self.op = op;
+            self.rows = rows;
+            let least = if let Op::Head(_) = op { HEAD } else { TILE };
+            // One thread takes all of a matrix at once, which its kernel can walk in the best order.
+            let share = if threads == 1 { rows } else { rows.div_ceil(threads * SPLIT) };
+            self.width = share.div_ceil(least) * least;
+            self.input.fill(w, readers(w, op), x, norm);
+        }
+
+        // The panels that a thread's tasks of this job read. It takes them once for all of its
+        // tasks: sixteen locks per task are many when every thread wants the same ones.
+        pub(super) fn pins<'a>(&self, shared: &'a Shared) -> Vec<RwLockReadGuard<'a, Batch8>> {
+            match self.op {
+                Op::Wide(..) | Op::Tops => shared.panels[..self.batch.tokens.div_ceil(PANEL)].iter().map(|it| it.read()).collect(),
+                _ => Vec::new(),
+            }
+        }
+
+        pub(super) fn run(&self, shared: &Shared, first: usize, pins: &[RwLockReadGuard<'_, Batch8>], own: &mut Own) {
+            let w = &shared.weights;
+            match self.op {
+                Op::Pack(stage, i) => return self.pack(shared, stage, i, first, &mut shared.panels[first].write()),
+                Op::Turn(i) => return self.turn(shared, i, first, &mut shared.panels[first].write()),
+                Op::Rest => return self.rest(shared, first, &mut shared.panels[first].write()),
+                Op::PackHead => return self.pack_head(shared, first, &mut shared.panels[first].write()),
+                Op::Tops => return self.tops(shared, first, pins, own),
+                Op::Wide(stage, i) => return self.wide(shared, stage, i, first, pins, own),
+                Op::AttendBatch => return self.attend_batch(shared, first),
+                Op::Attend => return self.attend(w, first, &mut shared.chunks[first].write()),
+                _ => {}
+            }
+            let chunk = &mut *shared.chunks[first / self.width].write();
+            let size = self.width.min(self.rows - first);
+            grow(&mut chunk.wide, size, 0.0);
+            let out = &mut chunk.wide[..size];
+            match self.op {
+                Op::Qkv(i) => stacked(qkv(w, i), first, size, |matrix, from, at, count| {
+                    self.input.project(w, matrix, from, &mut out[at..at + count]);
+                }),
+                Op::AttentionOut(i) => self.input.project(w, &w.layers[i].o, first, out),
+                Op::GateUp(i) => {
+                    grow(&mut chunk.extra, size, 0.0);
+                    let up = &mut chunk.extra[..size];
+                    self.input.project(w, &w.layers[i].gate, first, out);
+                    self.input.project(w, &w.layers[i].up, first, up);
+                    swiglu_inplace(out, up);
+                }
+                Op::Down(i) => self.input.project(w, &w.layers[i].down, first, out),
+                Op::Head(_) => {
+                    self.input.project(w, w.output.as_ref().unwrap_or(&w.embedding), first, out);
+                    let mut best = f32::NEG_INFINITY;
+                    let mut index = first;
+                    for (k, &score) in out.iter().enumerate() {
+                        // Match the left-to-right scan even when logit zero is NaN.
+                        if first + k == 0 || score > best {
+                            index = first + k;
+                            best = score;
+                        }
+                    }
+                    chunk.best = best;
+                    chunk.index = index;
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // The tokens of a panel that are there.
+        fn live(&self, index: usize) -> usize {
+            (self.batch.tokens - index * PANEL).min(PANEL)
+        }
+
+        // The panel's rows of what the last `Wide` made, `height` floats each.
+        fn gather(&self, shared: &Shared, index: usize, height: usize, out: &mut Vec<f32>) {
+            let live = self.live(index);
+            grow(out, PANEL * height, 0.0);
+            for (k, chunk) in shared.chunks[..slabs(height)].iter().enumerate() {
+                let chunk = chunk.read();
+                let (first, size) = slab(height, k);
+                let lanes = &chunk.wide[index * PANEL * size..][..PANEL * size];
+                for (t, row) in out.chunks_exact_mut(height).take(live).enumerate() {
+                    for (y, lanes) in row[first..first + size].iter_mut().zip(lanes.chunks_exact(PANEL)) {
+                        *y = lanes[t];
+                    }
+                }
+            }
+        }
+
+        // Adds what the last projection of a block made to the hidden states.
+        fn settle(&self, shared: &Shared, index: usize, panel: &mut Batch8) {
+            let n = shared.weights.cfg.hidden;
+            self.gather(shared, index, n, &mut panel.made);
+            let size = self.live(index) * n;
+            add_scaled(&mut panel.x[..size], &panel.made[..size], 1.0);
+        }
+
+        fn rest(&self, shared: &Shared, index: usize, panel: &mut Batch8) {
+            self.settle(shared, index, panel);
+        }
+
+        // Takes a panel's tokens from the last projection to the next. Its activations are
+        // exactly those that `prepare` makes.
+        fn pack(&self, shared: &Shared, stage: Stage, i: usize, index: usize, panel: &mut Batch8) {
+            let w = &shared.weights;
+            let c = w.cfg;
+            let layer = &w.layers[i];
+            let live = self.live(index);
+            let (norm, op, n) = match stage {
+                Stage::Qkv => {
+                    if i > self.batch.first {
+                        self.settle(shared, index, panel);
+                    }
+                    (Some(layer.attn_norm.as_slice()), Op::Qkv(i), c.hidden)
+                }
+                Stage::Out => {
+                    let (dim, width) = (c.head_dim, c.q_width());
+                    let groups = self.batch.tokens.div_ceil(PANEL);
+                    grow(&mut panel.made, PANEL * width, 0.0);
+                    for h in 0..c.n_heads {
+                        let chunk = shared.chunks[h * groups + index].read();
+                        for (row, src) in panel.made.chunks_exact_mut(width).zip(chunk.wide.chunks_exact(dim)).take(live) {
+                            row[h * dim..(h + 1) * dim].copy_from_slice(src);
+                        }
+                    }
+                    (None, Op::AttentionOut(i), width)
+                }
+                Stage::GateUp => {
+                    self.settle(shared, index, panel);
+                    (Some(layer.ffn_norm.as_slice()), Op::GateUp(i), c.hidden)
+                }
+                Stage::Down => {
+                    self.gather(shared, index, c.ff, &mut panel.made);
+                    (None, Op::Down(i), c.ff)
+                }
+            };
+            self.load(w, op, norm, n, live, panel);
+        }
+
+        fn pack_head(&self, shared: &Shared, index: usize, panel: &mut Batch8) {
+            self.settle(shared, index, panel);
+            let w = &shared.weights;
+            self.load(w, Op::Head(false), Some(w.final_norm.as_slice()), w.cfg.hidden, self.live(index), panel);
+        }
+
+        // Makes a panel's activations for the matrices of `op`. With a norm they come from the hidden
+        // states, and otherwise from what the last projection made.
+        fn load(&self, w: &Weights, op: Op, norm: Option<&[f32]>, n: usize, live: usize, panel: &mut Batch8) {
+            let Batch8 { x, made, tokens, panel, .. } = panel;
+            let source = if norm.is_some() { x } else { made };
+            let matrices = readers(w, op);
+            let integers = matrices.iter().any(|m| m.kind(w.cfg.quant_type).and_then(|it| it.packed()).is_some());
+            for (t, (input, x)) in tokens.iter_mut().zip(source.chunks_exact(n)).take(live).enumerate() {
+                input.fill(w, matrices, x, norm);
+                if integers {
+                    panel.set(t, input.rounded());
+                }
+            }
+        }
+
+        // Norms and turns a panel's queries and keys.
+        fn turn(&self, shared: &Shared, i: usize, index: usize, panel: &mut Batch8) {
+            let c = shared.weights.cfg;
+            let stride = c.q_width() + 2 * c.kv_width();
+            self.gather(shared, index, stride, &mut panel.qkv);
+            let start = self.batch.start + index * PANEL;
+            grow(&mut panel.head, c.head_dim, 0.0);
+            for (t, row) in panel.qkv.chunks_exact_mut(stride).take(self.live(index)).enumerate() {
+                turn(&shared.weights, i, row, &mut panel.head, start + t);
+            }
+        }
+
+        // Rows first..first + count of a matrix for all panels. `out` has for each panel, for each
+        // row, a float for each of eight tokens.
+        fn project_panels(&self, w: &Weights, m: &CpuMatrix, first: usize, count: usize, panels: &[&Batch8],
+                          tile: &mut Tile, out: &mut [f32]) {
+            let n = panels[0].tokens[0].cols;
+            let kind = m.kind(w.cfg.quant_type);
+            let last = self.live(panels.len() - 1);
+            let mut full = 0;
+            if let Some(kind) = kind && let Some(packed) = kind.packed() {
+                // A panel costs the same however few of its tokens are live. After another panel it costs less in
+                // the K formats, whose weights are then unpacked already, than even one token by itself.
+                let few = if packed.is_super() && panels.len() > 1 { 0 } else { 4 };
+                full = if last > few { panels.len() } else { panels.len() - 1 };
+                if full > 0 {
+                    let mut wide = [&panels[0].panel; BATCH / PANEL];
+                    for (it, panel) in wide.iter_mut().zip(panels) {
+                        *it = &panel.panel;
+                    }
+                    let bytes = rows(m, kind.row_bytes(n), first, count);
+                    tile.project(packed, &mut out[..full * count * PANEL], bytes, &wide[..full], halves(w));
+                }
+            } else if let Some(kind) = kind {
+                let mut weights = vec![0.0f32; n];
+                let stride = kind.row_bytes(n);
+                for (j, row) in rows(m, stride, first, count).chunks_exact(stride).enumerate() {
+                    quant::dequantize_row(kind, row, &w.lut, &mut weights);
+                    for (p, panel) in panels.iter().enumerate() {
+                        for (t, input) in panel.tokens[..self.live(p)].iter().enumerate() {
+                            out[(p * count + j) * PANEL + t] = dot(&weights, &input.x[..n]);
+                        }
+                    }
+                }
+                return;
+            }
+            for (p, panel) in panels.iter().enumerate().skip(full) {
+                for (t, input) in panel.tokens[..self.live(p)].iter().enumerate() {
+                    let mut one = [0.0f32; SLAB];
+                    input.project(w, m, first, &mut one[..count]);
+                    for (j, y) in one[..count].iter().enumerate() {
+                        out[(p * count + j) * PANEL + t] = *y;
+                    }
+                }
+            }
+        }
+
+        // A few weight rows against the whole batch. They come from memory once, and
+        // from the core's cache after that.
+        fn wide(&self, shared: &Shared, stage: Stage, i: usize, index: usize, pins: &[RwLockReadGuard<'_, Batch8>], own: &mut Own) {
+            let w = &shared.weights;
+            let layer = &w.layers[i];
+            let groups = pins.len();
+            let panels: Vec<&Batch8> = pins.iter().map(|it| &**it).collect();
+            let height = match stage {
+                Stage::Qkv => w.cfg.q_width() + 2 * w.cfg.kv_width(),
+                Stage::Out | Stage::Down => w.cfg.hidden,
+                Stage::GateUp => w.cfg.ff,
+            };
+            let (first, size) = slab(height, index);
+            let len = groups * size * PANEL;
+            let mut chunk = shared.chunks[index].write();
+            grow(&mut chunk.wide, BATCH * SLAB, 0.0);
+            let out = &mut chunk.wide[..len];
+            let Own { tile, up, part } = own;
+            match stage {
+                Stage::Qkv => stacked(qkv(w, i), first, size, |matrix, from, at, count| {
+                    if count == size {
+                        return self.project_panels(w, matrix, from, count, &panels, tile, out);
+                    }
+                    // Another matrix has the rest of the tile.
+                    grow(part, BATCH * SLAB, 0.0);
+                    let part = &mut part[..groups * count * PANEL];
+                    self.project_panels(w, matrix, from, count, &panels, tile, part);
+                    for (out, part) in out.chunks_exact_mut(size * PANEL).zip(part.chunks_exact(count * PANEL)) {
+                        out[at * PANEL..(at + count) * PANEL].copy_from_slice(part);
+                    }
+                }),
+                Stage::Out => self.project_panels(w, &layer.o, first, size, &panels, tile, out),
+                Stage::Down => self.project_panels(w, &layer.down, first, size, &panels, tile, out),
+                Stage::GateUp => {
+                    grow(up, BATCH * SLAB, 0.0);
+                    let up = &mut up[..len];
+                    self.project_panels(w, &layer.gate, first, size, &panels, tile, out);
+                    self.project_panels(w, &layer.up, first, size, &panels, tile, up);
+                    swiglu_inplace(out, up);
+                }
+            }
+        }
+
+        // The best of some rows of the language head for each token of the batch. All tokens meet a tile
+        // of rows before the next one, so the matrix comes from memory once however many there are.
+        // The order and the ties are those of `run` for `Op::Head`.
+        fn tops(&self, shared: &Shared, index: usize, pins: &[RwLockReadGuard<'_, Batch8>], own: &mut Own) {
+            let w = &shared.weights;
+            let matrix = w.output.as_ref().unwrap_or(&w.embedding);
+            let panels: Vec<&Batch8> = pins.iter().map(|it| &**it).collect();
+            let first = index * HEAD;
+            let end = (first + HEAD).min(w.cfg.vocab);
+            let mut chunk = shared.chunks[index].write();
+            let tops = &mut chunk.tops;
+            tops.clear();
+            tops.resize(self.batch.tokens, (f32::NEG_INFINITY, first));
+            let Own { tile, part, .. } = own;
+            grow(part, BATCH * SLAB, 0.0);
+            for from in (first..end).step_by(SLAB) {
+                let count = SLAB.min(end - from);
+                let out = &mut part[..panels.len() * count * PANEL];
+                self.project_panels(w, matrix, from, count, &panels, tile, out);
+                for (out, tops) in out.chunks_exact(count * PANEL).zip(tops.chunks_mut(PANEL)) {
+                    for (j, scores) in out.chunks_exact(PANEL).enumerate() {
+                        let row = from + j;
+                        for (top, &score) in tops.iter_mut().zip(scores) {
+                            if row == 0 || score > top.0 {
+                                *top = (score, row);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // One head of the token at `pos`. It sees positions up to its own.
+        fn look(&self, w: &Weights, h: usize, pos: usize, query: &[f32], weights: &mut Vec<f32>, out: &mut [f32]) {
+            let c = w.cfg;
+            let dim = c.head_dim;
+            let from = h / (c.n_heads / c.n_kv_heads) * c.max_ctx * dim;
+            let span = from..from + (pos + 1) * dim;
+            grow(weights, pos + 1, 0.0);
+            let b = &self.batch;
+            attend(&query[h * dim..(h + 1) * dim], &b.keys[span.clone()], &b.values[span], &mut weights[..pos + 1], out);
+        }
+
+        fn attend(&self, w: &Weights, h: usize, chunk: &mut Chunk) {
+            let dim = w.cfg.head_dim;
+            grow(&mut chunk.wide, dim, 0.0);
+            self.look(w, h, self.batch.start, &self.batch.input, &mut chunk.extra, &mut chunk.wide[..dim]);
+        }
+
+        // One head for a panel. The batch wrote all of its keys before this runs.
+        fn attend_batch(&self, shared: &Shared, index: usize) {
+            let w = &shared.weights;
+            let c = w.cfg;
+            let groups = self.batch.tokens.div_ceil(PANEL);
+            let (h, p) = (index / groups, index % groups);
+            let panel = shared.panels[p].read();
+            let mut chunk = shared.chunks[index].write();
+            let Chunk { wide, extra, .. } = &mut *chunk;
+            grow(wide, PANEL * c.head_dim, 0.0);
+            let queries = panel.qkv.chunks_exact(c.q_width() + 2 * c.kv_width()).take(self.live(p));
+            for (t, (query, out)) in queries.zip(wide.chunks_exact_mut(c.head_dim)).enumerate() {
+                self.look(w, h, self.batch.start + p * PANEL + t, query, extra, out);
+            }
+        }
+    }
+
+    /// Norms and turns a token's queries and keys.
+    pub(crate) fn turn(w: &Weights, i: usize, row: &mut [f32], head: &mut [f32], pos: usize) {
+        let c = w.cfg;
+        let (q, rest) = row.split_at_mut(c.q_width());
+        let key = &mut rest[..c.kv_width()];
+        if c.has_qk_norm {
+            norm_heads(q, head, &w.layers[i].q_norm, c.rms_eps);
+            norm_heads(key, head, &w.layers[i].k_norm, c.rms_eps);
+        }
+        w.rope.apply(q, pos);
+        w.rope.apply(key, pos);
+    }
+
+    /// Files a token's keys and values.
+    pub(crate) fn file(w: &Weights, row: &[f32], kv: &mut CpuKvCache, pos: usize) {
+        let c = w.cfg;
+        let (key, value) = row[c.q_width()..].split_at(c.kv_width());
+        let dim = c.head_dim;
+        for (h, (k, v)) in key.chunks_exact(dim).zip(value.chunks_exact(dim)).enumerate() {
+            let at = (h * c.max_ctx + pos) * dim;
+            kv.keys[at..at + dim].copy_from_slice(k);
+            kv.values[at..at + dim].copy_from_slice(v);
+        }
+    }
+
+    // Buffers of a batch appear on its first use and are kept after that.
+    fn grow<T: Copy>(buffer: &mut Vec<T>, len: usize, value: T) {
+        if buffer.len() < len {
+            buffer.resize(len, value);
+        }
+    }
+
+    impl ThreadPool {
+        fn run_tasks(&mut self, op: Op, tasks: usize) {
+            let s = &self.shared;
+            let epoch = s.stamp();
+            {
+                let mut job = s.job.write();
+                job.op = op;
+                job.rows = tasks;
+                job.width = 1;
+                s.arm(&mut job, epoch);
+            }
+            s.complete(epoch, tasks, &mut self.own);
+        }
+
+        /// Puts the hidden states of a batch's tokens into the panels. `fill` writes token `t`'s.
+        pub(crate) fn enter(&mut self, layer: usize, start: usize, tokens: usize, mut fill: impl FnMut(&Weights, usize, &mut [f32])) {
+            assert!(tokens > 0 && tokens <= BATCH);
+            let n = self.shared.weights.cfg.hidden;
+            {
+                let batch = &mut self.shared.job.write().batch;
+                batch.tokens = tokens;
+                batch.start = start;
+                batch.first = layer;
+            }
+            for t in 0..tokens {
+                let mut panel = self.shared.panels[t / PANEL].write();
+                grow(&mut panel.x, PANEL * n, 0.0);
+                fill(&self.shared.weights, t, &mut panel.x[t % PANEL * n..(t % PANEL + 1) * n]);
+            }
+        }
+
+        /// Runs a layer for the tokens in the panels. All but the last addition, which the next
+        /// layer or `leave` does.
+        pub(crate) fn batch_layer(&mut self, i: usize, kv: &mut CpuKvCache, start: usize, tokens: usize) {
+            let c = self.shared.weights.cfg;
+            let groups = tokens.div_ceil(PANEL);
+            let stride = c.q_width() + 2 * c.kv_width();
+            self.run_tasks(Op::Pack(Stage::Qkv, i), groups);
+            self.run_tasks(Op::Wide(Stage::Qkv, i), slabs(stride));
+            self.run_tasks(Op::Turn(i), groups);
+            for t in 0..tokens {
+                let panel = self.shared.panels[t / PANEL].read();
+                file(&self.shared.weights, &panel.qkv[t % PANEL * stride..(t % PANEL + 1) * stride], kv, start + t);
+            }
+            self.lend(kv);
+            self.run_tasks(Op::AttendBatch, c.n_heads * groups);
+            self.lend(kv);
+            self.run_tasks(Op::Pack(Stage::Out, i), groups);
+            self.run_tasks(Op::Wide(Stage::Out, i), slabs(c.hidden));
+            self.run_tasks(Op::Pack(Stage::GateUp, i), groups);
+            self.run_tasks(Op::Wide(Stage::GateUp, i), slabs(c.ff));
+            self.run_tasks(Op::Pack(Stage::Down, i), groups);
+            self.run_tasks(Op::Wide(Stage::Down, i), slabs(c.hidden));
+        }
+
+        /// The hidden state that the last layer left for the batch's last token.
+        pub(crate) fn leave(&mut self, tokens: usize, x: &mut [f32]) {
+            self.run_tasks(Op::Rest, tokens.div_ceil(PANEL));
+            let last = tokens - 1;
+            let panel = self.shared.panels[last / PANEL].read();
+            x.copy_from_slice(&panel.x[last % PANEL * x.len()..(last % PANEL + 1) * x.len()]);
+        }
+
+        /// The likeliest token after each of the batch's, once the last layer has run. It is the one
+        /// that `dispatch` finds for `Op::Head` and that token alone.
+        pub(crate) fn picks(&mut self, tokens: usize, out: &mut Vec<u32>) {
+            let tasks = self.shared.weights.cfg.vocab.div_ceil(HEAD);
+            self.run_tasks(Op::PackHead, tokens.div_ceil(PANEL));
+            self.run_tasks(Op::Tops, tasks);
+            let mut best = vec![(0.0f32, 0usize); tokens];
+            for (i, chunk) in self.shared.chunks[..tasks].iter().enumerate() {
+                for (best, &top) in best.iter_mut().zip(&chunk.read().tops) {
+                    if i == 0 || top.0 > best.0 {
+                        *best = top;
+                    }
+                }
+            }
+            out.clear();
+            out.extend(best.iter().map(|it| it.1 as u32));
+        }
+
+        // Swaps the layer's keys and values with those of the job.
+        fn lend(&mut self, kv: &mut CpuKvCache) {
+            let batch = &mut self.shared.job.write().batch;
+            core::mem::swap(&mut batch.keys, &mut kv.keys);
+            core::mem::swap(&mut batch.values, &mut kv.values);
+        }
+
+        /// Attention of the token at `pos`. Its queries come first in `queries`.
+        pub(crate) fn attend_one(&mut self, kv: &mut CpuKvCache, queries: &mut Vec<f32>, pos: usize, out: &mut [f32]) {
+            let c = self.shared.weights.cfg;
+            self.lend(kv);
+            {
+                let batch = &mut self.shared.job.write().batch;
+                batch.start = pos;
+                core::mem::swap(&mut batch.input, queries);
+            }
+            self.run_tasks(Op::Attend, c.n_heads);
+            core::mem::swap(&mut self.shared.job.write().batch.input, queries);
+            self.lend(kv);
+            for (out, chunk) in out.chunks_exact_mut(c.head_dim).zip(&self.shared.chunks) {
+                out.copy_from_slice(&chunk.read().wide[..c.head_dim]);
+            }
+        }
+    }
+}
+
+pub(crate) use routing::{file, turn};
+
+#[derive(Drop)]
+struct Chunk {
+    best: f32,
+    index: usize,
+    // Results, and room for more on the way. Both grow on first use.
+    wide: Vec<f32>,
+    extra: Vec<f32>,
+    // The best score of the chunk's rows and its row, for each token of a batch.
+    tops: Vec<(f32, usize)>,
+}
+
+#[derive(Drop)]
+struct Queue {
+    next: AtomicUsize,
+    finished: AtomicUsize,
+}
+
+#[derive(Drop)]
+struct Shared {
+    weights: Weights,
+    job: RwLock<Job>,
+    chunks: Vec<RwLock<Chunk>>,
+    panels: Vec<RwLock<Batch8>>,
+    // Isolate the contended queue from the epoch polled by idle workers.
+    queue: Box<Queue>,
+    epoch: AtomicUsize,
+    sleeping: AtomicUsize,
+    idle: Mutex<()>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn work(&self, epoch: usize, own: &mut Own) {
+        let job = self.job.read();
+        if job.epoch != epoch {
+            return;
+        }
+        let width = job.width.max(1);
+        let limit = job.rows.div_ceil(width);
+        assert!(limit <= self.chunks.len());
+        let mut i = self.queue.next.fetch_add(1, Ordering::Relaxed);
+        if i >= limit {
+            return;
+        }
+        let pins = job.pins(self);
+        own.tile.renew();
+        let mut count = 0usize;
+        while i < limit {
+            job.run(self, i * width, &pins, own);
+            count = count.checked_add(1).unwrap();
+            i = self.queue.next.fetch_add(1, Ordering::Relaxed);
+        }
+        // The next job may write to the panels.
+        drop(pins);
+        self.queue.finished.fetch_add(count, Ordering::Release);
+    }
+
+    fn stamp(&self) -> usize {
+        self.epoch.load(Ordering::Relaxed).wrapping_add(1).max(1)
+    }
+
+    // The queue restarts under the write lock, before the job has its stamp.
+    fn arm(&self, job: &mut Job, epoch: usize) {
+        self.queue.next.store(0, Ordering::Relaxed);
+        self.queue.finished.store(0, Ordering::Relaxed);
+        job.epoch = epoch;
+    }
+
+    // Publish after releasing the write lock so woken readers never
+    // queue behind the publisher. The job stamp rejects late readers.
+    fn complete(&self, epoch: usize, count: usize, own: &mut Own) {
+        self.publish(epoch);
+        self.work(epoch, own);
+        while self.queue.finished.load(Ordering::Acquire) != count {
+            for _ in 0..4096 {
+                if self.queue.finished.load(Ordering::Acquire) == count {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if self.queue.finished.load(Ordering::Acquire) != count {
+                thread::yield_now();
+            }
+        }
+    }
+
+    // Pair the last epoch check with the publisher's mutex acquisition.
+    // After a short spin, idle workers sleep until work or shutdown.
+    fn wait(&self, seen: usize) {
+        let mut guard = self.idle.lock();
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        while self.epoch.load(Ordering::SeqCst) == seen {
+            guard = self.wake.wait(guard);
+        }
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn publish(&self, epoch: usize) {
+        self.epoch.store(epoch, Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) > 0 {
+            let _guard = self.idle.lock();
+            self.wake.notify_all();
+        }
+    }
+}
+
+fn worker(shared: Arc<Shared>) {
+    let mut seen = 1usize;
+    let mut own = Own::new();
+    loop {
+        for _ in 0..PATIENCE {
+            if shared.epoch.load(Ordering::Acquire) != seen {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if shared.epoch.load(Ordering::Acquire) == seen {
+            shared.wait(seen);
+        }
+        seen = shared.epoch.load(Ordering::Acquire);
+        if seen == 0 {
+            return;
+        }
+        shared.work(seen, &mut own);
+    }
+}
+
+pub(crate) struct ThreadPool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    threads: usize,
+    // The calling thread's.
+    own: Own,
+}
+
+impl ThreadPool {
+    pub(crate) fn new(weights: Weights, threads: usize) -> Self {
+        let c = weights.cfg;
+        let width = c.hidden.max(c.ff).max(c.q_width());
+        let qkv = c.q_width().checked_add(c.kv_width().checked_mul(2).unwrap()).unwrap();
+        let len = width.max(qkv).div_ceil(TILE).max(c.vocab.div_ceil(HEAD))
+            .max(slabs(qkv)).max(slabs(c.hidden)).max(slabs(c.ff));
+        // A batch's attention has a task per head and panel.
+        let len = len.max(c.n_heads.checked_mul(PANELS).unwrap());
+        let mut chunks = Vec::with_capacity(len);
+        for _ in 0..len {
+            chunks.push(RwLock::new(Chunk { best: 0.0, index: 0, wide: Vec::new(), extra: Vec::new(), tops: Vec::new() }));
+        }
+        let mut panels = Vec::with_capacity(PANELS);
+        for _ in 0..PANELS {
+            panels.push(RwLock::new(Batch8 {
+                x: Vec::new(), qkv: Vec::new(), made: Vec::new(), head: Vec::new(),
+                tokens: (0usize..8).map(|_| Input::new()).collect(), panel: Panel::new(),
+            }));
+        }
+        let shared = Arc::new(Shared {
+            weights, chunks, panels,
+            job: RwLock::new(Job {
+                epoch: 1, op: Op::Head(true), rows: 0, width: 1, input: Input::new(),
+                batch: Batch {
+                    tokens: 0, start: 0, first: 0,
+                    input: Vec::new(), keys: Vec::new(), values: Vec::new(),
+                },
+            }),
+            queue: Box::new(Queue { next: AtomicUsize::new(0), finished: AtomicUsize::new(0) }),
+            epoch: AtomicUsize::new(1), sleeping: AtomicUsize::new(0),
+            idle: Mutex::new(()), wake: Condvar::new(),
+        });
+        let threads = threads.min(len);
+        let mut pool = Self { shared, workers: Vec::new(), threads, own: Own::new() };
+        // More workers than available chunks cannot contribute. Do not
+        // query CPU affinity here: construction stays free of ambient IO.
+        for _ in 1..threads {
+            let state = pool.shared.clone();
+            pool.workers.push(thread::spawn(move || worker(state)));
+        }
+        pool
+    }
+
+    pub(crate) fn weights(&self) -> &Weights {
+        &self.shared.weights
+    }
+
+    pub(crate) fn dispatch(&mut self, op: Op, x: &[f32], out: &mut [f32]) -> usize {
+        let s = &self.shared;
+        let rows = match op {
+            Op::Head(_) => s.weights.cfg.vocab,
+            _ => out.len(),
+        };
+        let epoch = s.stamp();
+        let width;
+        {
+            let mut job = s.job.write();
+            let norm = match op {
+                Op::Qkv(i) => Some(s.weights.layer(i).attn_norm.as_slice()),
+                Op::GateUp(i) => Some(s.weights.layer(i).ffn_norm.as_slice()),
+                Op::Head(_) => Some(s.weights.final_norm.as_slice()),
+                _ => None,
+            };
+            job.prepare(&s.weights, op, x, norm, rows, self.threads);
+            width = job.width.max(1);
+            s.arm(&mut job, epoch);
+        }
+        assert!(width > 0);
+        let count = rows.div_ceil(width);
+        s.complete(epoch, count, &mut self.own);
+        let keep = !matches!(op, Op::Head(false));
+        assert!(count <= s.chunks.len() && (!keep || rows <= out.len()));
+        let mut index = 0;
+        let mut best = f32::NEG_INFINITY;
+        if let Op::Head(_) = op {
+            for i in 0..count {
+                let chunk = s.chunks[i].read();
+                if i == 0 || chunk.best > best {
+                    best = chunk.best;
+                    index = chunk.index;
+                }
+            }
+        }
+        if keep {
+            for (part, chunk) in out[..rows].chunks_mut(width).zip(s.chunks.iter()) {
+                let chunk = chunk.read();
+                assert!(part.len() <= chunk.wide.len());
+                part.copy_from_slice(&chunk.wide[..part.len()]);
+            }
+        }
+        index
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        self.shared.publish(0);
+        while let Some(handle) = self.workers.pop() {
+            handle.join();
+        }
+    }
+}

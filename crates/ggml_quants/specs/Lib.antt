@@ -1,0 +1,92 @@
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, ltb, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌/◌
+from Rattle.ggml_quants.types use
+    types-QuantKind, F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K,
+    Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL,
+    IQ3_S, IQ4_XS, BF16, MXFP4
+
+-- The numbers of upstream's `ggml_type`.
+abbrev pub type_id : types-QuantKind → ℕ
+type_id F32 = 0
+type_id F16 = 1
+type_id Q4_0 = 2
+type_id Q4_1 = 3
+type_id Q5_0 = 6
+type_id Q5_1 = 7
+type_id Q8_0 = 8
+type_id Q2_K = 10
+type_id Q3_K = 11
+type_id Q4_K = 12
+type_id Q5_K = 13
+type_id Q6_K = 14
+type_id IQ2_XXS = 16
+type_id IQ2_XS = 17
+type_id IQ3_XXS = 18
+type_id IQ4_NL = 20
+type_id IQ3_S = 21
+type_id IQ4_XS = 23
+type_id BF16 = 30
+type_id MXFP4 = 39
+
+-- The weights of a block, upstream's `blck_size`.
+abbrev pub block_elems : types-QuantKind → ℕ
+block_elems F32 = 1
+block_elems F16 = 1
+block_elems Q4_0 = 32
+block_elems Q4_1 = 32
+block_elems Q5_0 = 32
+block_elems Q5_1 = 32
+block_elems Q8_0 = 32
+block_elems Q2_K = 256
+block_elems Q3_K = 256
+block_elems Q4_K = 256
+block_elems Q5_K = 256
+block_elems Q6_K = 256
+block_elems IQ2_XXS = 256
+block_elems IQ2_XS = 256
+block_elems IQ3_XXS = 256
+block_elems IQ4_NL = 32
+block_elems IQ3_S = 256
+block_elems IQ4_XS = 256
+block_elems BF16 = 1
+block_elems MXFP4 = 32
+
+-- The bytes of a block, upstream's `type_size`.
+abbrev pub block_bytes : types-QuantKind → ℕ
+block_bytes F32 = 4
+block_bytes F16 = 2
+block_bytes Q4_0 = 18
+block_bytes Q4_1 = 20
+block_bytes Q5_0 = 22
+block_bytes Q5_1 = 24
+block_bytes Q8_0 = 34
+block_bytes Q2_K = 84
+block_bytes Q3_K = 110
+block_bytes Q4_K = 144
+block_bytes Q5_K = 176
+block_bytes Q6_K = 210
+block_bytes IQ2_XXS = 66
+block_bytes IQ2_XS = 74
+block_bytes IQ3_XXS = 98
+block_bytes IQ4_NL = 18
+block_bytes IQ3_S = 110
+block_bytes IQ4_XS = 136
+block_bytes BF16 = 2
+block_bytes MXFP4 = 17
+
+-- `a * b`, if it is below `space`.
+abbrev pub product_below : ℕ → ℕ → ℕ → Option ℕ
+product_below space a b = cond (ltb (a * b) space) (Some (a * b)) None
+
+-- The bytes of a row: whole blocks only, and only a size below `space`.
+abbrev pub row_bytes : ℕ → types-QuantKind → ℕ → Option ℕ
+row_bytes space kind n_elems =
+  cond (eqb (n_elems % block_elems kind) 0) (product_below space (n_elems / block_elems kind) (block_bytes kind)) None
+
+abbrev pub rows_of : ℕ → ℕ → Option ℕ → Option ℕ
+rows_of _ _ None = None
+rows_of space n_rows (Some row) = product_below space n_rows row
+
+-- The bytes of a matrix: that many rows, and only a size below `space`.
+abbrev pub matrix_bytes : ℕ → types-QuantKind → ℕ → ℕ → Option ℕ
+matrix_bytes space kind n_rows n_cols = rows_of space n_rows (row_bytes space kind n_cols)

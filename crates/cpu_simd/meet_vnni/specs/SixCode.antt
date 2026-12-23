@@ -1,0 +1,43 @@
+-- `meet_six_vnni8` in AVX-512 VNNI: two tokens at a time.
+
+from Prim.Native.Nat use ℕ, ◌*◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, above_or_equal, at, cmp, imm, jcc, label, mov, rax, rdi, rdx, size32, size8,
+    vaddress, vmov, vmovd, vpadd, vpbroadcast, vpminu, vpmull, vpsub, vreg
+from RattleAssembly.WideNotation use wide
+from Rattle.meet_vnni.specs.Code use all_weights, finish, sinks, sixteen, sources, turn, twice
+from std.List use List, ◌++◌, ◌∷◌
+
+abbrev pub weights : ℕ → List Instruction
+weights k =
+    vpminu size8 k 15 (vaddress (at rdi (32 * k))) ∷ vpsub size8 k k (vreg 13) ∷ twice k
+
+-- `w` is in rdi, `x` in rsi, `s` in rdx and `out` in rcx. rax is the index in `out`.
+abbrev pub code : List Instruction
+code =
+    mov rax (imm 0x3f3f_3f3f)
+    ∷ vmovd 15 rax
+    ∷ vpbroadcast size32 15 (vreg 15)
+    ∷ mov rax (imm 0x2020_2020)
+    ∷ vmovd 13 rax
+    ∷ vpbroadcast size32 13 (vreg 13)
+    ∷ all_weights weights
+    ++ vmov 8 (vaddress (at rdx 0))
+    ∷ twice 8
+    ++ vmov 9 (vaddress (at rdx 32))
+    ∷ twice 9
+    ++ mov rax (imm 0)
+    ∷ label turn
+    ∷ cmp rax (imm 128)
+    ∷ jcc above_or_equal finish
+    ∷ sources
+    ++ sixteen 10 16 0
+    ++ sixteen 12 18 4
+    ++ wide (vpmull size32 10 10 (vreg 8))
+    ∷ wide (vpmull size32 12 12 (vreg 9))
+    ∷ wide (vpadd size32 10 10 (vreg 12))
+    ∷ sinks
+
+abbrev pub body : Body
+body = record { code = code; Claims = Unit }

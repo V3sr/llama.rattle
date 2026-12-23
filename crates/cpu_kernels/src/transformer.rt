@@ -1,0 +1,389 @@
+//! Dense, causal decoding: one token at a time, or a prompt in micro-batches. Weights are row-major GGUF payloads.
+//! The caller supplies token IDs and validated tensor names from its loader.
+use crate::pool::{Op, ThreadPool, Weights};
+use crate::quant::{self, QuantType};
+use crate::simd_ops::{RopeScaling, RopeTable, rmsnorm};
+
+#[derive(Clone, Copy)]
+pub struct CpuModelConfig {
+    pub n_layers: usize,
+    pub hidden: usize,
+    pub ff: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub vocab: usize,
+    pub max_ctx: usize,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub has_qk_norm: bool,
+    pub quant_type: QuantType,
+}
+
+// A separate options value keeps existing CpuModelConfig literals valid.
+#[derive(Clone, Copy)]
+pub struct CpuModelOptions {
+    pub config: CpuModelConfig,
+    pub rope_scaling: Option<RopeScaling>,
+}
+
+impl CpuModelConfig {
+    pub fn with_rope_scaling(self, scaling: RopeScaling) -> CpuModelOptions {
+        CpuModelOptions { config: self, rope_scaling: Some(scaling) }
+    }
+
+    pub(crate) fn q_width(self) -> usize {
+        self.n_heads.checked_mul(self.head_dim).unwrap()
+    }
+
+    pub(crate) fn kv_width(self) -> usize {
+        self.n_kv_heads.checked_mul(self.head_dim).unwrap()
+    }
+
+    fn validate(self) {
+        assert!(self.hidden > 0 && self.ff > 0 && self.n_layers > 0 && self.vocab > 0);
+        assert!(self.max_ctx > 0 && self.n_heads > 0 && self.n_kv_heads > 0);
+        assert!(self.head_dim > 0 && self.head_dim % 2 == 0);
+        assert!(self.n_heads % self.n_kv_heads == 0);
+        assert!(self.rope_theta.is_finite() && self.rope_theta > 0.0);
+        assert!(self.rms_eps.is_finite() && self.rms_eps > 0.0);
+    }
+}
+
+// Packed uses the config default. Typed permits mixed quantization per tensor.
+#[derive(Drop)]
+pub enum CpuMatrix {
+    Packed(Vec<u8>),
+    Typed(QuantType, Vec<u8>),
+    F32(Vec<f32>),
+}
+
+impl CpuMatrix {
+    fn validate(&self, rows: usize, cols: usize, default: QuantType) {
+        let (stride, len) = match self {
+            Self::Packed(w) => (default.row_bytes(cols), w.len()),
+            Self::Typed(kind, w) => (kind.row_bytes(cols), w.len()),
+            Self::F32(w) => (cols, w.len()),
+        };
+        assert!(rows.checked_mul(stride).unwrap() == len);
+    }
+
+    fn embedding(&self, token: usize, out: &mut [f32], lut: &[f32], default: QuantType) {
+        let (kind, data) = match self {
+            Self::F32(w) => {
+                let width = out.len();
+                out.copy_from_slice(row(w, token, width));
+                return;
+            }
+            Self::Packed(w) => (default, w),
+            Self::Typed(kind, w) => (*kind, w),
+        };
+        let stride = kind.row_bytes(out.len());
+        let start = token.checked_mul(stride).unwrap();
+        let end = start.checked_add(stride).unwrap();
+        quant::dequantize_row(kind, data.get(start..end).unwrap(), lut, out);
+    }
+}
+
+#[derive(Drop)]
+pub struct CpuLayer {
+    pub attn_norm: Vec<f32>,
+    pub q: CpuMatrix,
+    pub k: CpuMatrix,
+    pub v: CpuMatrix,
+    pub o: CpuMatrix,
+    // Per-head weights shared by all heads. Empty for models without Q/K norms.
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: CpuMatrix,
+    pub up: CpuMatrix,
+    pub down: CpuMatrix,
+}
+
+impl CpuLayer {
+    fn validate(&self, c: CpuModelConfig) {
+        let t = c.quant_type;
+        assert!(self.attn_norm.len() == c.hidden && self.ffn_norm.len() == c.hidden);
+        if c.has_qk_norm {
+            assert!(self.q_norm.len() == c.head_dim && self.k_norm.len() == c.head_dim);
+        }
+        self.q.validate(c.q_width(), c.hidden, t);
+        self.k.validate(c.kv_width(), c.hidden, t);
+        self.v.validate(c.kv_width(), c.hidden, t);
+        self.o.validate(c.hidden, c.q_width(), t);
+        self.gate.validate(c.ff, c.hidden, t);
+        self.up.validate(c.ff, c.hidden, t);
+        self.down.validate(c.hidden, c.ff, t);
+    }
+}
+
+// One layer: for each head, its floats for each position. So a head reads one run of memory. The
+// model owns the valid prefix length.
+#[derive(Drop)]
+pub struct CpuKvCache {
+    pub(crate) keys: Vec<f32>,
+    pub(crate) values: Vec<f32>,
+}
+
+impl CpuKvCache {
+    pub fn new(c: CpuModelConfig) -> Self {
+        let len = c.max_ctx.checked_mul(c.kv_width()).unwrap();
+        Self { keys: vec![0.0; len], values: vec![0.0; len] }
+    }
+}
+
+#[inline(always)]
+fn row(data: &[f32], index: usize, width: usize) -> &[f32]
+    ensures { length result.now ≡ width }
+{
+    assert!(width > 0 && index < data.len() / width);
+    prove! { specs.inside (length data.now) width index };
+    let offset = index * width;
+    &data[offset..offset + width]
+}
+
+#[derive(Drop)]
+pub struct CpuScratch {
+    x: Vec<f32>,
+    norm: Vec<f32>,
+    head: Vec<f32>,
+    attention: Vec<f32>,
+    gate: Vec<f32>,
+    qkv: Vec<f32>,
+    logits: Vec<f32>,
+}
+
+impl CpuScratch {
+    pub fn new(c: CpuModelConfig) -> Self {
+        let qkv = c.q_width().checked_add(c.kv_width().checked_mul(2).unwrap()).unwrap();
+        Self {
+            x: vec![0.0; c.hidden],
+            norm: vec![0.0; c.hidden],
+            head: vec![0.0; c.head_dim],
+            attention: vec![0.0; c.q_width()],
+            gate: vec![0.0; c.ff],
+            qkv: vec![0.0; qkv],
+            logits: vec![0.0; c.vocab],
+        }
+    }
+}
+
+pub(crate) fn norm_heads(data: &mut [f32], tmp: &mut [f32], weights: &[f32], eps: f32) {
+    for head in data.chunks_exact_mut(tmp.len()) {
+        rmsnorm(tmp, head, weights, eps);
+        head.copy_from_slice(tmp);
+    }
+}
+
+/// Why a prompt was refused. Nothing was changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuError {
+    EmptyPrompt,
+    TokenOutOfRange,
+    ContextOverflow,
+}
+
+// Host arithmetic of a token or a batch, a few times per layer and token. As in the
+// pool's routing, a bad index here panics as it would in Rust.
+mod batch {
+    #![dialect(Rust)]
+
+    use crate::pool::{BATCH, Op, ThreadPool, file, turn};
+    use crate::simd_ops::add_scaled;
+    use state::{SpecState, apply_commit_rollback, verify_draft_prefix};
+    use super::{CpuError, CpuKvCache, CpuModel, CpuScratch};
+
+    pub(super) fn layer(pool: &mut ThreadPool, i: usize, s: &mut CpuScratch, kv: &mut CpuKvCache, pos: usize) {
+        pool.dispatch(Op::Qkv(i), &s.x, &mut s.qkv);
+        turn(pool.weights(), i, &mut s.qkv, &mut s.head, pos);
+        file(pool.weights(), &s.qkv, kv, pos);
+        pool.attend_one(kv, &mut s.qkv, pos, &mut s.attention);
+        pool.dispatch(Op::AttentionOut(i), &s.attention, &mut s.norm);
+        add_scaled(&mut s.x, &s.norm, 1.0);
+        pool.dispatch(Op::GateUp(i), &s.x, &mut s.gate);
+        pool.dispatch(Op::Down(i), &s.gate, &mut s.norm);
+        add_scaled(&mut s.x, &s.norm, 1.0);
+    }
+
+    impl CpuModel {
+        /// Appends a prompt after the tokens that the model already holds, and
+        /// returns the greedy next token. `logits` then has the last token's.
+        ///
+        /// The result has the same bits as one `forward_token` per token.
+        pub fn prefill_batch(&mut self, tokens: &[u32]) -> Result<usize, CpuError> {
+            self.prefill_batch_at(tokens, self.valid)
+        }
+
+        /// The same from position `pos`, which drops whatever was at it and
+        /// after it. Position zero starts a fresh sequence.
+        pub fn prefill_batch_at(&mut self, tokens: &[u32], pos: usize) -> Result<usize, CpuError> {
+            let c = self.pool.weights().cfg;
+            if tokens.is_empty() {
+                return Err(CpuError::EmptyPrompt);
+            }
+            if pos > self.valid || tokens.len() > c.max_ctx - pos {
+                return Err(CpuError::ContextOverflow);
+            }
+            if tokens.iter().any(|&it| it as usize >= c.vocab) {
+                return Err(CpuError::TokenOutOfRange);
+            }
+            let mut at = pos;
+            for part in tokens.chunks(BATCH) {
+                if part.len() == 1 {
+                    self.advance(part[0] as usize, at);
+                } else {
+                    self.advance_batch(part, at);
+                }
+                at += part.len();
+            }
+            Ok(self.finish(at - 1, true))
+        }
+
+        /// Runs the last committed token and a draft after it, all at once from position `pos`.
+        /// `picks` becomes the greedy next token after each of them, which has the same bits as one
+        /// `forward_token_argmax` per token. It returns how many drafted tokens the model would have
+        /// picked itself, and drops what the context holds of the others. So the model then goes on
+        /// with `picks` at that index from position `pos`, plus that index, plus 1.
+        pub fn verify_batch_at(&mut self, tokens: &[u32], pos: usize, picks: &mut Vec<u32>) -> Result<usize, CpuError> {
+            let c = self.pool.weights().cfg;
+            if tokens.is_empty() {
+                return Err(CpuError::EmptyPrompt);
+            }
+            if tokens.len() > BATCH || pos > self.valid || tokens.len() > c.max_ctx - pos {
+                return Err(CpuError::ContextOverflow);
+            }
+            if tokens.iter().any(|&it| it as usize >= c.vocab) {
+                return Err(CpuError::TokenOutOfRange);
+            }
+            self.layers_batch(tokens, pos);
+            self.pool.picks(tokens.len(), picks);
+            let accepted = verify_draft_prefix(&tokens[1..], picks);
+            let state = SpecState { committed_len: pos, max_ctx: c.max_ctx };
+            self.valid = apply_commit_rollback(state, accepted, true).unwrap().committed_len;
+            self.has_logits = false;
+            Ok(accepted)
+        }
+
+        // Runs the layers and leaves the last token's state in the scratch.
+        fn advance_batch(&mut self, tokens: &[u32], start: usize) {
+            self.layers_batch(tokens, start);
+            self.pool.leave(tokens.len(), &mut self.scratch.x);
+        }
+
+        // Runs the layers, all but the last addition.
+        fn layers_batch(&mut self, tokens: &[u32], start: usize) {
+            self.pool.enter(0, start, tokens.len(), |w, t, x| {
+                w.embedding.embedding(tokens[t] as usize, x, &w.lut, w.cfg.quant_type);
+            });
+            for (i, kv) in self.cache.iter_mut().enumerate() {
+                self.pool.batch_layer(i, kv, start, tokens.len());
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct CpuModel {
+    pool: ThreadPool,
+    has_logits: bool,
+    cache: Vec<CpuKvCache>,
+    scratch: CpuScratch,
+    valid: usize,
+}
+
+impl CpuModel {
+    // Omit output for a tied language head.
+    pub fn new(config: CpuModelConfig, embedding: CpuMatrix, layers: Vec<CpuLayer>,
+               final_norm: Vec<f32>, output: Option<CpuMatrix>, threads: usize) -> Self {
+        let options = CpuModelOptions { config, rope_scaling: None };
+        Self::new_with_options(options, embedding, layers, final_norm, output, threads)
+    }
+
+    pub fn new_with_options(options: CpuModelOptions, embedding: CpuMatrix, layers: Vec<CpuLayer>,
+                            final_norm: Vec<f32>, output: Option<CpuMatrix>, threads: usize) -> Self {
+        let config = options.config;
+        config.validate();
+        assert!(threads > 0 && layers.len() == config.n_layers && final_norm.len() == config.hidden);
+        embedding.validate(config.vocab, config.hidden, config.quant_type);
+        if let Some(head) = &output {
+            head.validate(config.vocab, config.hidden, config.quant_type);
+        }
+        let mut cache = Vec::with_capacity(config.n_layers);
+        for weights in &layers {
+            weights.validate(config);
+            cache.push(CpuKvCache::new(config));
+        }
+        let weights = Weights {
+            cfg: config, embedding, layers, final_norm, output, lut: quant::build_f16_lut(),
+            rope: RopeTable::new(config.max_ctx, config.head_dim, config.rope_theta, options.rope_scaling),
+        };
+        Self {
+            pool: ThreadPool::new(weights, threads),
+            cache, has_logits: true,
+            scratch: CpuScratch::new(config),
+            valid: 0,
+        }
+    }
+
+    // Append or replace a suffix. Position zero starts a fresh sequence.
+    pub fn forward_token(&mut self, token: usize, pos: usize) -> usize {
+        self.decode(token, pos, true)
+    }
+
+    /// Greedy decoding without storing logits. The next ordinary forward_token
+    /// call restores the full logits view.
+    pub fn forward_token_argmax(&mut self, token: usize, pos: usize) -> usize {
+        self.decode(token, pos, false)
+    }
+
+    fn decode(&mut self, token: usize, pos: usize, keep: bool) -> usize {
+        assert!(pos <= self.valid);
+        self.advance(token, pos);
+        self.finish(pos, keep)
+    }
+
+    // Everything but the language head.
+    fn advance(&mut self, token: usize, pos: usize) {
+        let w = self.pool.weights();
+        let c = w.cfg;
+        assert!(token < c.vocab && pos < c.max_ctx);
+        let s = &mut self.scratch;
+        w.embedding.embedding(token, &mut s.x, &w.lut, c.quant_type);
+        for (i, kv) in self.cache.iter_mut().enumerate() {
+            batch::layer(&mut self.pool, i, s, kv, pos);
+        }
+    }
+
+    fn finish(&mut self, pos: usize, keep: bool) -> usize {
+        assert!(pos < self.pool.weights().cfg.max_ctx);
+        let s = &mut self.scratch;
+        let best = self.pool.dispatch(Op::Head(keep), &s.x, &mut s.logits);
+        self.has_logits = keep;
+        self.valid = pos + 1;
+        best
+    }
+
+    /// Runs layer `layer_idx` alone on the hidden state `x` of the token at `pos`, in place, and
+    /// keeps the token's keys and values. So a caller can run the first layers of a model elsewhere
+    /// and the rest here. It has to run a layer for every position in order, starting at zero.
+    pub fn forward_layer(&mut self, layer_idx: usize, x: &mut [f32], pos: usize) {
+        let c = self.pool.weights().cfg;
+        assert!(layer_idx < self.cache.len() && x.len() == c.hidden && pos < c.max_ctx);
+        let s = &mut self.scratch;
+        s.x.copy_from_slice(x);
+        batch::layer(&mut self.pool, layer_idx, s, &mut self.cache[layer_idx], pos);
+        x.copy_from_slice(&s.x);
+    }
+
+    /// The final norm and the language head for the hidden state that the last layer left for the
+    /// token at `pos`. It returns the greedy next token, and `logits` has the scores.
+    pub fn forward_head(&mut self, x: &[f32], pos: usize) -> usize {
+        self.scratch.x.copy_from_slice(x);
+        self.finish(pos, true)
+    }
+
+    pub fn logits(&self) -> &[f32] {
+        if self.has_logits { &self.scratch.logits } else { &[] }
+    }
+}

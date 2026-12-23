@@ -1,0 +1,306 @@
+use super::*;
+use cache::{Cache, Policy};
+use dma::{Driver, Error, Event, Pipeline, Stream};
+use engine::{Backbone, Family, Format};
+use scheduler::Scheduler;
+
+#[test]
+fn budget_edges() {
+    let max = usize::MAX;
+    assert_eq!(moe_cache_fit_slots(max, 0, 0, 0, 1, max), max);
+    assert_eq!(moe_cache_fit_slots(100, max, max, max, 1, 8), 0);
+    assert_eq!(moe_cache_fit_slots(max, 1, 0, 0, max, max), 0);
+    assert_eq!(moe_cache_fit_slots(100, 0, 0, 0, 0, 100), 0);
+    for free in 0..140 {
+        for width in 1..20 {
+            let fit = moe_cache_fit_slots(free, 5, 10, 20, width, 12);
+            assert_eq!(fit, (free.saturating_sub(35) / width).min(12));
+        }
+    }
+}
+
+#[test]
+fn complete_page_required() {
+    assert_eq!(slot_page_offset(3, 4, 16), Some(48));
+    assert_eq!(slot_page_offset(4, 4, 16), None);
+    assert_eq!(slot_page_offset(0, 1, 0), None);
+    assert_eq!(slot_page_offset(0, usize::MAX, 2), None);
+    assert_eq!(slot_page_offset(usize::MAX - 1, usize::MAX, 1), Some(usize::MAX - 1));
+}
+
+#[test]
+fn parallel_limits() {
+    for np in 1..=32 {
+        assert!(batch_slot_valid(np - 1, np, 99, 100));
+        assert!(!batch_slot_valid(np, np, 0, 100));
+        assert!(!batch_slot_valid(0, np, 100, 100));
+        let mut s = Scheduler::new(np, 100).unwrap();
+        for i in 0..np { assert_eq!(s.admit(i).unwrap().slot, i); }
+        assert!(s.admit(0).is_none());
+        assert_eq!(s.batch().last().unwrap().kv_row, (np - 1) * 101);
+    }
+    for (np, ctx) in [(0, 100), (33, 100), (1, 0), (2, usize::MAX)] {
+        assert!(Scheduler::new(np, ctx).is_none());
+    }
+}
+
+#[test]
+fn continuous_refill_rejects_stale_work() {
+    let mut s = Scheduler::new(2, 2).unwrap();
+    let a = s.admit(1).unwrap();
+    let b = s.admit(0).unwrap();
+    let batch = s.batch();
+    assert!(s.commit(batch[0]));
+    assert!(!s.commit(batch[0]));
+    assert_eq!(s.batch().len(), 1);
+    assert!(s.release(a));
+    let c = s.admit(1).unwrap();
+    assert_eq!(a.slot, c.slot);
+    assert!(!s.release(a));
+    assert!(!s.commit(batch[0]));
+    assert!(s.commit(batch[1]));
+    assert_eq!(s.batch()[1].ticket, b);
+    assert_eq!(s.batch()[1].position, 1);
+}
+
+#[test]
+fn recency_and_frequency_diverge() {
+    for (policy, victim) in [(Policy::Lru, 0), (Policy::Lfu, 1)] {
+        let mut c = Cache::new(2, policy).unwrap();
+        for page in [0, 0, 1, 2] { c.place(page, true, &[]).unwrap(); }
+        assert_eq!(c.lookup(victim), None);
+        assert_eq!(c.lookup(2), Some(victim));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Op {
+    Prepare(usize, usize, usize),
+    Upload(usize, usize, usize),
+    Wait(Stream, Event, usize),
+    Record(Stream, Event, usize),
+    Launch(usize, usize, Vec<i32>, usize),
+    Grouped(usize,usize),
+    Sync,
+}
+
+#[derive(Default)]
+struct Mock {
+    log: Vec<Op>,
+    grouped: bool,
+    fail_upload: bool,
+    warm: Option<usize>,
+}
+
+impl Driver for Mock {
+    fn prepare(&mut self, host: usize, device: usize, slots: usize) -> bool {
+        self.log.push(Op::Prepare(host, device, slots));
+        true
+    }
+    fn wait(&mut self, on: Stream, event: Event, slot: usize) -> bool {
+        self.log.push(Op::Wait(on, event, slot));
+        true
+    }
+    fn record(&mut self, on: Stream, event: Event, slot: usize) -> bool {
+        self.log.push(Op::Record(on, event, slot));
+        true
+    }
+    fn resident(&self,page: usize) -> bool { self.warm == Some(page) }
+    fn upload(&mut self, host: usize, device: usize, bytes: usize) -> bool {
+        self.log.push(Op::Upload(host, device, bytes));
+        !self.fail_upload
+    }
+    fn launch(&mut self, page: usize, slot: usize, routes: &[i32], k: usize) -> bool {
+        self.log.push(Op::Launch(page, slot, routes.to_vec(), k));
+        true
+    }
+    fn grouped(&self) -> bool { self.grouped }
+    fn project_layer(&mut self,layer: usize,groups: usize) -> bool {
+        self.log.push(Op::Grouped(layer,groups));
+        true
+    }
+    fn synchronize(&mut self) -> bool {
+        self.log.push(Op::Sync);
+        true
+    }
+}
+
+#[test]
+fn single_slot_superbatch_orders_both_streams() {
+    use Op::*;
+    use Event::*;
+    use Stream::*;
+    let mut p = Pipeline::new(Mock { grouped:true, ..Mock::default() }, 2, 4, 1, 32, Policy::Lru).unwrap();
+    p.submit(1, 2, &[3, 1, 1, 3]).unwrap();
+    p.finish().unwrap();
+    assert_eq!(p.driver().log, vec![
+        Prepare(256, 32, 1),
+        Upload(160, 0, 32), Record(Copy, Ready, 0), Wait(Compute, Ready, 0),
+        Launch(5, 0, vec![1, 2], 2), Record(Compute, Consumed, 0),
+        Wait(Copy, Consumed, 0), Upload(224, 0, 32), Record(Copy, Ready, 0),
+        Wait(Compute, Ready, 0), Launch(7, 0, vec![0, 3], 2), Record(Compute, Consumed, 0),
+        Sync,
+    ]);
+}
+
+#[test]
+fn speculative_pages_survive_lfu_and_hits_wait_for_upload() {
+    let mut p = Pipeline::new(Mock::default(), 2, 4, 2, 16, Policy::Lfu).unwrap();
+    p.submit(0, 2, &[0, 1]).unwrap();
+    assert_eq!(p.predict_next(0, &[3, 1, 2, 2, 3, 3], 2), Ok(2));
+    assert_eq!(p.predict_next(0, &[2, 3], 2), Ok(0));
+    let before = p.driver().log.len();
+    p.submit(1, 2, &[2, 3]).unwrap();
+    let tail = &p.driver().log[before..];
+    assert_eq!(tail.len(), 6);
+    assert_eq!(tail[0], Op::Wait(Stream::Compute, Event::Ready, 1));
+    assert_eq!(tail[3], Op::Wait(Stream::Compute, Event::Ready, 0));
+    assert_eq!(p.predict_next(1, &[0], 1), Ok(0));
+}
+
+#[test]
+fn invalid_batch_is_atomic() {
+    let mut p = Pipeline::new(Mock::default(), 2, 4, 2, 16, Policy::Lru).unwrap();
+    for ids in [vec![1, 2, 3, 4], vec![1, 1], vec![2], vec![], vec![-1, 1]] {
+        assert_eq!(p.submit(0, 2, &ids), Err(Error::Route));
+    }
+    assert_eq!(p.submit(2, 1, &[0]), Err(Error::Route));
+    assert_eq!(p.submit(0, 0, &[0]), Err(Error::Route));
+    assert_eq!(p.driver().log.len(), 1);
+    assert!(Pipeline::new(Mock::default(), usize::MAX, 2, 1, 8, Policy::Lru).is_err());
+    assert!(Pipeline::new(Mock::default(), 1, 2, 1, usize::MAX, Policy::Lru).is_err());
+}
+
+#[test]
+fn failed_upload_never_becomes_a_hit() {
+    let mock = Mock { log: vec![], fail_upload: true, warm: None, grouped:false };
+    let mut p = Pipeline::new(mock, 1, 1, 1, 16, Policy::Lru).unwrap();
+    assert_eq!(p.submit(0, 1, &[0]), Err(Error::Driver));
+    assert_eq!(p.submit(0, 1, &[0]), Err(Error::Poisoned));
+    assert_eq!(p.finish(), Err(Error::Poisoned));
+    assert_eq!(p.driver().log.len(), 2);
+}
+
+#[test]
+fn profile_geometry() {
+    use Family::*;
+    for family in [Qwen3Moe, Qwen35A3B, Qwen36A3B, Qwen4A3B, NemoChonkNano95B,
+                   Cascade3A3B, Mixtral8x7B, Mixtral8x22B, DeepSeekV3, DeepSeekV4,
+                   GptOss20B, GptOss120B, Glm4Moe, Glm5Moe] {
+        let p = family.profile();
+        assert!(p.accepts(p.experts, p.top_k, p.shared));
+        assert!(!p.accepts(p.experts, 9, p.shared));
+    }
+    assert!(Qwen4A3B.profile().accepts(256, 8, true));
+    assert!(NemoChonkNano95B.profile().accepts(512, 10, true));
+    assert!(Mixtral8x22B.profile().accepts(8, 2, false));
+    assert!(DeepSeekV4.profile().accepts(256, 8, true));
+    assert_eq!(NemoChonkNano95B.profile().backbone, Backbone::MambaAttention);
+    assert_eq!(GptOss120B.profile().format, Format::Mxfp4);
+}
+
+// The highest valid expert ID and rank of the last live slot must survive
+// grouping. One launch serves all eight sequences for each selected page.
+#[test]
+fn chonk_batch_preserves_flat_routes() {
+    let mut p = Pipeline::new(Mock::default(), 2, 512, 3, 64, Policy::Lfu).unwrap();
+    let ids: Vec<i32> = (0..80).map(|i| 502 + i%10).collect();
+    p.submit(1,10,&ids).unwrap();
+    let groups: Vec<_> = p.driver().log.iter().filter_map(|op| match op {
+        Op::Launch(page,_,routes,k) => Some((*page,routes.clone(),*k)),
+        _ => None,
+    }).collect();
+    assert_eq!(groups.len(),10);
+    assert_eq!(groups[9],(1023,vec![9,19,29,39,49,59,69,79],10));
+    assert_eq!(p.submit(0,10,&[512;10]), Err(Error::Route));
+    assert_eq!(p.submit(0,11,&[0;11]), Err(Error::Route));
+}
+
+#[test]
+fn tekken_boundaries_and_roundtrip() {
+    let mut parts: Vec<Vec<u8>> = (0..=255).map(|i| vec![i as u8]).collect();
+    for part in ["ab", "bc", "abc", " c", "123", "12", "1234", "345", "abc c"] {
+        parts.push(part.as_bytes().to_vec());
+    }
+    let v = vocab::Vocab::new(parts,0,Some(1),2).unwrap();
+    // Merge by rank within a word. Space attaches to the following word,
+    // digit triples align from the right and IDs supplied by the user stay literal.
+    let ids = v.encode("abc c12345").unwrap();
+    assert_eq!(ids, vec![1,258,259,261,263]);
+    assert_eq!(v.decode(&ids[1..]).unwrap(), "abc c12345");
+    assert!(v.decode(&[999]).is_err());
+    assert!(v.encode(&"x".repeat(257)).is_err());
+    assert_eq!(v.decode(&v.encode("abc\n\u{00e9}").unwrap()[1..]).unwrap(), "abc\n\u{00e9}");
+}
+
+#[test]
+fn cascade_has_two_ungated_projections() {
+    use engine::Activation;
+    let cascade = Family::Cascade3A3B.profile();
+    assert_eq!(cascade.activation, Activation::ReluSquared);
+    assert!(!cascade.activation.needs_gate());
+    assert!(Family::Qwen3Moe.profile().activation.needs_gate());
+    assert_eq!(Family::NemoChonkNano95B.profile().activation, Activation::SoftCappedReluSquared);
+}
+
+#[test]
+fn host_fit_reserves_headroom_and_rounds_down() {
+    use cache::host_slots;
+    let gib = 1usize << 30;
+    assert_eq!(host_slots(0, 40, gib, None), 0);
+    assert_eq!(host_slots(5*gib, 40, gib, None), 0);
+    assert_eq!(host_slots(14*gib-1, 40, gib, None), 8);
+    assert_eq!(host_slots(24*gib, 40, gib, None), 15);
+    assert_eq!(host_slots(24*gib, 2, gib, None), 2);
+    assert_eq!(host_slots(24*gib, 40, gib, Some(0)), 0);
+    assert_eq!(host_slots(24*gib, 40, gib, Some(2048)), 2);
+}
+
+#[test]
+fn exclusive_victims_swap_without_overwriting_the_source() {
+    let mut v = cache::Victims::new(3);
+    assert_eq!(v.exchange(2, Some(1)), (None, Some(0)));
+    assert_eq!(v.exchange(3, Some(2)), (None, Some(1)));
+    assert_eq!(v.exchange(1, Some(3)), (Some(0), Some(2)));
+    assert!(!v.contains(1));
+    assert!(v.contains(2));
+    assert!(v.contains(3));
+    assert_eq!(v.exchange(4, Some(1)), (None, Some(0)));
+    assert!(!v.contains(2));
+    assert_eq!(v.exchange(3, Some(4)), (Some(2), Some(1)));
+    assert_eq!(cache::Victims::new(0).exchange(2,Some(1)), (None,None));
+}
+
+#[test]
+fn host_upload_precedes_hit_compute_and_cold_reads() {
+    let mut m = Mock::default();
+    m.warm = Some(2);
+    let mut p = Pipeline::new(m,1,4,2,32,Policy::Lfu).unwrap();
+    p.submit(0,1,&[3]).unwrap();
+    let before = p.driver().log.len();
+    p.submit(0,3,&[0,2,3]).unwrap();
+    let ops = &p.driver().log[before..];
+    assert_eq!(ops[0],Op::Upload(64,32,32));
+    assert_eq!(ops[3],Op::Launch(3,0,vec![2],3));
+    assert_eq!(ops[6],Op::Launch(2,1,vec![1],3));
+    assert_eq!(ops[8],Op::Wait(Stream::Copy,Event::Consumed,1));
+    assert_eq!(ops[9],Op::Upload(0,32,32));
+}
+
+#[test]
+fn grouped_pins_hits_through_down_and_fences_eviction() {
+    use Op::*;
+    use Event::*;
+    use Stream::*;
+    let mock = Mock { grouped:true, ..Mock::default() };
+    let mut p = Pipeline::new(mock, 1, 4, 2, 32, Policy::Lru).unwrap();
+    p.submit(0,2,&[0,1,1,0]).unwrap();
+    p.submit(0,2,&[0,2]).unwrap();
+    assert_eq!(&p.driver().log[5..], &[
+        Wait(Compute,Ready,0), Wait(Compute,Ready,1), Grouped(0,2),
+        Record(Compute,Consumed,0), Record(Compute,Consumed,1),
+        Wait(Copy,Consumed,1), Upload(64,32,32), Record(Copy,Ready,1),
+        Wait(Compute,Ready,0), Wait(Compute,Ready,1), Grouped(0,2),
+        Record(Compute,Consumed,0), Record(Compute,Consumed,1),
+    ]);
+}

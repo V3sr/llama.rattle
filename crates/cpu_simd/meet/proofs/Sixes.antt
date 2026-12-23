@@ -1,0 +1,218 @@
+-- What one turn of `meet_six`'s loop adds, for one token and eight rows.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.State use joined, lane, size16, size32, size8
+use RattleAssembly.Vector as V
+from Rattle.meet.specs use at, part, quad, signed, six, six_met, two
+from native.Nat use mod-eq_of_lt
+from std.Bool use false
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+use Rattle.meet.crate.proofs.Bytes as B
+use Rattle.meet.crate.proofs.Signed as S
+
+all_sixty_three : 0x3f3f_3f3f ≡ joined size8 4 λ _. 63
+unfolding joined
+all_sixty_three = refl
+
+all_thirty_two : 0x2020_2020 ≡ joined size8 4 λ _. 32
+unfolding joined
+all_thirty_two = refl
+
+pub limit-byte : (j : ℕ) → j < 32 → lane size8 j (B.spread 0x3f3f_3f3f) ≡ 63
+limit-byte j is_in =
+    ap (λ n. lane size8 j (B.spread n)) all_sixty_three
+    ∙ B.spread-byte (λ _. 63) j (λ _ _. omega) is_in
+
+pub offset-byte : (j : ℕ) → j < 32 → lane size8 j (B.spread 0x2020_2020) ≡ 32
+offset-byte j is_in =
+    ap (λ n. lane size8 j (B.spread n)) all_thirty_two
+    ∙ B.spread-byte (λ _. 32) j (λ _ _. omega) is_in
+
+abbrev pub HasScale : (s : List ℕ) (from vector : ℕ) → Type 0
+HasScale s from f = (m : ℕ) → m < 16 → lane size16 m f ≡ at s (from + m)
+
+mod _ (w x : List ℕ)
+    (w-bytes : (i : ℕ) → i < 256 → at w i < 256)
+    (x-bytes : (i : ℕ) → i < 512 → at x i < 256) where
+  abbrev pub HasWeights : (j vector : ℕ) → Type 0
+  HasWeights j v = (b : ℕ) → b < 32 → lane size8 b v ≡ (six w (32 * j + b) + 224) % 256
+
+  pub has_weights : (j : ℕ) (g : ℕ → ℕ)
+      → j < 8
+      → ((b : ℕ) → b < 32 → g b ≡ at w (32 * j + b))
+      → HasWeights j (B.on_lanes V.difference size8 32
+          (B.on_lanes (V.least false) size8 32 (B.spread 0x3f3f_3f3f) (joined size8 32 g))
+          (B.spread 0x2020_2020))
+  has_weights j g is_in same b is_byte =
+      let limit = limit-byte b is_byte in
+      let offset = offset-byte b is_byte in
+      let own = lane-joined size8 b 32 g is_byte in
+      let small = w-bytes (32 * j + b) omega in
+      let least : lane size8 b (B.on_lanes (V.least false) size8 32 (B.spread 0x3f3f_3f3f) (joined size8 32 g))
+          ≡ six w (32 * j + b) =
+        lane-joined size8 b 32 _ is_byte ∙ grind (limit, own, small, same b is_byte) in
+      lane-joined size8 b 32 _ is_byte ∙ rw (least, offset) omega
+
+  mod _ (t : ℕ) (is_token : t < 16) where
+    abbrev pub HasSource : (j : ℕ) (g : ℕ → ℕ) → Type 0
+    HasSource j g = (b : ℕ) → b < 4 → g b ≡ at x (32 * t + 4 * j + b)
+
+    abbrev pub slot : (g : ℕ → ℕ) (v : ℕ) → ℕ
+    slot g v = B.on_lanes V.byte_products size16 16 (B.spread (joined size8 4 g)) v
+
+    slot-lane : (j : ℕ) (g : ℕ → ℕ) (v m : ℕ)
+        → j < 8
+        → HasWeights j v
+        → HasSource j g
+        → m < 16
+        → let i = 32 * j + 2 * m in
+          let k = 32 * t + 4 * j + 2 * (m % 2) in
+          (lane size16 m (slot g v)
+            ≡ (two w x i k + 2 ^ 16 - 32 * (at x k + at x (k + 1))) % 2 ^ 16)
+          × two w x i k ≤ 63 * (at x k + at x (k + 1))
+          × at x k + at x (k + 1) ≤ 510
+    slot-lane j g v m is_slot has has_source is_in =
+        let g-bytes : (k : ℕ) → k < 4 → g k < 256 =
+          λ k is_byte. rw (has_source k is_byte) (x-bytes (32 * t + 4 * j + k) omega) in
+        let odd : (2 * m + 1) % 4 ≡ 2 * (m % 2) + 1 = omega in
+        let even : 2 * m % 4 ≡ 2 * (m % 2) = omega in
+        let left : 32 * j + (2 * m + 1) ≡ 32 * j + 2 * m + 1 = omega in
+        let right : 32 * t + 4 * j + (2 * (m % 2) + 1) ≡ 32 * t + 4 * j + 2 * (m % 2) + 1 = omega in
+        let a = x-bytes (32 * t + 4 * j + 2 * (m % 2)) omega in
+        let b = x-bytes (32 * t + 4 * j + 2 * (m % 2) + 1) omega in
+        let one = S.product (six w (32 * j + 2 * m)) (at x (32 * t + 4 * j + 2 * (m % 2))) omega in
+        let two = S.product (six w (32 * j + 2 * m + 1)) (at x (32 * t + 4 * j + 2 * (m % 2) + 1))
+          omega in
+        (S.products-lane _ v m (λ b. six w (32 * j + b)) is_in (λ b is_byte. (has b is_byte, omega))
+          ∙ rw (B.spread-byte g (2 * m) g-bytes omega, B.spread-byte g (2 * m + 1) g-bytes omega, odd,
+              even, has_source (2 * (m % 2)) omega, has_source (2 * (m % 2) + 1) omega, left, right)
+              refl,
+          omega, omega)
+
+    slot-at : (j : ℕ) (g : ℕ → ℕ) (v m i k : ℕ)
+        → j < 8
+        → HasWeights j v
+        → HasSource j g
+        → m < 16
+        → i ≡ 32 * j + 2 * m
+        → k ≡ 32 * t + 4 * j + 2 * (m % 2)
+        → (lane size16 m (slot g v)
+            ≡ (two w x i k + 2 ^ 16 - 32 * (at x k + at x (k + 1))) % 2 ^ 16)
+          × two w x i k ≤ 63 * (at x k + at x (k + 1))
+          × at x k + at x (k + 1) ≤ 510
+    slot-at j g v m i k is_slot has has_source is_in same_i same_k =
+        rw (same_i, same_k) (slot-lane j g v m is_slot has has_source is_in)
+
+    -- Two slots from `j`: what a word of their sum stands for.
+    pub quad-lane : (j : ℕ) (g0 g1 : ℕ → ℕ) (v0 v1 m i k : ℕ)
+        → j < 7
+        → HasWeights j v0 × HasWeights (j + 1) v1
+        → HasSource j g0 × HasSource (j + 1) g1
+        → m < 16
+        → i ≡ 32 * j + 2 * m
+        → k ≡ 32 * t + 4 * j + 2 * (m % 2)
+        → sign_extended size16 size32 (lane size16 m (B.plus (slot g0 v0) (slot g1 v1)))
+          ≡ quad w x i k
+    quad-lane j g0 g1 v0 v1 m i k is_slot has has_source is_in same_i same_k =
+        let a = slot-at j g0 v0 m i k omega has.0 has_source.0 is_in same_i same_k in
+        let b = slot-at (j + 1) g1 v1 m (i + 32) (k + 4) omega has.1 has_source.1 is_in omega omega in
+        let few = at x k + at x (k + 1) in
+        let few' = at x (k + 4) + at x (k + 4 + 1) in
+        let next : at x (k + 4 + 1) ≡ at x (k + 5) = ap (at x) omega in
+        let sum = B.sum-lane size16 16 m (slot g0 v0) (slot g1 v1) is_in in
+        let both : lane size16 m (B.plus (slot g0 v0) (slot g1 v1))
+            ≡ (two w x i k + two w x (i + 32) (k + 4) + 2 ^ 16 - 32 * (few + few')) % 2 ^ 16 =
+          omega (sum, a.0, b.0, a.1, b.1, a.2, b.2) in
+        ap (sign_extended size16 size32) both
+        ∙ S.widened (two w x i k + two w x (i + 32) (k + 4)) (few + few') (omega (a.1, b.1)) (omega (a.2, b.2))
+        ∙ omega next
+
+    abbrev pub scaled : ℕ → ℕ → ℕ
+    scaled = B.on_lanes V.signed_products size32 8
+
+    abbrev pub plus32 : ℕ → ℕ → ℕ
+    plus32 = B.on_lanes V.sum size32 8
+
+    -- Eight products of a row, two by two, as three levels of sums add them to what was there.
+    added : (o p p' q q' u u' v v' a b c d ab cd all old new : ℕ)
+        → a ≡ (p + p') % 2 ^ 32
+        → b ≡ (q + q') % 2 ^ 32
+        → c ≡ (u + u') % 2 ^ 32
+        → d ≡ (v + v') % 2 ^ 32
+        → ab ≡ (a + b) % 2 ^ 32
+        → cd ≡ (c + d) % 2 ^ 32
+        → all ≡ (ab + cd) % 2 ^ 32
+        → new ≡ (all + old) % 2 ^ 32
+        → old ≡ o
+        → new ≡ (o + (p + p' + q + q') + (u + u' + v + v')) % 2 ^ 32
+    added _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ one two three four left right both outer old = omega
+
+    -- A vector whose words stand for the four products each from weight `i` and activation `k` on.
+    abbrev pub HasQuads : (i k vector : ℕ) → Type 0
+    HasQuads i k h =
+        (m : ℕ) → m < 16
+          → sign_extended size16 size32 (lane size16 m h) ≡ quad w x (i + 2 * m) (32 * t + k + 2 * (m % 2))
+
+    quad-moved : (i i' k k' : ℕ) → i ≡ i' → k ≡ k' → quad w x i k ≡ quad w x i' k'
+    quad-moved i i' k k' same_i same_k = λ n. quad w x (same_i n) (same_k n)
+
+    mod _ (s : List ℕ) (s-fits : (i : ℕ) → i < 32 → at s i < 2 ^ 16) where
+      eight-lane : (i k from h f r i0 i1 k0 k1 f0 f1 : ℕ)
+          → HasQuads i k h
+          → HasScale s from f
+          → r < 8
+          → (i0 ≡ 4 * r + i × i1 ≡ 4 * r + i + 2)
+          → (k0 ≡ 32 * t + k × k1 ≡ 32 * t + k + 2)
+          → (f0 ≡ from + 2 * r × f1 ≡ from + 2 * r + 1)
+          → from ≤ 16
+          → lane size32 r (scaled h f)
+            ≡ (quad w x i0 k0 * signed (at s f0) + quad w x i1 k1 * signed (at s f1)) % 2 ^ 32
+      eight-lane i k from h f r i0 i1 k0 k1 f0 f1 has has_scale is_row same_i same_k same_f is_half =
+          let a = has (2 * r) omega ∙ quad-moved _ i0 _ k0 omega omega in
+          let b = has (2 * r + 1) omega ∙ quad-moved _ i1 _ k1 omega omega in
+          let c : lane size16 (2 * r) f ≡ at s f0 = has_scale (2 * r) omega ∙ ap (at s) omega in
+          let d : lane size16 (2 * r + 1) f ≡ at s f1 =
+            has_scale (2 * r + 1) omega ∙ ap (at s) omega in
+          S.dword-lane h f r is_row
+          ∙ rw (a, b, c, d, S.same-signed (at s f0) (s-fits _ omega),
+              S.same-signed (at s f1) (s-fits _ omega))
+              refl
+
+      pub turn-lane : (out : List ℕ) (a b c d f f' r : ℕ) (g : ℕ → ℕ)
+          → HasScale s 0 f
+          → HasScale s 16 f'
+          → HasQuads 0 0 a × HasQuads 64 8 b × HasQuads 128 16 c × HasQuads 192 24 d
+          → r < 8
+          → g r ≡ at out (8 * t + r)
+          → g r < 2 ^ 32
+          → lane size32 r (plus32 (plus32 (plus32 (scaled a f) (scaled b f))
+                (plus32 (scaled c f') (scaled d f'))) (joined size32 8 g))
+            ≡ six_met w x s out (8 * t + r)
+      turn-lane out a b c d f f' r g has_scale has_scale' has is_row is_out fits =
+          let one = eight-lane 0 0 0 a f r (4 * r) (4 * r + 2) (32 * t) (32 * t + 2) (2 * r) (2 * r + 1)
+            has.0 has_scale is_row omega omega omega omega in
+          let two = eight-lane 64 8 0 b f r (4 * r + 64) (4 * r + 66) (32 * t + 8) (32 * t + 10) (2 * r)
+            (2 * r + 1) has.1 has_scale is_row omega omega omega omega in
+          let three = eight-lane 128 16 16 c f' r (4 * r + 128) (4 * r + 128 + 2) (32 * t + 16)
+            (32 * t + 16 + 2) (2 * r + 16) (2 * r + 16 + 1) has.2 has_scale' is_row omega omega omega
+            omega in
+          let four = eight-lane 192 24 16 d f' r (4 * r + 128 + 64) (4 * r + 128 + 66)
+            (32 * t + 16 + 8) (32 * t + 16 + 10) (2 * r + 16) (2 * r + 16 + 1) has.3 has_scale' is_row
+            omega omega omega omega in
+          let left = B.sum-lane size32 8 r (scaled a f) (scaled b f) is_row in
+          let right = B.sum-lane size32 8 r (scaled c f') (scaled d f') is_row in
+          let both = B.sum-lane size32 8 r (plus32 (scaled a f) (scaled b f))
+            (plus32 (scaled c f') (scaled d f')) is_row in
+          let outer = B.sum-lane size32 8 r
+            (plus32 (plus32 (scaled a f) (scaled b f)) (plus32 (scaled c f') (scaled d f')))
+            (joined size32 8 g) is_row in
+          let row : (8 * t + r) % 8 ≡ r = omega in
+          let token : (8 * t + r) / 8 ≡ t = omega in
+          let old : lane size32 r (joined size32 8 g) ≡ at out (8 * t + r) =
+            lane-joined size32 r 8 g is_row ∙ mod-eq_of_lt fits ∙ is_out in
+          rw (row, token)
+            (added _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ one two three four left right both outer old)

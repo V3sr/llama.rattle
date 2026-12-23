@@ -1,0 +1,21 @@
+-- Eight rows' factors, for each of two tokens.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.State use joined, lane, size32
+from RattleIntegers.Integer use ℤ
+from Rattle.meet_vnni.crate.proofs.Factors use factor, word-lt
+from Rattle.meet_vnni.crate.proofs.Wide use twice, twice-lane
+from Rattle.meet_vnni.specs use word
+from native.Nat use mod-eq_of_lt
+from std.List use List
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub has_scale : (s : List ℤ) (from : ℕ) (g : ℕ → ℕ) (r : ℕ)
+    → ((m : ℕ) → m < 8 → g m ≡ word (factor s (from + m)))
+    → r < 16
+    → lane size32 r (twice (joined size32 8 g)) ≡ word (factor s (from + r % 8))
+has_scale s from g r same is_in =
+    twice-lane size32 8 r _ refl is_in
+    ∙ lane-joined size32 (r % 8) 8 g omega
+    ∙ rw (same (r % 8) omega) (mod-eq_of_lt (word-lt (factor s (from + r % 8))))

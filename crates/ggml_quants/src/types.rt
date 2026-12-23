@@ -1,0 +1,86 @@
+//! The formats and the numbers that a GGUF file names them by.
+
+/// A tensor format of GGML. The names are those of upstream's `ggml_type`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuantKind {
+    F32,
+    F16,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ4_NL,
+    IQ3_S,
+    IQ4_XS,
+    BF16,
+    MXFP4,
+}
+
+/// The format's number in upstream's `ggml_type`.
+#[total]
+pub fn quant_type_id(kind: QuantKind) -> u32
+    ensures { result ≡ specs.type_id kind }
+{
+    match kind {
+        QuantKind::F32 => 0,
+        QuantKind::F16 => 1,
+        QuantKind::Q4_0 => 2,
+        QuantKind::Q4_1 => 3,
+        QuantKind::Q5_0 => 6,
+        QuantKind::Q5_1 => 7,
+        QuantKind::Q8_0 => 8,
+        QuantKind::Q2_K => 10,
+        QuantKind::Q3_K => 11,
+        QuantKind::Q4_K => 12,
+        QuantKind::Q5_K => 13,
+        QuantKind::Q6_K => 14,
+        QuantKind::IQ2_XXS => 16,
+        QuantKind::IQ2_XS => 17,
+        QuantKind::IQ3_XXS => 18,
+        QuantKind::IQ4_NL => 20,
+        QuantKind::IQ3_S => 21,
+        QuantKind::IQ4_XS => 23,
+        QuantKind::BF16 => 30,
+        QuantKind::MXFP4 => 39,
+    }
+}
+
+/// The format that a number names, or `None` for one that isn't supported.
+#[total]
+pub fn quant_kind_of_id(id: u32) -> Option<QuantKind>
+    ensures known { (kind : types.types-QuantKind) → result ≡ Some kind → id ≡ specs.type_id kind }
+    ensures complete { (kind : types.types-QuantKind) → id ≡ specs.type_id kind → result ≡ Some kind }
+{
+    match id {
+        0 => Some(QuantKind::F32),
+        1 => Some(QuantKind::F16),
+        2 => Some(QuantKind::Q4_0),
+        3 => Some(QuantKind::Q4_1),
+        6 => Some(QuantKind::Q5_0),
+        7 => Some(QuantKind::Q5_1),
+        8 => Some(QuantKind::Q8_0),
+        10 => Some(QuantKind::Q2_K),
+        11 => Some(QuantKind::Q3_K),
+        12 => Some(QuantKind::Q4_K),
+        13 => Some(QuantKind::Q5_K),
+        14 => Some(QuantKind::Q6_K),
+        16 => Some(QuantKind::IQ2_XXS),
+        17 => Some(QuantKind::IQ2_XS),
+        18 => Some(QuantKind::IQ3_XXS),
+        20 => Some(QuantKind::IQ4_NL),
+        21 => Some(QuantKind::IQ3_S),
+        23 => Some(QuantKind::IQ4_XS),
+        30 => Some(QuantKind::BF16),
+        39 => Some(QuantKind::MXFP4),
+        _ => None,
+    }
+}

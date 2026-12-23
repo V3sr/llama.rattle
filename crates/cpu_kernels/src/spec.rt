@@ -1,0 +1,417 @@
+//! Guesses the next tokens of greedy decoding from the tokens so far. There is no draft model.
+//!
+//! What it guesses decides how fast decoding is, never what it gives: `CpuModel::verify_batch_at` tests
+//! every guess, and `state::settle_round` adds only what the model picks itself.
+//!
+//! There are four sources of a guess, and each has classes whose hit rates are learned as decoding goes on:
+//! - the longest suffix of the tokens that occurred before, and what came after it there;
+//! - the place that such a match was copied from, when one token of the copy was replaced by another. If the text
+//!   replaced a token before, as when it renames something, it is guessed to do that again;
+//! - what the model picked after a rejected token, one place further on (a step of Jacobi decoding);
+//! - a table of such picks by the token before them (the n-gram pool of Lookahead decoding).
+#![dialect(Rust)]
+
+use state::settle_round;
+
+/// The most tokens to guess at once. With the token before them they fill two panels of eight.
+pub const DRAFT: usize = 15;
+
+// The lengths of the suffixes that have a table, and how many earlier places of each are compared.
+const GRAMS: [usize; 3] = [4, 2, 1];
+const PLACES: usize = 16;
+const SLOTS: usize = 1 << 13;
+const POOLED: usize = 1 << 10;
+// Matches are compared up to this length.
+const LONGEST: usize = 32;
+
+// Classes of guesses. The first eight are matches of 1, 2, 3, 4, 5, 7, 10 and 16 tokens or more.
+const REPLACED: usize = 8;
+const LOST: usize = 9;
+const FOUND_AGAIN: usize = 10;
+const JACOBI: usize = 11;
+const POOL: usize = 12;
+const RENAMED: usize = 13;
+const CLASSES: usize = 14;
+// How often a guess of a class is right, before anything is known of the text.
+const HOPES: [f32; CLASSES] = [0.12, 0.3, 0.45, 0.55, 0.65, 0.75, 0.85, 0.93, 0.3, 0.12, 0.45, 0.2, 0.1, 0.5];
+// How many replaced tokens to know.
+const RENAMES: usize = 16;
+// The weight of one more guess in these rates.
+const NEWS: f32 = 0.08;
+
+// What a pass of 1 to 16 rows costs, in passes of one row.
+const COSTS: [f32; DRAFT + 1] = [
+    1.0, 1.1, 1.18, 1.27, 1.39, 1.45, 1.46, 1.47, 1.54, 1.59, 1.6, 1.64, 1.66, 1.66, 1.67, 1.71,
+];
+// A draft has to promise this much more than a pass of one row.
+const MARGIN: f32 = 1.03;
+// How many passes of one row the drafts may lose before they are only tried on paper, and the most that the
+// account of them goes down and up to.
+const DEBT: f32 = -1.0;
+const DEEPEST: f32 = -3.0;
+const SAVED: f32 = 1.0;
+
+fn class_of(length: usize) -> usize {
+    match length {
+        0..=4 => length.max(1) - 1,
+        5..=6 => 4,
+        7..=9 => 5,
+        10..=15 => 6,
+        _ => 7,
+    }
+}
+
+fn slot_of(gram: &[u32]) -> usize {
+    let mut hash = gram.len() as u32;
+    for &token in gram {
+        hash = (hash ^ token).wrapping_mul(0x9e3779b1);
+        hash ^= hash >> 15;
+    }
+    hash as usize % SLOTS
+}
+
+// The earlier places of the suffixes of one length: the last one of each slot, and the one before each.
+struct Places {
+    last: Vec<u32>,
+    before: Vec<u32>,
+}
+
+// A place in the history that the text seems to be a copy of.
+#[derive(Clone, Copy)]
+struct Copy {
+    /// Where the next token would be.
+    at: usize,
+    /// How many tokens before it are the same in both, since the last that isn't.
+    same: usize,
+    /// How many of the last tokens weren't the same.
+    replaced: usize,
+}
+
+pub struct Drafter {
+    history: Vec<u32>,
+    places: [Places; 3],
+    // How much of the history the tables have.
+    filed: usize,
+    rates: [f32; CLASSES],
+    // The longest match of the whole history: its length, and where the next token would be.
+    longest: Option<(usize, usize)>,
+    copied: Option<Copy>,
+    // Tokens of copies, and what the text has instead. The last ones come last.
+    renames: Vec<(u32, u32)>,
+    // The same for the last replaced token, until the copy goes on after it.
+    replaced: Option<(u32, u32)>,
+    // What the model picked after the tokens that it rejected last.
+    ahead: Vec<u32>,
+    pool: Vec<Option<(u32, u32)>>,
+    // Nanoseconds of a pass of one row, and how much steeper than `COSTS` passes get with more rows.
+    single: f32,
+    slope: f32,
+    // How many passes of more rows were timed.
+    timed: usize,
+    // What drafts won so far less what they cost, in passes of one row.
+    account: f32,
+    // A draft that wasn't tested, since drafts lose here, and where in the history it would be.
+    paper: Vec<u32>,
+    paper_at: usize,
+}
+
+impl Drafter {
+    /// Starts with a prompt and the token that the model picked after it. `threads` is how many the model has.
+    pub fn new(prompt: &[u32], first: u32, threads: usize) -> Drafter {
+        let mut history = Vec::with_capacity(prompt.len() + 1024);
+        history.extend_from_slice(prompt);
+        history.push(first);
+        let places = [(); 3].map(|_| Places { last: vec![0; SLOTS], before: Vec::with_capacity(prompt.len() + 1024) });
+        let mut it = Drafter {
+            history,
+            places,
+            filed: 0,
+            rates: HOPES,
+            longest: None,
+            copied: None,
+            renames: Vec::new(),
+            replaced: None,
+            ahead: Vec::new(),
+            pool: vec![None; POOLED],
+            single: 0.0,
+            // Many threads wait for memory, which a pass reads once. One thread mostly computes, for every row.
+            slope: (12.0 / threads.max(1) as f32).max(1.0),
+            timed: 0,
+            account: 0.0,
+            paper: Vec::with_capacity(DRAFT),
+            paper_at: 0,
+        };
+        while it.filed < it.history.len() {
+            it.file();
+        }
+        it.look();
+        it
+    }
+
+    /// Every token so far. The model hasn't been fed the last one.
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// Fills `draft` with up to `room` guesses, or with none if it is faster to go on without.
+    ///
+    /// Text that has nothing to copy costs a pass or two and no more, however long it is: when drafts have lost that
+    /// much, they are held back and compared with what comes, which is free, until they would have won.
+    pub fn draft(&mut self, room: usize, draft: &mut Vec<u32>) {
+        draft.clear();
+        let room = room.min(DRAFT);
+        let (mut best, mut chosen, mut size) = (MARGIN, 0, 0);
+        for source in 0..4 {
+            let (value, k) = self.promise(source, room);
+            if value > best {
+                (best, chosen, size) = (value, source, k);
+            }
+        }
+        for i in 0..size {
+            let token = self.guess(chosen, i, draft).unwrap().0;
+            draft.push(token);
+        }
+        if self.account < DEBT {
+            if self.paper.is_empty() {
+                self.paper.append(draft);
+                self.paper_at = self.history.len();
+            }
+            draft.clear();
+        }
+    }
+
+    // What a pass costs that tests so many guesses, in passes of one row.
+    fn cost(&self, guesses: usize) -> f32 {
+        1.0 + self.slope * (COSTS[guesses] - 1.0)
+    }
+
+    // Enters a draft in the account.
+    fn enter(&mut self, guesses: usize, accepted: usize) {
+        let won = accepted as f32 + 1.0 - self.cost(guesses);
+        self.account = (self.account + won).clamp(DEEPEST, SAVED);
+    }
+
+    // Compares the draft that wasn't tested with what came, once that shows how much of it is right.
+    fn compare(&mut self) {
+        let came = &self.history[self.paper_at.min(self.history.len())..];
+        let right = self.paper.iter().zip(came).take_while(|(guess, token)| guess == token).count();
+        if !self.paper.is_empty() && (right == self.paper.len() || right < came.len()) {
+            self.enter(self.paper.len(), right);
+            self.paper.clear();
+        }
+    }
+
+    /// Settles a round, in which the model picked `picks` after the history and after each token of `draft`.
+    /// It gives how many tokens were accepted. The history then has those and one more.
+    pub fn settle(&mut self, draft: &[u32], picks: &[u32]) -> usize {
+        let accepted = settle_round(&mut self.history, draft, picks);
+        if draft.is_empty() {
+            self.compare();
+        } else {
+            self.enter(draft.len(), accepted);
+        }
+        self.learn();
+        if accepted < draft.len() {
+            self.ahead.clear();
+            self.ahead.extend_from_slice(&picks[accepted + 1..]);
+            for (&token, &pick) in draft[accepted..].iter().zip(&self.ahead) {
+                self.pool[token as usize % POOLED] = Some((token, pick));
+            }
+        }
+        accepted
+    }
+
+    /// Takes note of how long a pass of so many rows took.
+    pub fn timed(&mut self, rows: usize, nanoseconds: u64) {
+        let time = nanoseconds as f32;
+        if rows == 1 {
+            // A pass is never faster than it can be, but often slower, so slow ones count less.
+            let weight = if self.single == 0.0 { 1.0 } else if time < self.single { 0.3 } else { 0.05 };
+            self.single += weight * (time - self.single);
+        } else if self.single > 0.0 && rows <= COSTS.len() {
+            let slope = (time / self.single - 1.0) / (COSTS[rows - 1] - 1.0);
+            // The first ones count more, since the machine may be nothing like the one that `COSTS` are from.
+            self.timed += 1;
+            self.slope += (1.0 / self.timed as f32).max(0.1) * (slope.clamp(0.3, 12.0) - self.slope);
+        }
+    }
+
+    // The passes of one row that the best draft of a source is worth, and its size.
+    fn promise(&self, source: usize, room: usize) -> (f32, usize) {
+        let (mut best, mut size) = (0.0, 0);
+        let (mut tokens, mut chance) = (1.0, 1.0);
+        // Only the classes matter here, so the guesses before are as many zeros.
+        for i in 0..room {
+            let Some(class) = self.class(source, i) else {
+                break;
+            };
+            chance *= self.rates[class];
+            tokens += chance;
+            let value = tokens / self.cost(i + 1);
+            if value > best {
+                (best, size) = (value, i + 1);
+            }
+        }
+        (best, size)
+    }
+
+    // The class of guess `i` of a source, if it has one.
+    fn class(&self, source: usize, i: usize) -> Option<usize> {
+        match source {
+            0 => self.longest.map(|(length, _)| class_of(length + i)),
+            1 => self.copied.map(|it| match (it.same + i, it.replaced) {
+                _ if self.renamed(it.at + i).is_some() => RENAMED,
+                (0, 1) => REPLACED,
+                (0, _) => LOST,
+                (1, _) => FOUND_AGAIN,
+                (same, _) => class_of(same + 2),
+            }),
+            2 => (i < self.ahead.len()).then_some(JACOBI),
+            _ => (i == 0 && self.pooled().is_some()).then_some(POOL),
+        }
+    }
+
+    // What the text has instead of a token of a copy, if it replaced that before.
+    fn renamed(&self, at: usize) -> Option<u32> {
+        let token = self.history.get(at)?;
+        self.renames.iter().find(|it| it.0 == *token).map(|it| it.1)
+    }
+
+    fn pooled(&self) -> Option<u32> {
+        let last = *self.history.last()?;
+        self.pool[last as usize % POOLED].filter(|it| it.0 == last).map(|it| it.1)
+    }
+
+    // Guess `i` of a source, after the guesses before it, and its class.
+    fn guess(&self, source: usize, i: usize, before: &[u32]) -> Option<(u32, usize)> {
+        let class = self.class(source, i)?;
+        // A copy may go on into what was just guessed. So a text that repeats itself is guessed to go on.
+        let copy = |at: usize| {
+            let at = at + i;
+            if at < self.history.len() { self.history[at] } else { before[at - self.history.len()] }
+        };
+        let token = match source {
+            0 => copy(self.longest?.1),
+            1 => self.renamed(self.copied?.at + i).unwrap_or(copy(self.copied?.at)),
+            2 => self.ahead[i],
+            _ => self.pooled()?,
+        };
+        Some((token, class))
+    }
+
+    // Takes in the new tokens of the history one by one, as if each had been guessed alone.
+    fn learn(&mut self) {
+        while self.filed < self.history.len() {
+            let token = self.history[self.filed];
+            // `guess` reads the history up to the token, which `copy` can't pass: every place is before it.
+            for source in 0..4 {
+                let seen = match source {
+                    3 => self.pool_after(self.filed),
+                    _ => self.guess(source, 0, &[]),
+                };
+                if let Some((guess, class)) = seen {
+                    let hit = (guess == token) as usize as f32;
+                    self.rates[class] += NEWS * (hit - self.rates[class]);
+                }
+            }
+            if self.ahead.first() == Some(&token) {
+                self.ahead.remove(0);
+            } else {
+                self.ahead.clear();
+            }
+            self.rename(token);
+            self.copied = self.copied.and_then(|it| {
+                let is_same = self.renamed(it.at).unwrap_or(self.history[it.at]) == token;
+                let replaced = if is_same { it.replaced } else if it.same == 0 { it.replaced + 1 } else { 1 };
+                let same = if is_same { it.same + 1 } else { 0 };
+                (replaced <= 4).then_some(Copy { at: it.at + 1, same, replaced })
+            });
+            self.file();
+            self.look();
+        }
+    }
+
+    // Compares the next token with that of the copy it seems to be in. A token is only taken as renamed when the copy
+    // goes on after it, since otherwise it is where the copy ends.
+    fn rename(&mut self, token: u32) {
+        let Some(it) = self.copied else {
+            return;
+        };
+        let copied = self.history[it.at];
+        let is_known = self.renamed(it.at).is_some();
+        if is_known && self.renamed(it.at) != Some(token) {
+            self.renames.retain(|it| it.0 != copied);
+        }
+        if copied != token && !is_known && it.same >= 4 {
+            self.replaced = Some((copied, token));
+        } else if copied != token && !is_known {
+            self.replaced = None;
+        } else if it.same == 1 && let Some(new) = self.replaced.take() {
+            if self.renames.len() == RENAMES {
+                self.renames.remove(0);
+            }
+            self.renames.retain(|it| it.0 != new.0);
+            self.renames.push(new);
+        }
+    }
+
+    fn pool_after(&self, end: usize) -> Option<(u32, usize)> {
+        let last = self.history[end - 1];
+        self.pool[last as usize % POOLED].filter(|it| it.0 == last).map(|it| (it.1, POOL))
+    }
+
+    // Puts the next token of the history in the tables.
+    fn file(&mut self) {
+        self.filed += 1;
+        let end = self.filed;
+        for (places, gram) in self.places.iter_mut().zip(GRAMS) {
+            // Zero is no place, since no suffix ends there.
+            let mut before = 0;
+            if end >= gram {
+                let slot = slot_of(&self.history[end - gram..end]);
+                before = places.last[slot];
+                places.last[slot] = end as u32;
+            }
+            places.before.push(before);
+        }
+    }
+
+    // Looks for the longest suffix of the filed tokens that ended before, and there the last such place.
+    fn look(&mut self) {
+        let text = &self.history[..self.filed];
+        let same = |end: usize| {
+            let most = end.min(LONGEST);
+            (0..most).take_while(|&i| text[end - 1 - i] == text[text.len() - 1 - i]).count()
+        };
+        let (mut length, mut at) = (0, 0);
+        for (places, gram) in self.places.iter().zip(GRAMS) {
+            let mut end = places.before[text.len() - 1] as usize;
+            for _ in 0..PLACES {
+                if end == 0 || length == LONGEST {
+                    break;
+                }
+                let found = same(end);
+                if found > length {
+                    (length, at) = (found, end);
+                }
+                end = places.before[end - 1] as usize;
+            }
+            if length >= gram {
+                break;
+            }
+        }
+        // The place that the text was copied from so far is as good as another with the same tokens before it.
+        if let Some(it) = self.copied {
+            if it.replaced == 0 || it.same >= 2 {
+                if same(it.at) >= length {
+                    at = it.at;
+                }
+            }
+        }
+        self.longest = (length > 0).then_some((length, at));
+        let is_new = self.copied.is_none_or(|it| length > it.same + 2 || (length >= 2 && it.same == 0));
+        if length >= 2 && is_new {
+            self.copied = Some(Copy { at, same: length, replaced: 0 });
+        }
+    }
+}

@@ -1,0 +1,3 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(name = "format", deps = ["@rattle//library/std"])

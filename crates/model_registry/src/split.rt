@@ -1,0 +1,38 @@
+//! How many layers go on the GPU, llama.cpp's `-ngl`.
+
+/// The two parts of a model's layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerSplit {
+    pub gpu_layers: usize,
+    pub cpu_layers: usize,
+}
+
+/// Puts as many layers on the GPU as the model has, the caller asks for and the
+/// budget holds. `kv_bytes` is the KV cache of one layer, which goes where its
+/// layer goes. Any request above `n_layers` means all of them.
+#[total]
+pub fn plan_layer_split(
+    n_layers: usize,
+    ngl_requested: usize,
+    vram_budget_bytes: usize,
+    layer_bytes: usize,
+    kv_bytes: usize,
+) -> LayerSplit
+    ensures all_placed { result.gpu_layers + result.cpu_layers ≡ n_layers }
+    ensures in_model { result.gpu_layers ≤ n_layers }
+    ensures in_request { result.gpu_layers ≤ ngl_requested }
+    ensures in_budget { specs.split_bytes result.gpu_layers layer_bytes kv_bytes ≤ vram_budget_bytes }
+    ensures most { specs.is_most result.gpu_layers n_layers ngl_requested vram_budget_bytes layer_bytes kv_bytes }
+{
+    let wanted = if ngl_requested < n_layers { ngl_requested } else { n_layers };
+    let gpu_layers = match layer_bytes.checked_add(kv_bytes) {
+        // One layer is larger than any budget.
+        None => 0,
+        Some(0) => wanted,
+        Some(cost) => {
+            let fit = vram_budget_bytes / cost;
+            if fit < wanted { fit } else { wanted }
+        }
+    };
+    LayerSplit { gpu_layers, cpu_layers: n_layers - gpu_layers }
+}

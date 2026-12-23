@@ -1,0 +1,84 @@
+//! Which names from the outside may become names in the cache folder, each test with a contract.
+//!
+//! The clause `direct_child` rules out path traversal: from any folder, a walk along a safe segment ends in a direct
+//! child of that folder. `specs.walk` is a model of how a file system reads a path, without symbolic links.
+
+#![dialect(Rattle)]
+
+ghost { from native.List use get_elem? as item_at };
+
+pub const MOST_SHARDS: usize = 256;
+
+/// Whether a byte is one of `[A-Za-z0-9._-]`.
+#[total]
+pub fn is_safe_segment_byte(b: u8) -> bool
+    ensures value { result ≡ specs.safe_byte b }
+    ensures visible { result ≡ true → (32 < b) × (b < 127) }
+    ensures no_slash { result ≡ true → (b ≢ 47) × (b ≢ 92) }
+{
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    if b >= 65 && b <= 90 {
+        return true;
+    }
+    if b >= 97 && b <= 122 {
+        return true;
+    }
+    b == 45 || b == 46 || b == 95
+}
+
+// Whether a segment is "." or "..".
+#[total]
+fn is_direction(seg: &[u8]) -> bool
+    ensures { result ≡ (specs.is_dot seg.now || specs.is_dotdot seg.now) }
+{
+    if seg.len() == 1 {
+        return seg[0] == 46;
+    }
+    if seg.len() == 2 {
+        return seg[0] == 46 && seg[1] == 46;
+    }
+    false
+}
+
+#[total]
+fn every_byte_safe(seg: &[u8]) -> bool
+    ensures sound { result ≡ true → specs.all_safe seg.now }
+    ensures complete { result ≡ false → specs.all_safe seg.now → ⊥ }
+{
+    let mut i = 0usize;
+    'scan: while i < seg.len() {
+        if !is_safe_segment_byte(seg[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a name may be used for a file or a folder: 1 to 128 safe bytes, but not "." or "..". Linux allows 255, and
+/// the cache adds a suffix.
+#[total]
+pub fn is_safe_path_segment(seg: &[u8]) -> bool
+    ensures sound { result ≡ true → specs.safe_segment seg.now }
+    ensures complete { result ≡ false → specs.safe_segment seg.now → ⊥ }
+    ensures direct_child { result ≡ true → (at : _) → specs.walk at (specs.split seg.now) ≡ seg.now ∷ at }
+{
+    if seg.len() == 0 || seg.len() > 128 {
+        return false;
+    }
+    if is_direction(seg) {
+        return false;
+    }
+    every_byte_safe(seg)
+}
+
+/// Whether a file can be shard `idx` of `total`, which counts from 1.
+#[total]
+pub fn shard_index_valid(idx: usize, total: usize) -> bool
+    ensures value { result ≡ specs.shard_valid idx total }
+    ensures bounds { result ≡ true → (1 ≤ idx) × (idx ≤ total) × (total ≤ 256) }
+{
+    idx >= 1 && idx <= total && total <= 256
+}

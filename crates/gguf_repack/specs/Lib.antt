@@ -1,0 +1,15 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+
+-- Tiles go along a row of tiles first.
+abbrev pub tile_index : ℕ → ℕ → ℕ → ℕ
+tile_index row group groups = row * groups + group
+
+-- Words 0 to 3 of all 32 lanes come first, and then words 4 to 7.
+abbrev pub tile_word : ℕ → ℕ → ℕ
+tile_word lane word = (word / 4 * 32 + lane) * 4 + word % 4
+
+abbrev pub q4k_row_bytes : ℕ → ℕ
+q4k_row_bytes width = width / 256 * 144
+
+abbrev pub rotary_row : ℕ → ℕ
+rotary_row row = row % 64 * 2 + row / 64 % 2

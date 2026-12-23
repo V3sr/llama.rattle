@@ -1,0 +1,599 @@
+//! Compiles JSON schemas, and the `response_format` of an OpenAI request, to
+//! GBNF.
+//!
+//! The grammar never allows a text that breaks a supported keyword. Keywords
+//! that only refine a value and can't be expressed, such as `pattern`, are
+//! listed in `unenforced`. Keywords that change what a schema means and aren't
+//! supported, such as `not`, are errors.
+//!
+//! The declared properties come in the order of the schema, each at most once,
+//! and any others come after them. A schema of an object that lists its
+//! properties but not `additionalProperties` allows no others, which is what
+//! OpenAI's strict mode does.
+
+#![dialect(Rust)]
+
+use crate::gbnf::Grammar;
+use crate::json::Json;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The largest `minItems`, `maxItems`, `minLength` and `maxLength` that the
+/// grammar counts to.
+const MAX_COUNT: usize = 4096;
+
+/// A schema that has been compiled.
+pub struct SchemaGrammar {
+    pub gbnf: String,
+    pub grammar: Grammar,
+    /// Each keyword that the grammar doesn't enforce, after its place in the
+    /// schema, such as `/properties/zip/pattern`.
+    pub unenforced: Vec<String>,
+}
+
+/// The rules that others are built from. Blanks and digits are bounded, since
+/// a small model may otherwise never stop writing them.
+const BUILTINS: [(&str, &str, &[&str]); 11] = [
+    ("ws", r#"| " " | "\n" [ \t]{0,20}"#, &[]),
+    ("string", r#""\"" char* "\"""#, &["char"]),
+    // A surrogate comes only as a pair, which counts as one character.
+    (
+        "char",
+        r#"[^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" ([0-9a-ce-fA-CE-F] hex{3} | [dD] [0-7] hex{2} | [dD] [89abAB] hex{2} "\\u" [dD] [c-fC-F] hex{2}))"#,
+        &["hex"],
+    ),
+    ("hex", "[0-9a-fA-F]", &[]),
+    ("integer", r#""-"? ("0" | [1-9] [0-9]{0,15})"#, &[]),
+    ("number", r#"integer ("." [0-9]{1,16})? ([eE] [-+]? [0-9]{1,2})?"#, &["integer"]),
+    ("boolean", r#""true" | "false""#, &[]),
+    ("null", r#""null""#, &[]),
+    ("value", "object | array | string | number | boolean | null", &["object", "array", "string", "number", "boolean", "null"]),
+    ("object", r#""{" ws (string ":" ws value ("," ws string ":" ws value)* ws)? "}""#, &["ws", "string", "value"]),
+    ("array", r#""[" ws (value ("," ws value)* ws)? "]""#, &["ws", "value"]),
+];
+
+/// Says nothing about which values are valid.
+const ANNOTATIONS: [&str; 18] = [
+    "title", "description", "default", "example", "examples", "deprecated", "readOnly", "writeOnly", "nullable",
+    "contentEncoding", "contentMediaType", "strict", "$schema", "$id", "$anchor", "$comment", "$defs", "definitions",
+];
+
+/// Would change the meaning of a schema if they were left out.
+const REFUSED: [&str; 12] = [
+    "not", "if", "then", "else", "patternProperties", "propertyNames", "dependentSchemas", "dependentRequired",
+    "dependencies", "prefixItems", "$dynamicRef", "$recursiveRef",
+];
+
+/// The keywords that hold for one type, and whether they are enforced.
+const TYPED: [(&str, &str, bool); 20] = [
+    ("object", "properties", true),
+    ("object", "required", true),
+    ("object", "additionalProperties", true),
+    ("object", "minProperties", false),
+    ("object", "maxProperties", false),
+    ("object", "unevaluatedProperties", false),
+    ("array", "items", true),
+    ("array", "minItems", true),
+    ("array", "maxItems", true),
+    ("array", "uniqueItems", false),
+    ("array", "contains", false),
+    ("string", "minLength", true),
+    ("string", "maxLength", true),
+    ("string", "pattern", false),
+    ("string", "format", false),
+    ("number", "minimum", false),
+    ("number", "maximum", false),
+    ("number", "exclusiveMinimum", false),
+    ("number", "exclusiveMaximum", false),
+    ("number", "multipleOf", false),
+];
+
+const TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
+
+/// Compiles the `response_format` of a request. None if it asks for plain text.
+pub fn response_format(format: &Json) -> Result<Option<SchemaGrammar>, String> {
+    let kind = format.get("type").and_then(|it| it.as_text());
+    let schema = match format.get("json_schema") {
+        Some(wrapper) => wrapper.get("schema"),
+        None => format.get("schema"),
+    };
+    match (kind, schema) {
+        (_, None) if *format == Json::Null => Ok(None),
+        (Some("text"), _) => Ok(None),
+        (Some("json_schema" | "json_object"), Some(schema)) => Ok(Some(compile(schema)?)),
+        (Some("json_object"), None) => Ok(Some(json_object()?)),
+        (Some("json_schema"), None) => Err(String::from("`response_format` has no schema")),
+        _ => Err(String::from("`response_format` has an unknown type")),
+    }
+}
+
+/// A grammar for any JSON object.
+pub fn json_object() -> Result<SchemaGrammar, String> {
+    compile(&Json::object(vec![("type", Json::text("object"))]))
+}
+
+/// Compiles a schema.
+pub fn compile(schema: &Json) -> Result<SchemaGrammar, String> {
+    let mut compiler = Compiler {
+        root: schema,
+        rules: String::new(),
+        count: 0,
+        builtins: BTreeSet::new(),
+        references: BTreeMap::new(),
+        waiting: Vec::new(),
+        unenforced: Vec::new(),
+    };
+    let rule = compiler.schema(schema, "")?;
+    // Each definition is compiled once, so one may refer to itself.
+    while let Some((pointer, rule)) = compiler.waiting.pop() {
+        let target = compiler.resolve(&pointer)?;
+        let body = compiler.schema(target, &pointer)?;
+        compiler.define(&rule, &body);
+    }
+    let mut gbnf = format!("root ::= {rule}\n{}", compiler.rules);
+    for (name, body, _) in BUILTINS {
+        if compiler.builtins.contains(name) {
+            gbnf.push_str(&format!("{name} ::= {body}\n"));
+        }
+    }
+    let grammar = Grammar::parse(&gbnf)?;
+    Ok(SchemaGrammar { gbnf, grammar, unenforced: compiler.unenforced })
+}
+
+struct Compiler<'a> {
+    root: &'a Json,
+    rules: String,
+    /// How many rules have been named.
+    count: usize,
+    builtins: BTreeSet<&'static str>,
+    /// The rule for each definition that is referred to.
+    references: BTreeMap<String, String>,
+    waiting: Vec<(String, String)>,
+    unenforced: Vec<String>,
+}
+
+fn fail<T>(path: &str, what: &str) -> Result<T, String> {
+    let place = if path.is_empty() { "the root" } else { path };
+    Err(format!("unsupported or invalid JSON schema at {place}: {what}"))
+}
+
+/// A character inside a literal or a class.
+fn escaped(c: char, out: &mut String) {
+    let code = c as u32;
+    if c.is_ascii_alphanumeric() || code >= 0x80 || c == ' ' || c == '_' || c == ':' || c == ',' {
+        out.push(c);
+    } else {
+        out.push_str(&format!("\\x{code:02X}"));
+    }
+}
+
+fn literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        escaped(c, &mut out);
+    }
+    out.push('"');
+    out
+}
+
+/// Whether a value is of a type by its name.
+fn is_of_type(value: &Json, kind: &str) -> bool {
+    match value {
+        Json::Null => kind == "null",
+        Json::Bool(_) => kind == "boolean",
+        Json::Number(text) => kind == "number" || (kind == "integer" && !text.contains(['.', 'e', 'E'])),
+        Json::Text(_) => kind == "string",
+        Json::List(_) => kind == "array",
+        Json::Object(_) => kind == "object",
+    }
+}
+
+#[derive(Default)]
+struct TrieNode {
+    next: BTreeMap<char, usize>,
+    is_name: bool,
+}
+
+impl<'a> Compiler<'a> {
+    fn builtin(&mut self, name: &'static str) -> String {
+        let mut work = vec![name];
+        while let Some(name) = work.pop() {
+            if self.builtins.insert(name) {
+                for (other, _, uses) in BUILTINS {
+                    if other == name {
+                        work.extend_from_slice(uses);
+                    }
+                }
+            }
+        }
+        String::from(name)
+    }
+
+    fn name(&mut self) -> String {
+        self.count += 1;
+        format!("r{}", self.count)
+    }
+
+    fn define(&mut self, name: &str, body: &str) {
+        self.rules.push_str(&format!("{name} ::= {body}\n"));
+    }
+
+    fn add(&mut self, body: &str) -> String {
+        let name = self.name();
+        self.define(&name, body);
+        name
+    }
+
+    fn note(&mut self, path: &str, keyword: &str) {
+        let place = format!("{path}/{keyword}");
+        if !self.unenforced.contains(&place) {
+            self.unenforced.push(place);
+        }
+    }
+
+    /// The schema that a reference such as `#/$defs/node` names.
+    fn resolve(&self, pointer: &str) -> Result<&'a Json, String> {
+        let mut target = self.root;
+        for part in pointer.split('/').skip(1) {
+            let part = part.replace("~1", "/").replace("~0", "~");
+            let next = match target {
+                Json::List(items) => part.parse::<usize>().ok().and_then(|it| items.get(it)),
+                _ => target.get(&part),
+            };
+            let Some(next) = next else {
+                return fail(pointer, "the reference names nothing");
+            };
+            target = next;
+        }
+        Ok(target)
+    }
+
+    /// Fails if a schema has more than one keyword and annotations.
+    fn only(&self, members: &[(String, Json)], keyword: &str, path: &str) -> Result<(), String> {
+        for (name, _) in members {
+            if name != keyword && !ANNOTATIONS.contains(&name.as_str()) {
+                return fail(path, &format!("`{name}` beside `{keyword}`"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds rules for a schema, and gives the name of the one to use.
+    fn schema(&mut self, schema: &'a Json, path: &str) -> Result<String, String> {
+        let members = match schema {
+            Json::Bool(true) => return Ok(self.builtin("value")),
+            Json::Object(members) => members.as_slice(),
+            _ => return fail(path, "no value is valid, or this isn't a schema"),
+        };
+        for (name, _) in members {
+            if REFUSED.contains(&name.as_str()) {
+                return fail(path, &format!("`{name}`"));
+            }
+        }
+        let rule = self.constraint(schema, members, path)?;
+        if schema.get("nullable") == Some(&Json::Bool(true)) {
+            let null = self.builtin("null");
+            return Ok(self.add(&format!("{rule} | {null}")));
+        }
+        Ok(rule)
+    }
+
+    fn constraint(&mut self, schema: &'a Json, members: &'a [(String, Json)], path: &str) -> Result<String, String> {
+        if let Some(reference) = schema.get("$ref") {
+            self.only(members, "$ref", path)?;
+            let Some(pointer) = reference.as_text().and_then(|it| it.strip_prefix('#')) else {
+                return fail(path, "only references that start with `#` can be followed");
+            };
+            if !pointer.is_empty() && !pointer.starts_with('/') {
+                return fail(path, "only references by path can be followed");
+            }
+            if let Some(rule) = self.references.get(pointer) {
+                return Ok(rule.clone());
+            }
+            let rule = self.name();
+            self.references.insert(String::from(pointer), rule.clone());
+            self.waiting.push((String::from(pointer), rule.clone()));
+            return Ok(rule);
+        }
+        for keyword in ["anyOf", "oneOf", "allOf"] {
+            let Some(options) = schema.get(keyword) else {
+                continue;
+            };
+            self.only(members, keyword, path)?;
+            let Some(options) = options.as_list().filter(|it| !it.is_empty()) else {
+                return fail(path, &format!("`{keyword}` has to be a list that isn't empty"));
+            };
+            if keyword == "allOf" && options.len() > 1 {
+                return fail(path, "`allOf` with more than one schema");
+            }
+            if keyword == "oneOf" && options.len() > 1 {
+                // Values that are valid for two of the schemas aren't left out.
+                self.note(path, keyword);
+            }
+            let mut rules = Vec::new();
+            for (index, option) in options.iter().enumerate() {
+                rules.push(self.schema(option, &format!("{path}/{keyword}/{index}"))?);
+            }
+            return Ok(self.add(&rules.join(" | ")));
+        }
+
+        let types = self.types(schema, path)?;
+        let values = match (schema.get("const"), schema.get("enum")) {
+            (Some(value), None) => Some(std::slice::from_ref(value)),
+            (None, Some(values)) => match values.as_list() {
+                Some(values) => Some(values),
+                None => return fail(path, "`enum` has to be a list"),
+            },
+            (Some(_), Some(_)) => return fail(path, "`enum` beside `const`"),
+            (None, None) => None,
+        };
+        if let Some(values) = values {
+            for (name, _) in members {
+                if !["type", "enum", "const"].contains(&name.as_str()) && !ANNOTATIONS.contains(&name.as_str()) {
+                    self.note(path, name);
+                }
+            }
+            let mut texts = Vec::new();
+            for value in values {
+                if types.is_empty() || types.iter().any(|kind| is_of_type(value, kind)) {
+                    texts.push(literal(&value.compact()));
+                }
+            }
+            if texts.is_empty() {
+                return fail(path, "no value is valid");
+            }
+            return Ok(self.add(&texts.join(" | ")));
+        }
+
+        for (name, _) in members {
+            let known = TYPED.iter().find(|it| it.1 == name);
+            let is_enforced = match known {
+                Some((kind, _, is_enforced)) => {
+                    // A keyword for another type says nothing about this value.
+                    let has_type = types.iter().any(|it| it == kind || (*it == "integer" && *kind == "number"));
+                    (*is_enforced && has_type) || (!has_type && !types.is_empty())
+                }
+                None => name == "type" || ANNOTATIONS.contains(&name.as_str()),
+            };
+            if !is_enforced {
+                self.note(path, name);
+            }
+        }
+        let mut rules = Vec::new();
+        for kind in types {
+            rules.push(match kind {
+                "object" => self.object(schema, path)?,
+                "array" => self.array(schema, path)?,
+                "string" => self.string(schema, path)?,
+                "number" => self.builtin("number"),
+                "integer" => self.builtin("integer"),
+                "boolean" => self.builtin("boolean"),
+                _ => self.builtin("null"),
+            });
+        }
+        match rules.len() {
+            0 => Ok(self.builtin("value")),
+            1 => Ok(rules.remove(0)),
+            _ => Ok(self.add(&rules.join(" | "))),
+        }
+    }
+
+    /// The types that a schema allows, or none if it allows all of them. A
+    /// schema without a type is taken for an object or a list if it says
+    /// something about its members.
+    fn types(&self, schema: &'a Json, path: &str) -> Result<Vec<&'a str>, String> {
+        let names: Vec<Option<&'a str>> = match schema.get("type") {
+            Some(Json::List(items)) => items.iter().map(|it| it.as_text()).collect(),
+            Some(kind) => vec![kind.as_text()],
+            None => {
+                let has = |names: &[&str]| names.iter().any(|it| schema.get(it).is_some());
+                if schema.get("enum").is_some() || schema.get("const").is_some() {
+                    return Ok(Vec::new());
+                } else if has(&["properties", "required", "additionalProperties"]) {
+                    return Ok(vec!["object"]);
+                } else if has(&["items", "minItems", "maxItems"]) {
+                    return Ok(vec!["array"]);
+                }
+                return Ok(Vec::new());
+            }
+        };
+        let mut types: Vec<&'a str> = Vec::new();
+        for name in names {
+            match name {
+                Some(name) if TYPES.contains(&name) => {
+                    if !types.contains(&name) {
+                        types.push(name);
+                    }
+                }
+                _ => return fail(path, "an unknown type"),
+            }
+        }
+        if types.is_empty() {
+            return fail(path, "no type is allowed");
+        }
+        // Each integer is a number too.
+        if types.contains(&"number") {
+            types.retain(|it| *it != "integer");
+        }
+        Ok(types)
+    }
+
+    /// A count such as `minItems`. One that is too large is None, and noted.
+    fn count(&mut self, schema: &'a Json, keyword: &str, path: &str) -> Result<Option<usize>, String> {
+        let Some(value) = schema.get(keyword) else {
+            return Ok(None);
+        };
+        let Json::Number(text) = value else {
+            return fail(path, &format!("`{keyword}` has to be a number"));
+        };
+        if text.is_empty() || !text.bytes().all(|it| it.is_ascii_digit()) {
+            return fail(path, &format!("`{keyword}` has to be a whole number"));
+        }
+        match text.parse::<usize>() {
+            Ok(count) if count <= MAX_COUNT => Ok(Some(count)),
+            _ => {
+                self.note(path, keyword);
+                Ok(None)
+            }
+        }
+    }
+
+    fn limits(&mut self, schema: &'a Json, low: &str, high: &str, path: &str) -> Result<(usize, Option<usize>), String> {
+        let least = self.count(schema, low, path)?.unwrap_or(0);
+        let most = self.count(schema, high, path)?;
+        if most.is_some_and(|most| most < least) {
+            return fail(path, &format!("`{high}` is less than `{low}`"));
+        }
+        Ok((least, most))
+    }
+
+    fn string(&mut self, schema: &'a Json, path: &str) -> Result<String, String> {
+        let (least, most) = self.limits(schema, "minLength", "maxLength", path)?;
+        let string = self.builtin("string");
+        if least == 0 && most.is_none() {
+            return Ok(string);
+        }
+        let most = most.map(|it| it.to_string()).unwrap_or_default();
+        Ok(self.add(&format!(r#""\"" char{{{least},{most}}} "\"""#)))
+    }
+
+    fn array(&mut self, schema: &'a Json, path: &str) -> Result<String, String> {
+        let (least, most) = self.limits(schema, "minItems", "maxItems", path)?;
+        if most == Some(0) || schema.get("items") == Some(&Json::Bool(false)) {
+            if least > 0 {
+                return fail(path, "no value is valid");
+            }
+            self.builtin("ws");
+            return Ok(self.add(r#""[" ws "]""#));
+        }
+        let item = match schema.get("items") {
+            Some(items) => self.schema(items, &format!("{path}/items"))?,
+            None => self.builtin("value"),
+        };
+        self.builtin("ws");
+        let rest_least = least.saturating_sub(1);
+        let rest_most = most.map(|it| (it - 1).to_string()).unwrap_or_default();
+        let items = format!(r#"{item} ("," ws {item}){{{rest_least},{rest_most}}} ws"#);
+        if least == 0 {
+            return Ok(self.add(&format!(r#""[" ws ({items})? "]""#)));
+        }
+        Ok(self.add(&format!(r#""[" ws {items} "]""#)))
+    }
+
+    fn object(&mut self, schema: &'a Json, path: &str) -> Result<String, String> {
+        let declared: &'a [(String, Json)] = match schema.get("properties") {
+            None => &[],
+            Some(Json::Object(members)) => members.as_slice(),
+            Some(_) => return fail(path, "`properties` has to be an object"),
+        };
+        let mut required: BTreeSet<&str> = BTreeSet::new();
+        if let Some(names) = schema.get("required") {
+            let Some(names) = names.as_list() else {
+                return fail(path, "`required` has to be a list");
+            };
+            for name in names {
+                let Some(name) = name.as_text() else {
+                    return fail(path, "`required` has to be a list of names");
+                };
+                required.insert(name);
+            }
+        }
+        let additional = schema.get("additionalProperties");
+        // The rule for the values of other properties, if they are allowed.
+        let extra = match additional {
+            Some(Json::Bool(false)) => None,
+            Some(schema) => Some(self.schema(schema, &format!("{path}/additionalProperties"))?),
+            None if schema.get("properties").is_none() => Some(self.builtin("value")),
+            None => None,
+        };
+        // Each property's name, the rule for its value and whether it is required.
+        let mut properties: Vec<(&str, String, bool)> = Vec::new();
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for (name, value) in declared {
+            if !names.insert(name.as_str()) {
+                return fail(path, &format!("the property `{name}` is declared twice"));
+            }
+            let is_required = required.contains(name.as_str());
+            if *value == Json::Bool(false) && !is_required {
+                continue;
+            }
+            let rule = self.schema(value, &format!("{path}/properties/{name}"))?;
+            properties.push((name.as_str(), rule, is_required));
+        }
+        for name in &required {
+            if names.insert(*name) {
+                let rule = match (&extra, additional) {
+                    (Some(rule), _) => rule.clone(),
+                    (None, None) => self.builtin("value"),
+                    (None, Some(_)) => return fail(path, &format!("the required property `{name}` isn't allowed")),
+                };
+                properties.push((*name, rule, true));
+            }
+        }
+        self.builtin("ws");
+        self.builtin("string");
+        if properties.is_empty() && names.is_empty() && extra.as_deref() == Some("value") {
+            return Ok(self.builtin("object"));
+        }
+
+        // From the last property to the first: `first` is what may follow the
+        // opening brace, and `rest` what may follow another property.
+        let mut first = String::from(r#""""#);
+        let mut rest = String::from("ws");
+        if let Some(value) = extra {
+            let key = self.other_name(&names);
+            let pair = self.add(&format!(r#"{key} ":" ws {value}"#));
+            rest = self.add(&format!(r#"("," ws {pair})* ws"#));
+            first = self.add(&format!("({pair} {rest})?"));
+        }
+        for (name, value, is_required) in properties.iter().rev() {
+            let key = literal(&format!("{}:", Json::text(name).compact()));
+            let pair = format!("{key} ws {value}");
+            if *is_required {
+                first = self.add(&format!("{pair} {rest}"));
+                rest = self.add(&format!(r#""," ws {pair} {rest}"#));
+            } else {
+                first = self.add(&format!("{pair} {rest} | {first}"));
+                rest = self.add(&format!(r#"("," ws {pair})? {rest}"#));
+            }
+        }
+        Ok(self.add(&format!(r#""{{" ws {first} "}}""#)))
+    }
+
+    /// A rule for a string that is none of these names. Up to the character
+    /// that sets it apart from all of them it has no escapes, which could spell
+    /// one of the names in another way.
+    fn other_name(&mut self, names: &BTreeSet<&str>) -> String {
+        if names.is_empty() {
+            return self.builtin("string");
+        }
+        let mut nodes = vec![TrieNode::default()];
+        for name in names {
+            let mut at = 0usize;
+            for c in name.chars() {
+                let new = nodes.len();
+                let next = *nodes[at].next.entry(c).or_insert(new);
+                if next == new {
+                    nodes.push(TrieNode::default());
+                }
+                at = next;
+            }
+            nodes[at].is_name = true;
+        }
+        let rules: Vec<String> = nodes.iter().map(|_| self.name()).collect();
+        for (node, rule) in nodes.iter().zip(rules.iter()) {
+            let mut others = String::new();
+            let mut options = Vec::new();
+            for (c, next) in &node.next {
+                escaped(*c, &mut others);
+                let text = Json::Text(String::from(*c)).compact();
+                options.push(format!("{} {}", literal(&text[1..text.len() - 1]), rules[*next]));
+            }
+            options.push(format!(r#"[^"\\\x00-\x1F{others}] char* "\"""#));
+            if !node.is_name {
+                options.push(String::from(r#""\"""#));
+            }
+            self.define(rule, &options.join(" | "));
+        }
+        self.add(&format!(r#""\"" {}"#, rules[0]))
+    }
+}

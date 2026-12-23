@@ -1,0 +1,128 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.format.types use
+    DraftDense, DraftHybrid, GgufHeader, TargetDense, TargetHybrid, TensorRange, W4A8Header, W4A8Kind
+
+-- ---------------------------------------------------------------------------
+-- Bytes and words
+-- ---------------------------------------------------------------------------
+
+-- The byte at index i. Past the end it reads as 0, which no contract below
+-- lets happen: each one asks for the bytes that it reads.
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte xs i = get_or xs i 0
+
+-- Words from bytes, least significant first.
+abbrev pub le16 : ℕ → ℕ → ℕ
+le16 b0 b1 = b0 + b1 * 256
+
+abbrev pub le32 : ℕ → ℕ → ℕ → ℕ → ℕ
+le32 b0 b1 b2 b3 = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+-- Two 32-bit halves, least significant first.
+abbrev pub le64 : ℕ → ℕ → ℕ
+le64 lo hi = lo + hi * 4294967296
+
+-- The little-endian word that starts at index i.
+abbrev pub le_u16 : List ℕ → ℕ → ℕ
+le_u16 xs i = le16 (byte xs i) (byte xs (i + 1))
+
+abbrev pub le_u32 : List ℕ → ℕ → ℕ
+le_u32 xs i = le32 (byte xs i) (byte xs (i + 1)) (byte xs (i + 2)) (byte xs (i + 3))
+
+abbrev pub le_u64 : List ℕ → ℕ → ℕ
+le_u64 xs i = le64 (le_u32 xs i) (le_u32 xs (i + 4))
+
+-- ---------------------------------------------------------------------------
+-- Spans
+-- ---------------------------------------------------------------------------
+
+-- Whether len bytes, off bytes after base, end within limit. These are sums
+-- of ℕ, which can't wrap around: that the code decides the same thing with
+-- 64-bit words is what its proof shows.
+abbrev pub span_fits : ℕ → ℕ → ℕ → ℕ → Bool
+span_fits base off len limit = leb (base + off + len) limit
+
+-- val rounded up to a multiple of align, if that fits a u64.
+abbrev pub align_up_spec : ℕ → ℕ → Option ℕ
+align_up_spec val align =
+  let rem = val % align in
+  cond (eqb align 0) None
+    (cond (eqb rem 0) (Some val)
+      (cond (leb (val + (align - rem)) 18446744073709551615) (Some (val + (align - rem))) None))
+
+-- ---------------------------------------------------------------------------
+-- GGUF v3
+-- ---------------------------------------------------------------------------
+
+-- 24 bytes: the magic, version 3, the tensor count, the count of key-value
+-- pairs. The magic is the bytes 0x47 0x47 0x55 0x46 ("GGUF"), which as one
+-- little-endian word is 1179993927. The lemma gguf-magic-bytes of proofs/
+-- shows that the word says exactly that of the four bytes.
+abbrev pub parse_gguf_spec : List ℕ → Option GgufHeader
+parse_gguf_spec xs =
+  let header : GgufHeader = record {
+    version = le_u32 xs 4;
+    tensor_count = le_u64 xs 8;
+    kv_count = le_u64 xs 16;
+  } in
+  cond (leb 24 (length xs) && eqb (le_u32 xs 0) 1179993927 && eqb (le_u32 xs 4) 3)
+    (Some header) None
+
+-- A string at off: a u64 count, then that many bytes. The pair is where the
+-- bytes start and where they stop.
+abbrev pub gguf_string_bounds : List ℕ → ℕ → Option (ℕ × ℕ)
+gguf_string_bounds xs off =
+  let count = le_u64 xs off in
+  cond (leb (off + 8) (length xs) && leb (off + 8 + count) (length xs))
+    (Some (off + 8, off + 8 + count)) None
+
+-- A tensor's range, from the start of the file.
+abbrev pub tensor_range_spec : ℕ → ℕ → ℕ → ℕ → Option TensorRange
+tensor_range_spec base off len limit =
+  let range : TensorRange = record { offset = base + off; nbytes = len } in
+  cond (span_fits base off len limit) (Some range) None
+
+-- ---------------------------------------------------------------------------
+-- The compact W4A8 container
+-- ---------------------------------------------------------------------------
+
+-- The four magics, each the eight ASCII bytes of its name as one
+-- little-endian word.
+abbrev pub is_w4a8_magic : ℕ → Bool
+is_w4a8_magic magic =
+  eqb magic 3544385907933662279 || eqb magic 3616443501971590215
+  || eqb magic 3544407898166217799 || eqb magic 3616465492204145735
+
+-- The kind that a magic names. What is_w4a8_magic refuses never gets here.
+abbrev pub w4a8_kind : ℕ → W4A8Kind
+w4a8_kind magic =
+  cond (eqb magic 3544385907933662279) TargetHybrid
+    (cond (eqb magic 3616443501971590215) TargetDense
+      (cond (eqb magic 3544407898166217799) DraftHybrid DraftDense))
+
+-- A table of contents of json bytes is allowed if it is not empty, at most
+-- 2 MiB (2097152 bytes), and inside the file after the 16 bytes before it.
+abbrev pub w4a8_toc_fits : ℕ → ℕ → Bool
+w4a8_toc_fits json file = ltb 0 json && leb json 2097152 && leb (16 + json) file
+
+-- 16 bytes: a magic, then the length of the table of contents.
+abbrev pub parse_w4a8_spec : List ℕ → ℕ → Option W4A8Header
+parse_w4a8_spec xs file =
+  let magic = le_u64 xs 0 in
+  let json = le_u64 xs 8 in
+  let header : W4A8Header = record {
+    kind = w4a8_kind magic;
+    json_len = json;
+    data_offset = 16 + json;
+  } in
+  cond (leb 16 (length xs) && is_w4a8_magic magic && w4a8_toc_fits json file)
+    (Some header) None

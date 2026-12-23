@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same
+from Rattle.core.specs.Lemmas.Lists use at_replicate
+from Rattle.moe_cache.crate.needs use
+    cache-impl-ExpertCache-allocate_or_evict-invariant_of-self-2-goal, router-route_topk-pick-preserved-goal
+from Rattle.moe_cache.specs use all_distinct, no_page_twice, pages_exist, picked
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, false, length, ltb, min, refl, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, lengths, replicate, set
+from native.Nat use mul-le-mul_right
+from std.Path use ap, sym, ◌∙◌
+
+-- A whole slot of the table is inside it. A product of two variables is one
+-- unknown to a linear tactic, so this is proved once and given as a rule.
+pub slot-bound : (slot slots width : ℕ) → slot < slots → slot * width + width ≤ slots * width
+slot-bound slot slots width inside =
+    let next : slot + 1 ≤ slots = omega in
+    let step : (slot + 1) * width ≤ slots * width = mul-le-mul_right width next in
+    grind (step)
+
+-- Every slot of a new cache is free.
+pub all-free : (slots pages i p : ℕ) → get_elem? (replicate slots pages) i ≡ Some p → p ≡ pages
+all-free slots pages i p found =
+    let below : i < slots = omega (at_bound (replicate slots pages) i found, lengths) in
+    grind (at_replicate slots i pages below, found)
+
+pub free-exist : (slots pages : ℕ) → pages_exist pages (replicate slots pages)
+free-exist slots pages i p found = omega (all-free slots pages i p found)
+
+pub free-once : (slots pages : ℕ) → no_page_twice pages (replicate slots pages)
+free-once slots pages i j p real a b = absurd (omega (all-free slots pages i p a, real))
+
+-- Giving a slot to a page that is in none keeps both invariants.
+pub placed-exist : (pages : ℕ) (resident : List ℕ) (slot page : ℕ) →
+    pages_exist pages resident → page < pages → pages_exist pages (set resident slot page)
+placed-exist pages resident slot page old real i p found =
+    grind (at_set resident slot i page found, old i p, real)
+
+pub placed-once : (pages : ℕ) (resident : List ℕ) (slot page : ℕ) →
+    no_page_twice pages resident → ((i : ℕ) → get_elem? resident i ≢ Some page) →
+    no_page_twice pages (set resident slot page)
+placed-once pages resident slot page old absent i j p real a b =
+    grind (at_set resident slot i page a, at_set resident slot j page b, old i j p real, absent i, absent j)
+
+-- One more pick keeps what the routing loop knows of the earlier ones.
+pub picked-more : (n count : ℕ) (experts : List ℕ) (used : List Bool) (best : ℕ) →
+    picked n count experts used → best < n → n ≤ length used →
+    picked n (count + 1) (set experts count best) (set used best true)
+picked-more n count experts used best old below wide i e early found =
+    let mark = at_set_same used best true (omega (below, wide)) in
+    grind (at_set experts count i best found, old i e, mark, at_set_other used best e true, below, early)
+
+pub distinct-more : (n count : ℕ) (experts : List ℕ) (used : List Bool) (best : ℕ) →
+    picked n count experts used → get_elem? used best ≡ Some false →
+    all_distinct count experts → all_distinct (count + 1) (set experts count best)
+distinct-more n count experts used best marked fresh old i j e before early a b =
+    grind (at_set experts count i best a, at_set experts count j best b, old i j e before,
+           marked i e, fresh, before, early)
+
+-- The page of a miss is in no slot, so it can have the victim's.
+pub cache-impl-ExpertCache-allocate_or_evict-invariant_of-self-2 {𝓁} :
+    cache-impl-ExpertCache-allocate_or_evict-invariant_of-self-2-goal {𝓁}
+cache-impl-ExpertCache-allocate_or_evict-invariant_of-self-2 known =
+    let held = known.args.self.old in
+    let holds = known.ranges.self-invariant in
+    let slot = known.oldest-slot.result in
+    let page = known.args.page in
+    let absent : (i : ℕ) → get_elem? held.resident i ≢ Some page =
+        λ i found. known.find-found.ensures.miss grind i grind in
+    let exist = placed-exist held.host_slots held.resident slot page holds.pages grind in
+    let once = placed-once held.host_slots held.resident slot page holds.unique absent in
+    record { sized = grind lengths; pages = λ i p found. grind (exist i p);
+             unique = λ i j p real a b. grind (once i j p real); fits = holds.fits; }
+
+pub router-route_topk-pick-preserved {𝓁} : router-route_topk-pick-preserved-goal {𝓁}
+router-route_topk-pick-preserved known =
+    let old = known.pick.invariant in
+    let n = length known.args.logits.now in
+    let best = known.best_unused-best.result in
+    let more = picked-more n known.pick.count known.pick.experts known.pick.used best old.8 grind grind in
+    let apart = distinct-more n known.pick.count known.pick.experts known.pick.used best old.8 grind old.9 in
+    (grind, grind, grind, grind, grind, grind lengths, grind lengths, grind,
+     (λ i e early found. more i e grind found),
+     (λ i j e before early a b. apart i j e before grind a b))
+
+pub ruleset default_tactic = (auto, with_lists, slot-bound, lengths, at_bound, at_set_same, free-exist, free-once)

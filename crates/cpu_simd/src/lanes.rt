@@ -1,0 +1,86 @@
+use core::simd::prelude::*;
+
+/// Products of neighbours, summed in pairs. This is one `vpmaddwd`.
+#[inline(always)]
+#[total]
+pub(crate) fn pairs(a: i16x16, b: i16x16) -> i32x8 {
+    let p = a.cast::<i32>() * b.cast::<i32>();
+    simd_swizzle!(p, [0, 2, 4, 6, 8, 10, 12, 14]) + simd_swizzle!(p, [1, 3, 5, 7, 9, 11, 13, 15])
+}
+
+#[inline(always)]
+#[total]
+pub(crate) fn signed(x: &[i8], at: usize) -> i16x16
+    requires { at + 16 ≤ length x.now }
+{
+    i8x16::from_slice(&x[at..at + 16]).cast::<i16>()
+}
+
+#[inline(always)]
+#[total]
+pub(crate) fn bytes(b: &[u8], at: usize) -> u8x16
+    requires { at + 16 ≤ length b.now }
+{
+    u8x16::from_slice(&b[at..at + 16])
+}
+
+/// The half-precision number at `at`, through the caller's table.
+#[inline(always)]
+#[total]
+pub(crate) fn half(b: &[u8], at: usize, lut: &[f32]) -> f32
+    requires { at + 2 ≤ length b.now × length lut.now ≡ 65536 }
+{
+    lut[u16::from_le_bytes([b[at], b[at + 1]]) as usize]
+}
+
+/// The lanes as floats, exact from -2^22 up to 2^22 - 1. A cast would go one lane at a time.
+///
+/// Adding the bits of 1.5 * 2^23 puts the integer into that float's fraction.
+#[inline(always)]
+#[total]
+pub(crate) fn small_floats(n: i32x8) -> f32x8 {
+    let b = (n + i32x8::splat(0x4B40_0000)).cast_unsigned().to_array();
+    let biased = f32x8::from_array([
+        f32::from_bits(b[0]),
+        f32::from_bits(b[1]),
+        f32::from_bits(b[2]),
+        f32::from_bits(b[3]),
+        f32::from_bits(b[4]),
+        f32::from_bits(b[5]),
+        f32::from_bits(b[6]),
+        f32::from_bits(b[7]),
+    ]);
+    biased - f32x8::splat(12582912.0)
+}
+
+#[inline(always)]
+#[total]
+fn fold_two(a: f32x8, b: f32x8) -> f32x8 {
+    simd_swizzle!(a, b, [0, 1, 8, 9, 4, 5, 12, 13]) + simd_swizzle!(a, b, [2, 3, 10, 11, 6, 7, 14, 15])
+}
+
+/// Each row's sum over the low four lanes, then each row's sum over the high four.
+#[inline(always)]
+#[total]
+pub(crate) fn fold_four(rows: [f32x8; 4]) -> f32x8 {
+    let ab = fold_two(rows[0], rows[1]);
+    let cd = fold_two(rows[2], rows[3]);
+    simd_swizzle!(ab, cd, [0, 2, 8, 10, 4, 6, 12, 14]) + simd_swizzle!(ab, cd, [1, 3, 9, 11, 5, 7, 13, 15])
+}
+
+/// Four row sums.
+#[inline(always)]
+#[total]
+pub(crate) fn sums_four(rows: [f32x8; 4]) -> f32x4 {
+    let t = fold_four(rows);
+    simd_swizzle!(t, [0, 1, 2, 3]) + simd_swizzle!(t, [4, 5, 6, 7])
+}
+
+/// Eight row sums.
+#[inline(always)]
+#[total]
+pub(crate) fn sums_eight(low: [f32x8; 4], high: [f32x8; 4]) -> f32x8 {
+    let a = fold_four(low);
+    let b = fold_four(high);
+    simd_swizzle!(a, b, [0, 1, 2, 3, 8, 9, 10, 11]) + simd_swizzle!(a, b, [4, 5, 6, 7, 12, 13, 14, 15])
+}

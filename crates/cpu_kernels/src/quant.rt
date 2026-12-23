@@ -1,0 +1,463 @@
+//! Packed little-endian GGUF rows. Each block is byte aligned.
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+use cpu_simd::{dot_q4_0_q8_0_fast, dot_q4_k_q8_k_fast, dot_q8_0_q8_0_fast, gemv_q8_0_fast};
+use cpu_simd::wide::Packed;
+use ggml_quants::{QuantKind, quant_kind_of_id, quant_row_bytes};
+use std::thread;
+use crate::simd_ops::{count_f32, div, mul};
+
+pub type Q8_0 = [u8; 34];
+pub type Q4_0 = [u8; 18];
+pub type Q4_K = [u8; 144];
+
+/// A tensor format of GGML. Rows of any of them can be weights of a `CpuModel`.
+///
+/// Q8_0, Q4_0 and Q4_K have integer kernels. Rows of the others are read as floats.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuantType {
+    Q8_0,
+    Q4_0,
+    Q4_K,
+    F32,
+    F16,
+    BF16,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q2_K,
+    Q3_K,
+    Q5_K,
+    Q6_K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ3_S,
+    IQ4_NL,
+    IQ4_XS,
+    MXFP4,
+}
+
+impl QuantType {
+    pub const ALL: [QuantType; 20] = [
+        Self::F32, Self::F16, Self::BF16, Self::Q4_0, Self::Q4_1, Self::Q5_0, Self::Q5_1, Self::Q8_0, Self::Q2_K,
+        Self::Q3_K, Self::Q4_K, Self::Q5_K, Self::Q6_K, Self::IQ2_XXS, Self::IQ2_XS, Self::IQ3_XXS, Self::IQ3_S,
+        Self::IQ4_NL, Self::IQ4_XS, Self::MXFP4,
+    ];
+
+    /// The format's name in `ggml_quants`.
+    pub fn kind(self) -> QuantKind {
+        match self {
+            Self::Q8_0 => QuantKind::Q8_0,
+            Self::Q4_0 => QuantKind::Q4_0,
+            Self::Q4_K => QuantKind::Q4_K,
+            Self::F32 => QuantKind::F32,
+            Self::F16 => QuantKind::F16,
+            Self::BF16 => QuantKind::BF16,
+            Self::Q4_1 => QuantKind::Q4_1,
+            Self::Q5_0 => QuantKind::Q5_0,
+            Self::Q5_1 => QuantKind::Q5_1,
+            Self::Q2_K => QuantKind::Q2_K,
+            Self::Q3_K => QuantKind::Q3_K,
+            Self::Q5_K => QuantKind::Q5_K,
+            Self::Q6_K => QuantKind::Q6_K,
+            Self::IQ2_XXS => QuantKind::IQ2_XXS,
+            Self::IQ2_XS => QuantKind::IQ2_XS,
+            Self::IQ3_XXS => QuantKind::IQ3_XXS,
+            Self::IQ3_S => QuantKind::IQ3_S,
+            Self::IQ4_NL => QuantKind::IQ4_NL,
+            Self::IQ4_XS => QuantKind::IQ4_XS,
+            Self::MXFP4 => QuantKind::MXFP4,
+        }
+    }
+
+    /// The format with this number in upstream's `ggml_type`, as GGUF files have it.
+    pub fn from_ggml(id: u32) -> Option<QuantType> {
+        let kind = quant_kind_of_id(id)?;
+        for it in Self::ALL {
+            if it.kind() == kind {
+                return Some(it);
+            }
+        }
+        None
+    }
+
+    /// The bytes of a row, which has to be whole blocks.
+    pub fn row_bytes(self, cols: usize) -> usize {
+        assert!(cols > 0);
+        quant_row_bytes(self.kind(), cols).unwrap()
+    }
+
+    // The integer kernels that read the format, if there are any.
+    pub(crate) fn packed(self) -> Option<Packed> {
+        match self {
+            Self::Q8_0 => Some(Packed::Q8_0),
+            Self::Q4_0 => Some(Packed::Q4_0),
+            Self::Q4_K => Some(Packed::Q4_K),
+            Self::Q6_K => Some(Packed::Q6_K),
+            _ => None,
+        }
+    }
+}
+
+ghost { from Rattle.core.specs.Numbers.Bits use to_f32 };
+
+// Rebase the exponent and move the fraction without touching its quiet bit.
+// For a subnormal the leading one at bit k represents 2^(k-24).
+#[total]
+pub fn f16_to_f32(bits: u16) -> f32
+    ensures { result ≡ to_f32 (specs.widen bits) }
+{
+    let word = bits as u32;
+    let sign = (word / 32768) * 2147483648;
+    let exponent = word / 1024 % 32;
+    let fraction = word % 1024;
+    if exponent == 0 {
+        if fraction == 0 {
+            return f32::from_bits(sign);
+        }
+        let k = 31u32.saturating_sub(fraction.leading_zeros()).min(9);
+        let mantissa = (fraction << (23 - k)) % 8388608;
+        return f32::from_bits(sign + (103 + k) * 8388608 + mantissa);
+    }
+    let biased = if exponent == 31 { 255 } else { exponent + 112 };
+    f32::from_bits(sign + biased * 8388608 + fraction * 8192)
+}
+
+pub fn build_f16_lut() -> Vec<f32>
+    ensures { length result ≡ 65536 }
+{
+    let mut table = Vec::with_capacity(65536);
+    for i in 0usize..65536 {
+        table.push(f16_to_f32(i as u16));
+    }
+    table
+}
+
+#[inline(always)]
+fn half(b: &[u8], offset: usize, lut: &[f32]) -> f32
+    requires { offset + 2 ≤ length b.now × length lut.now ≡ 65536 }
+{
+    let index = u16::from_le_bytes([b[offset], b[offset + 1]]) as usize;
+    lut[index]
+}
+
+#[inline(always)]
+#[total]
+fn product(a: i8, b: i8) -> i32
+    ensures { result ≡ a *ℤ b × specs.fits_sum 1 result }
+{
+    (a as i32) * (b as i32)
+}
+
+// Exact integer reference. In plain Rattle these two indices create proof
+// obligations, with no dynamic range test on either load.
+#[total]
+pub fn dot_i8_32(a: &[i8], b: &[i8]) -> i32
+    requires { length a.now ≡ 32 × length b.now ≡ 32 }
+    ensures { result ≡ specs.prefix a.now b.now 32 × specs.fits_sum 32 result }
+{
+    let mut sum = 0i32;
+    let mut i = 0usize;
+    while i < 32 {
+        sum += product(a[i], b[i]);
+        i += 1;
+    }
+    sum
+}
+
+pub fn quantize_f32_to_q8_0(x: &[f32], out_q: &mut [i8], out_scales: &mut [f32]) {
+    assert!(x.len() % 32 == 0 && out_q.len() == x.len() && out_scales.len() == x.len() / 32);
+    for ((input, bytes), scale) in x.chunks_exact(32).zip(out_q.chunks_exact_mut(32)).zip(out_scales) {
+        quantize_block(input, bytes, scale);
+    }
+}
+
+#[inline(always)]
+fn quantize_block(input: &[f32], bytes: &mut [i8], scale: &mut f32) {
+    let mut lanes = f32x8::splat(0.0);
+    for values in input.chunks_exact(8) {
+        lanes = lanes.simd_max(f32x8::from_slice(values).abs());
+    }
+    let mut peak = 0.0f32;
+    for v in lanes.to_array() {
+        peak = peak.max(v);
+    }
+    let d = div(peak, 127.0);
+    *scale = d;
+    if d == 0.0 {
+        bytes.fill(0);
+    } else {
+        for (values, dst) in input.chunks_exact(8).zip(bytes.chunks_exact_mut(8)) {
+            let q = (f32x8::from_slice(values) / f32x8::splat(d)).round();
+            q.simd_min(f32x8::splat(127.0)).simd_max(f32x8::splat(-127.0))
+                .cast::<i8>().copy_to_slice(dst);
+        }
+    }
+}
+
+// Keep the float block as well for mixed Q4_K and F32 projections.
+#[cfg(test)]
+pub(crate) fn norm_q8(out: &mut [f32], x: &[f32], w: &[f32], eps: f32, q: &mut [i8], d: &mut [f32]) {
+    assert!(x.len() > 0 && x.len() % 32 == 0 && out.len() == x.len() && w.len() == x.len());
+    assert!(q.len() == x.len() && d.len() == x.len() / 32);
+    let mean = div(crate::simd_ops::dot(x, x), count_f32(x.len()));
+    let inv = f32x8::splat(div(1.0, mean.mul_add(1.0, eps).sqrt()));
+    let floats = out.chunks_exact_mut(32).zip(x.chunks_exact(32).zip(w.chunks_exact(32)));
+    for ((block, (a, b)), (bytes, scale)) in floats.zip(q.chunks_exact_mut(32).zip(d)) {
+        for (dst, (a, b)) in block.chunks_exact_mut(8).zip(a.chunks_exact(8).zip(b.chunks_exact(8))) {
+            let y = f32x8::from_slice(a) * inv * f32x8::from_slice(b);
+            y.copy_to_slice(dst);
+        }
+        quantize_block(block, bytes, scale);
+    }
+}
+
+#[inline(always)]
+fn halves(block: &[u8]) -> (i16x16, i16x16)
+    requires { length block.now ≡ 34 ⊎ length block.now ≡ 18 }
+{
+    let first = u8x16::from_slice(&block[2..18]);
+    if block.len() == 34 {
+        let last = u8x16::from_slice(&block[18..34]);
+        return (first.cast::<i8>().cast::<i16>(), last.cast::<i8>().cast::<i16>());
+    }
+    let bias = i16x16::splat(8);
+    let low = (first & u8x16::splat(15)).cast::<i16>() - bias;
+    let high = (first >> u8x16::splat(4)).cast::<i16>() - bias;
+    (low, high)
+}
+
+/// A Q8_0 row times Q8_0 activations. It panics if the sizes disagree.
+pub fn dot_q8_0_q8_0(row: &[u8], x: &[i8], scales: &[f32], lut: &[f32]) -> f32 {
+    assert!(lut.len() == 65536 && row.len() % 34 == 0 && row.len() / 34 == scales.len());
+    assert!(x.len() % 32 == 0 && x.len() / 32 == scales.len());
+    dot_q8_0_q8_0_fast(row, x, scales, lut)
+}
+
+/// A Q4_0 row times Q8_0 activations. It panics if the sizes disagree.
+pub fn dot_q4_0_q8_0(row: &[u8], x: &[i8], scales: &[f32], lut: &[f32]) -> f32 {
+    assert!(lut.len() == 65536 && row.len() % 18 == 0 && row.len() / 18 == scales.len());
+    assert!(x.len() % 32 == 0 && x.len() / 32 == scales.len());
+    dot_q4_0_q8_0_fast(row, x, scales, lut)
+}
+
+/// A Q4_K row times activations from `cpu_simd::quantize_row_q8_k`: for each 256 of them, one
+/// scale and 16 sums. It panics if the sizes disagree.
+pub fn dot_q4_k_q8_k(row: &[u8], x: &[i8], scales: &[f32], sums: &[i16], lut: &[f32]) -> f32 {
+    assert!(lut.len() == 65536 && row.len() % 144 == 0 && row.len() / 144 == scales.len());
+    assert!(x.len() % 256 == 0 && x.len() / 256 == scales.len());
+    assert!(sums.len() % 16 == 0 && sums.len() / 16 == scales.len());
+    dot_q4_k_q8_k_fast(row, x, scales, sums, lut)
+}
+
+// Each pair of groups shares 32 bytes. Groups 4..7 get their high two
+// scale/min bits from the first eight bytes of the scale table.
+#[inline(always)]
+fn k_params(b: &[u8], g: usize) -> (u8, u8)
+    requires { length b.now ≡ 144 × g < 8 }
+{
+    if g < 4 {
+        return (b[4 + g] & 63, b[8 + g] & 63);
+    }
+    let both = b[8 + g];
+    ((both & 15) | ((b[g] >> 6) << 4), (both >> 4) | ((b[4 + g] >> 6) << 4))
+}
+
+#[inline(always)]
+fn k_group(b: &[u8], g: usize, d: f32, dm: f32) -> (f32, f32)
+    requires { length b.now ≡ 144 × g < 8 }
+{
+    let (s, m) = k_params(b, g);
+    (mul(d, s as f32), mul(dm, m as f32))
+}
+
+#[inline(always)]
+fn k_lanes(b: &[u8], g: usize, j: usize, scale: f32, minimum: f32) -> f32x8
+    requires { length b.now ≡ 144 × g < 8 × j ≤ 24 }
+{
+    prove! { specs.k_byte g (j + 7) < 144 };
+    let start = 16 + (g / 2) * 32 + j;
+    let bytes = u8x8::from_slice(&b[start..start + 8]);
+    let q = if g % 2 == 0 { bytes & u8x8::splat(15) } else { bytes >> u8x8::splat(4) };
+    q.cast::<f32>().mul_add(f32x8::splat(scale), -f32x8::splat(minimum))
+}
+
+pub fn dot_q4_k_f32(row: &[u8], x: &[f32], lut: &[f32]) -> f32 {
+    assert!(lut.len() == 65536 && row.len() % 144 == 0 && x.len() % 256 == 0);
+    assert!(row.len() / 144 == x.len() / 256);
+    let mut acc = Simd::<f32, 8>::splat(0.0);
+    for i in 0..row.len() / 144 {
+        prove! { specs.inside (length row.now) 144 i };
+        let b = &row[i * 144..i * 144 + 144];
+        let a = &x[i * 256..i * 256 + 256];
+        let d = half(b, 0, lut);
+        let dmin = half(b, 2, lut);
+        for g in 0usize..8 {
+            let (scale, minimum) = k_group(b, g, d, dmin);
+            for r in 0usize..4 {
+                let j = r * 8;
+                let w = k_lanes(b, g, j, scale, minimum);
+                acc = w.mul_add(f32x8::from_slice(&a[g * 32 + j..]), acc);
+            }
+        }
+    }
+    acc.reduce_sum()
+}
+
+// Decode only the selected embedding row.
+pub fn dequantize_row(kind: QuantType, row: &[u8], lut: &[f32], out: &mut [f32]) {
+    assert!(lut.len() == 65536 && row.len() == kind.row_bytes(out.len()));
+    let (bytes, lanes) = match kind {
+        QuantType::Q8_0 => (34usize, 32usize),
+        QuantType::Q4_0 => (18usize, 32usize),
+        QuantType::Q4_K => (144usize, 256usize),
+        _ => {
+            assert!(ggml_quants::dequantize_row(kind.kind(), row, out).is_ok());
+            return;
+        }
+    };
+    for (b, dst) in row.chunks_exact(bytes).zip(out.chunks_exact_mut(lanes)) {
+        if b.len() == 144 && dst.len() == 256 {
+            let d = half(b, 0, lut);
+            let dm = half(b, 2, lut);
+            for g in 0usize..8 {
+                let (scale, minimum) = k_group(b, g, d, dm);
+                for r in 0usize..4 {
+                    let w = k_lanes(b, g, 8 * r, scale, minimum);
+                    w.copy_to_slice(&mut dst[32 * g + 8 * r..]);
+                }
+            }
+        } else {
+            assert!((b.len() == 34 || b.len() == 18) && dst.len() == 32);
+            let (lo, hi) = halves(b);
+            let d = f32x16::splat(half(b, 0, lut));
+            (lo.cast::<f32>() * d).copy_to_slice(&mut dst[..16]);
+            (hi.cast::<f32>() * d).copy_to_slice(&mut dst[16..]);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Q8(&'a [i8], &'a [f32]),
+    Q4(&'a [i8], &'a [f32]),
+    K(&'a [f32]),
+}
+
+fn rows_q4(out: &mut [f32], w: &[u8], x: &[i8], d: &[f32], lut: &[f32]) {
+    let stride = QuantType::Q4_0.row_bytes(x.len());
+    assert!(w.len() == stride.checked_mul(out.len()).unwrap());
+    for (y, row) in out.iter_mut().zip(w.chunks_exact(stride)) {
+        *y = dot_q4_0_q8_0(row, x, d, lut);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rows_k(out: &mut [f32], w: &[u8], x: &[i8], d: &[f32], sums: &[i16], lut: &[f32]) {
+    let stride = QuantType::Q4_K.row_bytes(x.len());
+    assert!(w.len() == stride.checked_mul(out.len()).unwrap());
+    for (y, row) in out.iter_mut().zip(w.chunks_exact(stride)) {
+        *y = dot_q4_k_q8_k(row, x, d, sums, lut);
+    }
+}
+
+// The standalone Q4_K calls take float activations as they are. Each eight-lane load feeds four
+// independent accumulators, including the group-specific minimum.
+fn tile_k(rows: [&[u8]; 4], x: &[f32], lut: &[f32]) -> f32x4 {
+    assert!(lut.len() == 65536);
+    let mut sums = [f32x8::splat(0.0); 4];
+    let ab = rows[0].chunks_exact(144).zip(rows[1].chunks_exact(144));
+    let cd = rows[2].chunks_exact(144).zip(rows[3].chunks_exact(144));
+    for (((a, b), (c, e)), input) in ab.zip(cd).zip(x.chunks_exact(256)) {
+        let blocks = [a, b, c, e];
+        let mut d = [0.0f32; 4];
+        let mut dm = [0.0f32; 4];
+        for r in 0usize..4 {
+            d[r] = half(blocks[r], 0, lut);
+            dm[r] = half(blocks[r], 2, lut);
+        }
+        for g in 0usize..8 {
+            let mut params = [(0.0f32, 0.0f32); 4];
+            for r in 0usize..4 {
+                params[r] = k_group(blocks[r], g, d[r], dm[r]);
+            }
+            for lane in 0usize..4 {
+                let j = lane * 8;
+                let a = f32x8::from_slice(&input[g * 32 + j..]);
+                for r in 0usize..4 {
+                    let (s, m) = params[r];
+                    sums[r] = k_lanes(blocks[r], g, j, s, m).mul_add(a, sums[r]);
+                }
+            }
+        }
+    }
+    f32x4::from_array([sums[0].reduce_sum(), sums[1].reduce_sum(),
+                       sums[2].reduce_sum(), sums[3].reduce_sum()])
+}
+
+fn float_rows(out: &mut [f32], matrix: &[u8], stride: usize, x: &[f32], lut: &[f32]) {
+    let count = out.len();
+    assert!(count.checked_mul(stride).unwrap() == matrix.len());
+    let full = count / 4 * 4;
+    if full > 0 {
+        let width = stride.checked_mul(4).unwrap();
+        for (dst, tile) in out.chunks_exact_mut(4).zip(matrix.chunks_exact(width)) {
+            assert!(tile.len() == width);
+            let rows = [&tile[..stride], &tile[stride..2 * stride],
+                        &tile[2 * stride..3 * stride], &tile[3 * stride..]];
+            tile_k(rows, x, lut).copy_to_slice(dst);
+        }
+    }
+    prove! { specs.tail_fits count stride (length matrix.now) };
+    for (value, row) in out[full..].iter_mut().zip(matrix[full * stride..].chunks_exact(stride)) {
+        *value = dot_q4_k_f32(row, x, lut);
+    }
+}
+
+fn run_rows(out: &mut [f32], matrix: &[u8], stride: usize, input: Input<'_>, lut: &[f32]) {
+    match input {
+        Input::Q8(x, d) => gemv_q8_0_fast(out, matrix, x, d, lut),
+        Input::Q4(x, d) => rows_q4(out, matrix, x, d, lut),
+        Input::K(x) => float_rows(out, matrix, stride, x, lut),
+    }
+}
+
+// Standalone calls borrow arbitrary weights. CpuModel owns its weights
+// and uses its persistent pool instead of this scoped fallback.
+fn gemv(out: &mut [f32], matrix: &[u8], stride: usize, input: Input<'_>, lut: &[f32], threads: usize) {
+    assert!(stride > 0 && threads > 0 && out.len().checked_mul(stride).unwrap() == matrix.len());
+    // Budget 2 MiB of packed weights per worker. Keep the caller
+    // busy with one chunk and split the others on 16-float boundaries.
+    let limit = threads.min(16).min(matrix.len() / (2 * 1024 * 1024)).min(out.len() / 16);
+    if limit < 2 {
+        run_rows(out, matrix, stride, input, lut);
+        return;
+    }
+    let rows = out.len().div_ceil(limit).div_ceil(16) * 16;
+    if rows >= out.len() {
+        run_rows(out, matrix, stride, input, lut);
+        return;
+    }
+    let bytes = rows.checked_mul(stride).unwrap();
+    let (first, rest) = out.split_at_mut(rows);
+    let (head, tail) = matrix.split_at(bytes);
+    thread::scope(|scope| {
+        for (dst, src) in rest.chunks_mut(rows).zip(tail.chunks(bytes)) {
+            scope.spawn(move || run_rows(dst, src, stride, input, lut));
+        }
+        run_rows(first, head, stride, input, lut);
+    });
+}
+
+pub fn gemv_q8_0(out: &mut [f32], w: &[u8], x: &[i8], d: &[f32], lut: &[f32], threads: usize) {
+    gemv(out, w, QuantType::Q8_0.row_bytes(x.len()), Input::Q8(x, d), lut, threads);
+}
+
+pub fn gemv_q4_0(out: &mut [f32], w: &[u8], x: &[i8], d: &[f32], lut: &[f32], threads: usize) {
+    gemv(out, w, QuantType::Q4_0.row_bytes(x.len()), Input::Q4(x, d), lut, threads);
+}
+
+pub fn gemv_q4_k(out: &mut [f32], w: &[u8], x: &[f32], lut: &[f32], threads: usize) {
+    gemv(out, w, QuantType::Q4_K.row_bytes(x.len()), Input::K(x), lut, threads);
+}

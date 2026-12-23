@@ -1,0 +1,108 @@
+//! Tekken vocabulary. The first 256 non-control pieces are the byte alphabet.
+//! Remaining IDs are ordered by merge rank. Never decode pieces as UTF-8
+//! separately: one Unicode scalar may cross multiple generated tokens.
+use std::collections::HashMap;
+
+pub struct Vocab {
+    pieces: Vec<Vec<u8>>,
+    ranks: HashMap<Vec<u8>,usize>,
+    first: usize,
+    bos: Option<usize>,
+    pub eos: usize,
+}
+
+impl Vocab {
+    pub fn new(pieces: Vec<Vec<u8>>, first: usize, bos: Option<usize>, eos: usize) -> Result<Self,String> {
+        if pieces.len().saturating_sub(first) < 256 || eos >= pieces.len()
+            || bos.unwrap_or(0) >= pieces.len() { return Err("invalid vocabulary".into()); }
+        let mut ranks = HashMap::new();
+        for (id,piece) in pieces.iter().enumerate().skip(first) {
+            if id-first < 256 && piece.as_slice() != [(id-first) as u8] {
+                return Err("invalid byte alphabet".into());
+            }
+            if piece.is_empty() || ranks.insert(piece.clone(),id).is_some() {
+                return Err("empty or duplicate vocabulary piece".into());
+            }
+        }
+        Ok(Self { pieces,ranks,first,bos,eos })
+    }
+
+    fn merge(&self, bytes: &[u8], out: &mut Vec<usize>) {
+        if let Some(&id) = self.ranks.get(bytes) { out.push(id); return; }
+        let mut spans: Vec<usize> = (0..=bytes.len()).collect();
+        while spans.len() > 2 {
+            let mut best = usize::MAX;
+            let mut cut = 0;
+            for (i,w) in spans.windows(3).enumerate() {
+                if let Some(&rank) = self.ranks.get(&bytes[w[0]..w[2]]) {
+                    if rank < best { best = rank; cut = i+1; }
+                }
+            }
+            if cut == 0 { break; }
+            spans.remove(cut);
+        }
+        for w in spans.windows(2) {
+            let piece = &bytes[w[0]..w[1]];
+            out.push(*self.ranks.get(piece).unwrap_or(&(self.first+piece[0] as usize)));
+        }
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<usize>,String> {
+        if text.len() > 16384 { return Err("prompt too long".into()); }
+        let mut ids = Vec::new();
+        if let Some(id) = self.bos { ids.push(id); }
+        let chars: Vec<char> = text.chars().collect();
+        let mut start = 0;
+        let mut i = 0;
+        while i < chars.len() {
+            let next = boundary(&chars,i);
+            let len: usize = chars[i..next].iter().map(|c| c.len_utf8()).sum();
+            if len > 2048 { return Err("word too long".into()); }
+            self.merge(&text.as_bytes()[start..start+len],&mut ids);
+            if ids.len() > 256 { return Err("prompt exceeds 256 positions".into()); }
+            start += len;
+            i = next;
+        }
+        Ok(ids)
+    }
+
+    pub fn decode(&self, ids: &[usize]) -> Result<String,String> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            let piece = self.pieces.get(id).ok_or("invalid token id")?;
+            if Some(id) != self.bos && id != self.eos { bytes.extend_from_slice(piece); }
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+// Case transitions, optional word prefixes and right-aligned digit triples.
+fn boundary(c: &[char], start: usize) -> usize {
+    let n = c.len();
+    let mut i = start;
+    if c[i].is_numeric() {
+        while i < n && c[i].is_numeric() { i += 1; }
+        return start + 1 + (i-start-1)%3;
+    }
+    if !c[i].is_alphabetic() && !matches!(c[i],'\n'|'\r') && i+1 < n && c[i+1].is_alphabetic() {
+        i += 1;
+    }
+    if c[i].is_alphabetic() {
+        while i < n && c[i].is_alphabetic() && !c[i].is_ascii_lowercase() { i += 1; }
+        while i < n && c[i].is_alphabetic() && !c[i].is_ascii_uppercase() { i += 1; }
+        return i;
+    }
+    let punct = |v: char| !v.is_whitespace() && !v.is_alphanumeric();
+    if c[i] == ' ' && i+1 < n && punct(c[i+1]) { i += 1; }
+    if punct(c[i]) {
+        while i < n && punct(c[i]) { i += 1; }
+        while i < n && matches!(c[i],'\n'|'\r'|'/') { i += 1; }
+        return i;
+    }
+    let mut newline = start;
+    while i < n && c[i].is_whitespace() {
+        if matches!(c[i],'\n'|'\r') { newline = i+1; }
+        i += 1;
+    }
+    if newline > start { newline } else if i < n && i > start+1 { i-1 } else { i }
+}

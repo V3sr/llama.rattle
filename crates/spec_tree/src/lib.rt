@@ -1,0 +1,36 @@
+//! Speculative trees on the host: which nodes to draft, the masks that a
+//! tree-verify kernel reads, and which path to keep. No device code is here.
+//!
+//! One step, with `root` the pending token:
+//!
+//!   let found = index.find();
+//!   let plan = match spine_plan(root, &found) {
+//!       Some(wide) => wide,
+//!       None => build(root, &levels, &found.branches[..found.n], &config).plan,
+//!   };
+//!   upload(&plan.tokens, &plan.step(committed, ring).bytes());
+//!   let kept = verify_greedy(&plan, &chosen);   // argmax, or one draw per node
+//!
+//! `kept.nodes[..kept.len]` rises, so its KV rows can be moved down in place
+//! in that order, and `kept.bonus` is the next root.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod mask;
+pub mod suffix;
+pub mod tree;
+pub mod verify;
+
+#[cfg(test)]
+mod tests;
+
+pub use mask::{MAX_TREE_NODES, STEP_BYTES, TreePlan, TreeStep, is_valid_tree};
+pub use suffix::{Found, REACH, SuffixIndex, WINDOW, chain, spine_plan};
+pub use tree::{
+    Branch, Choice, Draft, Level, MAX_BRANCHES, MAX_RANKS, MaxHeap, NAT, ONE, TreeConfig, both, branching, build, decay,
+    is_flat,
+};
+pub use verify::{
+    Accepted, Coupled, Draws, MASS, Proposal, couple, draw_children, find_child, part, pick, verify_coupled,
+    verify_greedy, weight_of,
+};

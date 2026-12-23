@@ -1,0 +1,870 @@
+use std::fs;
+
+use format::{W4A8Kind, parse_w4a8_header};
+use ggml_quants::QuantKind;
+
+use crate::cache::{Model, find_or_repack, load_or_repack_in};
+use crate::map::Container;
+use crate::dequant::{GROUP, Kind, dequantize, f16_to_f32, f32_to_f16};
+use crate::index::{pack_tile_index, q4k_row_bytes, rotary_row, tile_word};
+use crate::pack::{GROUP_BYTES, TILE_BYTES, TILE_ROWS, TILE_SO_BYTES, pack_row, pack_tiles, quantize_group};
+use crate::plan::placeholder_draft;
+
+const ROWS: usize = 16;
+const WIDTH: usize = 2 * GROUP;
+
+/// The formats that the reference packer doesn't have, by their numbers in a GGUF file.
+const OTHERS: [(u32, &str, QuantKind); 8] = [
+    (3, "Q4_1", QuantKind::Q4_1),
+    (6, "Q5_0", QuantKind::Q5_0),
+    (7, "Q5_1", QuantKind::Q5_1),
+    (10, "Q2_K", QuantKind::Q2_K),
+    (16, "IQ2_XXS", QuantKind::IQ2_XXS),
+    (17, "IQ2_XS", QuantKind::IQ2_XS),
+    (18, "IQ3_XXS", QuantKind::IQ3_XXS),
+    (21, "IQ3_S", QuantKind::IQ3_S),
+];
+
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &it| (hash ^ it as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// A linear congruential generator, so that the fixtures are the same everywhere.
+struct Random(u32);
+
+impl Random {
+    fn byte(&mut self) -> u8 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.0 >> 16) as u8
+    }
+
+    fn pair(&mut self) -> u16 {
+        u16::from_le_bytes([self.byte(), self.byte()])
+    }
+}
+
+/// Weights in a format, as rows by `WIDTH`. `is_even` gives the parts of a Q4_K block the same scale and minimum.
+fn fixture(kind: Kind, rows: usize, is_even: bool) -> Vec<u8> {
+    let mut random = Random(1);
+    let mut out = Vec::new();
+    let (weights, bytes) = kind.block();
+    let half = |random: &mut Random, base: u16| (base | (random.pair() & 0x3ff)).to_le_bytes();
+    for _ in 0..rows * WIDTH / weights {
+        let (head, rest) = match kind {
+            Kind::F32 => ((random.pair() as i16 as f32 / 4096.0).to_le_bytes().to_vec(), 0),
+            Kind::F16 => (((random.pair() & 0x8fff) | 0x2000).to_le_bytes().to_vec(), 0),
+            Kind::BF16 => (((random.pair() & 0x80ff) | 0x3d00).to_le_bytes().to_vec(), 0),
+            Kind::Q4_0 => (half(&mut random, 0x2000).to_vec(), 16),
+            Kind::Q8_0 => (half(&mut random, 0x1000).to_vec(), 32),
+            Kind::Q6K => (Vec::new(), 208),
+            Kind::Q3K => (Vec::new(), 108),
+            Kind::Other(QuantKind::Q2_K) => (Vec::new(), 80),
+            Kind::Other(QuantKind::Q5_0) => (half(&mut random, 0x1800).to_vec(), 20),
+            Kind::Other(QuantKind::Q4_1 | QuantKind::Q5_1) => {
+                let mut head = half(&mut random, 0x1800).to_vec();
+                head.extend_from_slice(&half(&mut random, 0xa400));
+                (head, bytes - 4)
+            }
+            Kind::Other(_) => (half(&mut random, 0x1000).to_vec(), bytes - 2),
+            Kind::Q5K => {
+                let mut head = half(&mut random, 0x1800).to_vec();
+                head.extend_from_slice(&half(&mut random, 0x2400));
+                (head, 172)
+            }
+            Kind::IQ4NL => (half(&mut random, 0x1000).to_vec(), 16),
+            Kind::IQ4XS => (half(&mut random, 0x1000).to_vec(), 134),
+            // Powers of two from an eighth to 1.
+            Kind::MXFP4 => (vec![124 + random.byte() % 4], 16),
+            Kind::Q4K => {
+                let mut head = half(&mut random, 0x1800).to_vec();
+                head.extend_from_slice(&half(&mut random, 0x2400));
+                if is_even {
+                    // Scales of 1 and minimums of 17.
+                    head.extend_from_slice(&[1, 1, 1, 1, 81, 81, 81, 81, 17, 17, 17, 17]);
+                }
+                (head, if is_even { 128 } else { 140 })
+            }
+        };
+        out.extend_from_slice(&head);
+        for _ in 0..rest {
+            out.push(random.byte());
+        }
+        if matches!(kind, Kind::Q3K | Kind::Q6K | Kind::Other(QuantKind::Q2_K)) {
+            out.extend_from_slice(&half(&mut random, 0x1000));
+        }
+        if kind == Kind::Other(QuantKind::Q2_K) {
+            out.extend_from_slice(&half(&mut random, 0x1000));
+        }
+    }
+    assert!(out.len() == rows * WIDTH / weights * bytes);
+    out
+}
+
+struct Packed {
+    codes: Vec<u8>,
+    so: Vec<u32>,
+    tiles: Vec<u8>,
+    tile_so: Vec<u8>,
+}
+
+fn pack(kind: Kind, source: &[u8], rows: usize, width: usize) -> Packed {
+    let groups = width / GROUP;
+    let mut packed = Packed {
+        codes: vec![0; rows * groups * GROUP_BYTES],
+        so: vec![0; rows * groups],
+        tiles: vec![0; rows / TILE_ROWS * groups * TILE_BYTES],
+        tile_so: vec![0; rows / TILE_ROWS * groups * TILE_SO_BYTES],
+    };
+    for (row, source) in source.chunks_exact(kind.bytes(width)).enumerate() {
+        let codes = &mut packed.codes[row * groups * GROUP_BYTES..][..groups * GROUP_BYTES];
+        pack_row(kind, source, codes, &mut packed.so[row * groups..][..groups]).unwrap();
+    }
+    pack_tiles(&packed.codes, &packed.so, groups, &mut packed.tiles, &mut packed.tile_so).unwrap();
+    packed
+}
+
+/// The hashes are of the reference packer's output for the same weights: other code, in another language.
+#[test]
+fn packs_as_the_reference_does() {
+    let cases = [
+        (Kind::F32, false, 0xc408ea1bd2b5a2d6, 0x805be8fa57aebde9),
+        (Kind::F16, false, 0x8d448bbc99704f06, 0xf58f1d78787b89f3),
+        (Kind::BF16, false, 0x89bd6a0b1d1a3822, 0x86c5d01d9d5cdddf),
+        (Kind::Q4_0, false, 0xd58611633c481c4f, 0xb8f3bf80ce4540a3),
+        (Kind::Q8_0, false, 0x97db305b5a93ab9d, 0xc9ae4841607bafa9),
+        (Kind::Q6K, false, 0xced4dd36e82f372e, 0xfbd17d537b9ef7da),
+        (Kind::Q3K, false, 0x6ebf0227b5c8df09, 0x3ff203771810cac3),
+        (Kind::Q5K, false, 0x0ad958f600ed786a, 0x46dfc7f9222a2074),
+        (Kind::IQ4NL, false, 0x053f1947e1dd092f, 0x706339792598726f),
+        (Kind::IQ4XS, false, 0x4d3c7af690951697, 0x982c948ec12ba0bd),
+        (Kind::MXFP4, false, 0x3841079a618b8d83, 0xce96f9b0d474102b),
+        (Kind::Q4K, false, 0x3a9b2fcd6a961a5f, 0xaec373bccbb511a3),
+        (Kind::Q4K, true, 0x8a9166ea75c3d0b2, 0x0dc3f77b1d6f6119),
+    ];
+    for (kind, is_even, source_hash, packed_hash) in cases {
+        let source = fixture(kind, ROWS, is_even);
+        assert!(hash(&source) == source_hash, "the fixture for {kind:?} differs");
+        let packed = pack(kind, &source, ROWS, WIDTH);
+        let mut bytes = packed.tiles;
+        bytes.extend_from_slice(&packed.tile_so);
+        assert!(hash(&bytes) == packed_hash, "{kind:?} is packed differently");
+    }
+}
+
+/// Reads the tiles as the engine does, and compares with the weights. 16 levels can be half a step off, and rounding
+/// the scale and the offset to binary16 adds a little.
+#[test]
+fn stays_within_half_a_step() {
+    let mut cases = vec![
+        (Kind::F32, false),
+        (Kind::F16, false),
+        (Kind::BF16, false),
+        (Kind::Q4_0, false),
+        (Kind::Q8_0, false),
+        (Kind::Q6K, false),
+        (Kind::Q3K, false),
+        (Kind::Q5K, false),
+        (Kind::IQ4NL, false),
+        (Kind::IQ4XS, false),
+        (Kind::MXFP4, false),
+        (Kind::Q4K, false),
+        (Kind::Q4K, true),
+    ];
+    cases.extend(OTHERS.iter().map(|it| (Kind::Other(it.2), false)));
+    for (kind, is_even) in cases {
+        let source = fixture(kind, ROWS, is_even);
+        let packed = pack(kind, &source, ROWS, WIDTH);
+        let mut weights = vec![0.0; ROWS * WIDTH];
+        dequantize(kind, &source, &mut weights);
+        for row in 0..ROWS {
+            for column in 0..WIDTH {
+                let tile = row / 8 * (WIDTH / GROUP) + column / GROUP;
+                let (lane, word) = (row % 8 * 4 + column % 16 / 4, column % GROUP / 32);
+                let byte = packed.tiles[tile * TILE_BYTES + tile_word(lane as u8, word as u8) * 4 + column % 4];
+                let code = if column % 32 < 16 { byte & 15 } else { byte >> 4 };
+                let so = &packed.tile_so[tile * TILE_SO_BYTES + row % 8 * 4..][..4];
+                let scale = f16_to_f32(u16::from_le_bytes([so[0], so[1]]));
+                let offset = f16_to_f32(u16::from_le_bytes([so[2], so[3]]));
+                let error = ((code as f32 + offset) * scale - weights[row * WIDTH + column]).abs();
+                let most = if is_even { 0.06 } else { 0.52 };
+                assert!(error <= most * scale, "{kind:?} is {} steps off", error / scale);
+            }
+        }
+    }
+}
+
+/// A GGUF type number that means another format, or a block of another size, would read every later tensor wrongly.
+#[test]
+fn knows_each_format() {
+    for (number, name, kind, weights, bytes) in [
+        (0, "F32", Kind::F32, 1, 4),
+        (1, "F16", Kind::F16, 1, 2),
+        (2, "Q4_0", Kind::Q4_0, 32, 18),
+        (8, "Q8_0", Kind::Q8_0, 32, 34),
+        (11, "Q3_K", Kind::Q3K, 256, 110),
+        (12, "Q4_K", Kind::Q4K, 256, 144),
+        (13, "Q5_K", Kind::Q5K, 256, 176),
+        (14, "Q6_K", Kind::Q6K, 256, 210),
+        (20, "IQ4_NL", Kind::IQ4NL, 32, 18),
+        (23, "IQ4_XS", Kind::IQ4XS, 256, 136),
+        (30, "BF16", Kind::BF16, 1, 2),
+        (39, "MXFP4", Kind::MXFP4, 32, 17),
+    ] {
+        assert!(Kind::of(number) == Some(kind) && kind.block() == (weights, bytes));
+        // The reader of the header sizes the same blocks.
+        assert!(cli_core::gguf::block_layout(number) == Some((weights as u64, bytes as u64)));
+        assert!(cli_core::gguf::kind_name(number) == name);
+        assert!(kind.bytes(512) == 512 / weights * bytes);
+    }
+    for (number, name, quant) in OTHERS {
+        let kind = Kind::of(number).unwrap();
+        let (weights, bytes) = kind.block();
+        assert!(kind == Kind::Other(quant));
+        assert!(cli_core::gguf::block_layout(number) == Some((weights as u64, bytes as u64)));
+        assert!(cli_core::gguf::kind_name(number) == name);
+    }
+    // All 20 are known, and I32 and a number that nothing has aren't.
+    assert!((0..100).filter(|&it| Kind::of(it).is_some()).count() == 20);
+    assert!([26, 99].iter().all(|&it| Kind::of(it).is_none()));
+}
+
+/// The hashes are of the weights that the reference reads from the same blocks, bit for bit. Its MXFP4 is this format's
+/// definition in floating point, since the reference packer has no such format.
+#[test]
+fn reads_weights_as_the_reference_does() {
+    for (kind, expected) in [
+        (Kind::Q8_0, 0xd1a0ac271e1650f0),
+        (Kind::Q6K, 0x14f31164be7697f4),
+        (Kind::Q4K, 0x1b6a766e2eaa901a),
+        (Kind::Q3K, 0xadcdd3e447d90b9f),
+        (Kind::Q5K, 0x4f763f8874c576e9),
+        (Kind::IQ4NL, 0x00adfecf592edf01),
+        (Kind::IQ4XS, 0x4bbef1bc51895484),
+        (Kind::MXFP4, 0xc0daab8dd1916508),
+    ] {
+        let mut weights = vec![0.0; ROWS * WIDTH];
+        dequantize(kind, &fixture(kind, ROWS, false), &mut weights);
+        let bytes: Vec<u8> = weights.iter().flat_map(|it| it.to_le_bytes()).collect();
+        assert!(hash(&bytes) == expected, "{kind:?} is read differently");
+    }
+}
+
+/// Blocks that are small enough to work out by hand.
+#[test]
+fn reads_blocks_by_hand() {
+    let read = |kind: Kind, block: &[u8]| {
+        let mut out = vec![0.0; kind.block().0];
+        dequantize(kind, block, &mut out);
+        out
+    };
+    let half = |value: f32| f32_to_f16(value).to_le_bytes();
+
+    // Q3_K: weight 0 is 3 of 7 with its high bit, and weight 32 has 2 low bits and no high one.
+    let mut block = [0; 110];
+    block[0] = 1;
+    block[32] = 0b1011;
+    // The first run's scale is 5 + 2 * 16 - 32, and the ninth's is 9 - 32.
+    block[96] = 0x95;
+    block[104] = 0b10;
+    block[108..].copy_from_slice(&half(0.5));
+    let out = read(Kind::Q3K, &block);
+    assert!(out[0] == 0.5 * 5.0 * 3.0 && out[1] == 0.5 * 5.0 * -4.0);
+    // Its run has a scale of -32.
+    assert!(out[32] == 0.5 * -32.0 * -2.0 && out[128] == 0.5 * -23.0 * -4.0);
+
+    // Q5_K: 16 of weight 0's 21 are in the high bits, and part 1 is in the high halves.
+    let mut block = [0; 176];
+    block[..2].copy_from_slice(&half(0.25));
+    block[2..4].copy_from_slice(&half(2.0));
+    (block[4], block[5], block[8]) = (3, 1, 7);
+    (block[16], block[48]) = (1, 0x95);
+    let out = read(Kind::Q5K, &block);
+    assert!(out[0] == 0.75 * 21.0 - 14.0 && out[1] == -14.0 && out[32] == 0.25 * 9.0 && out[33] == 0.0);
+
+    // IQ4_NL: the first level and the last.
+    let mut block = [0; 18];
+    block[..2].copy_from_slice(&half(2.0));
+    block[2] = 0xf0;
+    let out = read(Kind::IQ4NL, &block);
+    assert!(out[0] == -254.0 && out[16] == 226.0 && out[17] == -254.0);
+
+    // IQ4_XS: part 1's scale is 2 + 3 * 16 - 32, and part 0's is 1 - 32.
+    let mut block = [0; 136];
+    block[..2].copy_from_slice(&half(1.0));
+    (block[2], block[4], block[8], block[24]) = (0b1100, 0x21, 8, 8);
+    let out = read(Kind::IQ4XS, &block);
+    assert!(out[0] == -31.0 && out[1] == -31.0 * -127.0 && out[32] == 18.0 && out[64] == -32.0 * -127.0);
+
+    // MXFP4: an exponent of 128 doubles, and the smallest one still counts.
+    let mut block = [0; 17];
+    (block[0], block[1], block[2]) = (128, 0xf1, 0x69);
+    let out = read(Kind::MXFP4, &block);
+    assert!(out[0] == 1.0 && out[16] == -12.0 && out[1] == -1.0 && out[17] == 8.0 && out[2] == 0.0);
+    block[0] = 0;
+    assert!(read(Kind::MXFP4, &block)[0] == f32::from_bits(1 << 21));
+}
+
+#[test]
+fn converts_every_half() {
+    for bits in 0..=u16::MAX {
+        let value = f16_to_f32(bits);
+        if value.is_nan() {
+            assert!(f16_to_f32(f32_to_f16(value)).is_nan());
+            continue;
+        }
+        assert!(f32_to_f16(value) == bits);
+        if bits & 0x7fff < 0x7bff {
+            // Halfway to the next number is a tie, which goes to the even one.
+            let halfway = (value + f16_to_f32(bits + 1)) / 2.0;
+            assert!(f32_to_f16(halfway) == bits + (bits & 1));
+        }
+    }
+    assert!(f32_to_f16(65519.0) == 0x7bff && f32_to_f16(65520.0) == 0x7c00 && f32_to_f16(1e-9) == 0);
+}
+
+#[test]
+fn handles_unusual_groups() {
+    let mut codes = [0xff; GROUP_BYTES];
+    // A constant is all offset.
+    assert!(quantize_group(&[-0.25; GROUP], &mut codes) == Some(0x3c00 | (0xb400 << 16)));
+    assert!(codes == [0; GROUP_BYTES]);
+    assert!(quantize_group(&[0.0; GROUP], &mut codes) == Some(0x3c00));
+
+    let mut weights = [1.0; GROUP];
+    weights[7] = f32::NAN;
+    assert!(quantize_group(&weights, &mut codes).is_none());
+    weights[7] = 1e30;
+    assert!(quantize_group(&weights, &mut codes).is_none());
+    // Weights that are far from 0 and close together need a wider scale, or their offset would be infinite.
+    weights[7] = 1.0001;
+    let so = quantize_group(&weights, &mut codes).unwrap();
+    assert!(f16_to_f32((so >> 16) as u16).is_finite() && f16_to_f32(so as u16) > 1.0 / 65504.0);
+}
+
+#[test]
+fn finds_places() {
+    assert!(pack_tile_index(2, 3, 5, 4) == Some(11));
+    assert!(pack_tile_index(5, 0, 5, 4).is_none() && pack_tile_index(0, 4, 5, 4).is_none());
+    assert!(pack_tile_index(0, 0, 1 << 33, 1 << 33).is_none());
+    assert!(q4k_row_bytes(6656) == Some(3744) && q4k_row_bytes(100).is_none() && q4k_row_bytes(0) == Some(0));
+
+    let mut words = [false; 256];
+    for lane in 0..32 {
+        for word in 0..8 {
+            words[tile_word(lane, word)] = true;
+        }
+    }
+    let mut rows = [false; 128];
+    for row in 0..128 {
+        rows[rotary_row(row)] = true;
+    }
+    assert!(words == [true; 256] && rows == [true; 128]);
+    assert!(rotary_row(0) == 0 && rotary_row(64) == 1 && rotary_row(1) == 2);
+}
+
+// ---- Whole files
+
+/// Writes a small GGUF file.
+#[derive(Default)]
+struct Writer {
+    values: Vec<u8>,
+    value_count: u64,
+    table: Vec<u8>,
+    data: Vec<u8>,
+    tensor_count: u64,
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+impl Writer {
+    fn value(&mut self, key: &str, kind: u32, bytes: &[u8]) {
+        put_text(&mut self.values, key);
+        self.values.extend_from_slice(&kind.to_le_bytes());
+        self.values.extend_from_slice(bytes);
+        self.value_count += 1;
+    }
+
+    fn number(&mut self, key: &str, value: u32) {
+        self.value(key, 4, &value.to_le_bytes());
+    }
+
+    fn tensor(&mut self, name: &str, shape: &[usize], kind: u32, bytes: &[u8]) {
+        put_text(&mut self.table, name);
+        self.table.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for &size in shape {
+            self.table.extend_from_slice(&(size as u64).to_le_bytes());
+        }
+        self.table.extend_from_slice(&kind.to_le_bytes());
+        self.table.extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+        self.data.extend_from_slice(bytes);
+        self.data.resize(self.data.len().next_multiple_of(32), 0);
+        self.tensor_count += 1;
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut out = b"GGUF\x03\0\0\0".to_vec();
+        out.extend_from_slice(&self.tensor_count.to_le_bytes());
+        out.extend_from_slice(&self.value_count.to_le_bytes());
+        out.extend_from_slice(&self.values);
+        out.extend_from_slice(&self.table);
+        out.resize(out.len().next_multiple_of(32), 0);
+        out.extend_from_slice(&self.data);
+        out
+    }
+}
+
+/// A target or a draft of one layer, 512 wide, with 4 heads and 2 for keys and values. Its vocabulary is 12, so the
+/// output's second tile is only half full.
+fn small_model(arch: &str) -> Writer {
+    mixed_model(arch, &[12])
+}
+
+/// The same with its matrices in these formats, by turns.
+fn mixed_model(arch: &str, numbers: &[u32]) -> Writer {
+    let mut turns = numbers.iter().cycle().copied();
+    let mut out = Writer::default();
+    let mut name = Vec::new();
+    put_text(&mut name, arch);
+    out.value("general.architecture", 8, &name);
+    for (key, value) in [
+        ("block_count", 1),
+        ("embedding_length", WIDTH as u32),
+        ("feed_forward_length", 256),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+        ("context_length", 64),
+        ("attention.key_length", 128),
+    ] {
+        out.number(&format!("{arch}.{key}"), value);
+    }
+    out.value(&format!("{arch}.attention.layer_norm_rms_epsilon"), 6, &1e-6f32.to_le_bytes());
+    out.value(&format!("{arch}.rope.freq_base"), 6, &1e6f32.to_le_bytes());
+
+    let ones = |count: usize| 1f32.to_le_bytes().repeat(count);
+    let mut matrix = |out: &mut Writer, name: &str, rows: usize| {
+        let number = turns.next().unwrap();
+        out.tensor(name, &[WIDTH, rows], number, &fixture(Kind::of(number).unwrap(), rows, false));
+    };
+    if arch == "dflash" {
+        out.number("dflash.block_size", 16);
+        out.number("tokenizer.ggml.mask_token_id", 3);
+        out.value("dflash.target_layers", 9, &[5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        matrix(&mut out, "fc.weight", WIDTH);
+        out.tensor("enc.output_norm.weight", &[WIDTH], 0, &ones(WIDTH));
+    } else {
+        matrix(&mut out, "token_embd.weight", 12);
+    }
+    out.tensor("output_norm.weight", &[WIDTH], 0, &ones(WIDTH));
+    for name in ["attn_norm", "ffn_norm"] {
+        out.tensor(&format!("blk.0.{name}.weight"), &[WIDTH], 0, &ones(WIDTH));
+    }
+    if arch != "llama" {
+        for name in ["attn_q_norm", "attn_k_norm"] {
+            out.tensor(&format!("blk.0.{name}.weight"), &[128], 0, &ones(128));
+        }
+    }
+    for (name, rows) in [
+        ("attn_q", 512),
+        ("attn_k", 256),
+        ("attn_v", 256),
+        ("attn_output", 512),
+        ("ffn_gate", 256),
+        ("ffn_up", 256),
+    ] {
+        matrix(&mut out, &format!("blk.0.{name}.weight"), rows);
+    }
+    out.tensor("blk.0.ffn_down.weight", &[256, WIDTH], 12, &fixture(Kind::Q4K, 256, false));
+    out
+}
+
+fn temporary(name: &str) -> String {
+    let root = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| String::from("/tmp"));
+    let folder = format!("{root}/gguf_repack_{}_{name}", std::process::id());
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn repack(folder: &str, file: &[u8]) -> Result<Vec<u8>, String> {
+    let path = format!("{folder}/model.gguf");
+    fs::write(&path, file).unwrap();
+    // A copy, since these tests change the cached files in place.
+    Ok(load_or_repack_in(folder, &Model::open(&path)?, 3)?.to_vec())
+}
+
+/// A tensor's bytes in a container.
+fn blob<'a>(container: &'a [u8], name: &str) -> &'a [u8] {
+    let header = parse_w4a8_header(container, container.len() as u64).unwrap();
+    let table = cli_core::json::parse(&container[16..header.data_offset as usize]).unwrap();
+    let entry = table.get("tensors").and_then(|it| it.get(name)).unwrap();
+    let member = |name: &str| entry.get(name).and_then(|it| it.as_usize()).unwrap();
+    &container[member("offset")..][..member("nbytes")]
+}
+
+#[test]
+fn builds_a_dense_container() {
+    let folder = temporary("dense");
+    let container = repack(&folder, &small_model("qwen3").finish()).unwrap();
+    assert!(parse_w4a8_header(&container, container.len() as u64).unwrap().kind == W4A8Kind::TargetDense);
+
+    // Q, K and V are one matrix, which starts as the tiles of Q alone do.
+    let query = pack(Kind::Q4K, &fixture(Kind::Q4K, 512, false), 512, WIDTH);
+    let joined = blob(&container, "layers.0.qkv.packed");
+    assert!(joined.len() == 1024 * WIDTH / 2 && joined.starts_with(&query.tiles));
+    assert!(blob(&container, "layers.0.qkv.so").starts_with(&query.tile_so));
+    assert!(joined[query.tiles.len()..].starts_with(&query.tiles[..query.tiles.len() / 2]));
+
+    // The output reuses the embeddings, and its last 4 rows are zeros.
+    let embedding = pack(Kind::Q4K, &fixture(Kind::Q4K, 8, false), 8, WIDTH);
+    assert!(blob(&container, "embed_tokens.packed").starts_with(&embedding.codes));
+    let head = blob(&container, "lm_head.packed");
+    assert!(head.len() == 16 * WIDTH / 2 && head.starts_with(&embedding.tiles));
+    assert!(blob(&container, "lm_head.so")[TILE_SO_BYTES * 2..].chunks(4).skip(4).take(4).all(|it| it == [0; 4]));
+    assert!(blob(&container, "norm") == 1f32.to_le_bytes().repeat(WIDTH));
+
+    let draft = repack(&folder, &small_model("dflash").finish()).unwrap();
+    assert!(parse_w4a8_header(&draft, draft.len() as u64).unwrap().kind == W4A8Kind::DraftDense);
+    assert!(blob(&draft, "layers.0.kv.packed") == [&query.tiles[..query.tiles.len() / 2]; 2].concat());
+
+    let zeros = placeholder_draft(&container).unwrap();
+    assert!(parse_w4a8_header(&zeros, zeros.len() as u64).unwrap().kind == W4A8Kind::DraftDense);
+    assert!(blob(&zeros, "layers.4.kv.packed").iter().all(|&it| it == 0));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Every matrix of a model may have another of the formats that `ggml_quants` reads.
+#[test]
+fn packs_every_other_format() {
+    let folder = temporary("others");
+    for first in 0..OTHERS.len() {
+        let mut numbers: Vec<u32> = OTHERS.iter().map(|it| it.0).collect();
+        numbers.rotate_left(first);
+        let container = repack(&folder, &mixed_model("qwen3", &numbers).finish()).unwrap();
+        // The first matrix is the embeddings, and the second is Q.
+        let kinds = [Kind::of(numbers[0]).unwrap(), Kind::of(numbers[1]).unwrap()];
+        let embedding = pack(kinds[0], &fixture(kinds[0], 8, false), 8, WIDTH);
+        assert!(blob(&container, "embed_tokens.packed").starts_with(&embedding.codes));
+        let query = pack(kinds[1], &fixture(kinds[1], 512, false), 512, WIDTH);
+        assert!(blob(&container, "layers.0.qkv.packed").starts_with(&query.tiles));
+        assert!(blob(&container, "layers.0.qkv.so").starts_with(&query.tile_so));
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A model of one gated delta layer, one full attention layer and one layer that predicts a further token. Its tensors
+/// are in every quantized format that such files mix. `is_joined` stores two pairs of matrices as newer exports do.
+fn small_gated_model(arch: &str, is_joined: bool) -> Writer {
+    let mut out = Writer::default();
+    let mut name = Vec::new();
+    put_text(&mut name, arch);
+    out.value("general.architecture", 8, &name);
+    for (key, value) in [
+        ("block_count", 3),
+        ("embedding_length", WIDTH as u32),
+        ("feed_forward_length", 256),
+        ("attention.head_count", 2),
+        ("attention.head_count_kv", 1),
+        ("context_length", 64),
+        ("attention.key_length", 256),
+        ("rope.dimension_count", 64),
+        ("nextn_predict_layers", 1),
+        ("full_attention_interval", 2),
+        ("ssm.conv_kernel", 4),
+        ("ssm.state_size", 32),
+        ("ssm.group_count", 2),
+        ("ssm.time_step_rank", 4),
+        ("ssm.inner_size", 512),
+    ] {
+        out.number(&format!("{arch}.{key}"), value);
+    }
+    out.value(&format!("{arch}.attention.layer_norm_rms_epsilon"), 6, &1e-6f32.to_le_bytes());
+    out.value(&format!("{arch}.rope.freq_base"), 6, &1e6f32.to_le_bytes());
+    out.number("tokenizer.ggml.eos_token_id", 3);
+
+    let matrix = |out: &mut Writer, name: &str, width: usize, rows: usize, number: u32| {
+        let kind = Kind::of(number).unwrap();
+        out.tensor(name, &[width, rows], number, &fixture(kind, rows * width / WIDTH, false));
+    };
+    let ramp = |out: &mut Writer, name: &str, size: usize, first: f32| {
+        let bytes: Vec<u8> = (0..size).flat_map(|it| (first + it as f32).to_le_bytes()).collect();
+        out.tensor(name, &[size], 0, &bytes);
+    };
+    let pair = |out: &mut Writer, joined: &str, parts: [(&str, usize); 2], kind: Kind, number: u32| {
+        let bytes = fixture(kind, parts[0].1 + parts[1].1, false);
+        if is_joined {
+            out.tensor(joined, &[WIDTH, parts[0].1 + parts[1].1], number, &bytes);
+        } else {
+            let (first, second) = bytes.split_at(kind.bytes(parts[0].1 * WIDTH));
+            out.tensor(parts[0].0, &[WIDTH, parts[0].1], number, first);
+            out.tensor(parts[1].0, &[WIDTH, parts[1].1], number, second);
+        }
+    };
+    matrix(&mut out, "token_embd.weight", WIDTH, 16, 12);
+    ramp(&mut out, "output_norm.weight", WIDTH, 1.0);
+    matrix(&mut out, "output.weight", WIDTH, 16, 14);
+    let parts = [("blk.0.attn_qkv.weight", 640), ("blk.0.attn_gate.weight", 512)];
+    pair(&mut out, "blk.0.attn_qkv_gate.weight", parts, Kind::Q5K, 13);
+    let parts = [("blk.0.ssm_beta.weight", 4), ("blk.0.ssm_alpha.weight", 4)];
+    pair(&mut out, "blk.0.ssm_beta_alpha.weight", parts, Kind::F32, 0);
+    matrix(&mut out, "blk.0.ssm_out.weight", WIDTH, 512, 20);
+    out.tensor("blk.0.ssm_conv1d.weight", &[4, 1, 640], 0, &fixture(Kind::F32, 5, false));
+    let rates: Vec<u8> = [-1f32, -2.0, -3.0, -4.0].iter().flat_map(|it| it.to_le_bytes()).collect();
+    out.tensor("blk.0.ssm_a", &[4], 0, &rates);
+    ramp(&mut out, "blk.0.ssm_dt.bias", 4, 1.0);
+    ramp(&mut out, "blk.0.ssm_norm.weight", 128, 1.0);
+    for layer in 1..3 {
+        for (name, rows, number) in [("attn_q", 1024, 12), ("attn_k", 256, 11), ("attn_v", 256, 8), ("attn_output", 512, 2)] {
+            matrix(&mut out, &format!("blk.{layer}.{name}.weight"), WIDTH, rows, number);
+        }
+        for name in ["attn_q_norm", "attn_k_norm"] {
+            ramp(&mut out, &format!("blk.{layer}.{name}.weight"), 256, 2.0);
+        }
+    }
+    for layer in 0..3 {
+        ramp(&mut out, &format!("blk.{layer}.attn_norm.weight"), WIDTH, 3.0 + layer as f32);
+        ramp(&mut out, &format!("blk.{layer}.post_attention_norm.weight"), WIDTH, 7.0 + layer as f32);
+        matrix(&mut out, &format!("blk.{layer}.ffn_gate.weight"), WIDTH, 256, 23);
+        matrix(&mut out, &format!("blk.{layer}.ffn_up.weight"), WIDTH, 256, 13);
+        matrix(&mut out, &format!("blk.{layer}.ffn_down.weight"), 256, WIDTH, 14);
+    }
+    matrix(&mut out, "blk.2.nextn.eh_proj.weight", 2 * WIDTH, 512, 12);
+    for (index, name) in ["enorm", "hnorm", "shared_head_norm"].iter().enumerate() {
+        ramp(&mut out, &format!("blk.2.nextn.{name}.weight"), WIDTH, 20.0 + index as f32);
+    }
+    out
+}
+
+/// The reference packer made a container from the same file, and everything after its header hashes to this: each
+/// tensor's place, the order of its heads, and its codes.
+#[test]
+fn builds_a_gated_container() {
+    const TENSORS: usize = 2 << 20;
+    let folder = temporary("gated");
+    let file = small_gated_model("qwen35", false).finish();
+    assert!(hash(&file) == 0xc3bd9c911984d3a2, "the model differs from the reference's");
+    let container = repack(&folder, &file).unwrap();
+    assert!(container.starts_with(b"GLIM4003"));
+    assert!(hash(&container[TENSORS..TENSORS + 2521088]) == 0xa0dc214a428cc915);
+    assert!(container[TENSORS + 2521088..].iter().all(|&it| it == 0));
+
+    let size = u64::from_le_bytes(container[8..16].try_into().unwrap()) as usize;
+    let table = cli_core::json::parse(&container[16..16 + size]).unwrap();
+    let number = |path: &[&str]| path.iter().fold(Some(&table), |it, name| it.and_then(|it| it.get(name))).and_then(|it| it.as_usize());
+    assert!(number(&["num_layers"]) == Some(2) && number(&["gdn", "value_dim"]) == Some(128));
+    assert!(number(&["sections", "gpu", "nbytes"]) == Some(1474688));
+    assert!(number(&["sections", "mtp", "offset"]) == Some(3575808));
+    assert!(number(&["sections", "mtp", "nbytes"]) == Some(1042432));
+
+    // The other names of this family, and pairs of matrices that are stored as one, give the same tensors.
+    for (arch, is_joined) in [("qwen35", true), ("qwen38", false), ("qwen3next", true), ("qwen4", false)] {
+        let other = repack(&folder, &small_gated_model(arch, is_joined).finish()).unwrap();
+        assert!(other[TENSORS..] == container[TENSORS..], "{arch} is packed differently");
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn refuses_other_gated_models() {
+    let folder = temporary("gated_refusals");
+    let refuses = |model: Writer, wanted: &str| {
+        let error = repack(&folder, &model.finish()).unwrap_err();
+        assert!(error.contains(wanted), "{error}");
+    };
+    let mut model = small_gated_model("qwen3next", false);
+    model.number("qwen3next.expert_count", 64);
+    refuses(model, "mixture of experts");
+    let mut model = small_gated_model("qwen4", false);
+    model.tensor("blk.0.hc_attn_up.weight", &[4], 0, &[0; 16]);
+    refuses(model, "hyper-connections");
+    let mut model = small_gated_model("qwen4", false);
+    model.tensor("blk.1.indexer.q_proj.weight", &[4], 0, &[0; 16]);
+    refuses(model, "blk.1.indexer.q_proj.weight");
+    // The metadata calls the first layer a full one.
+    let mut model = small_gated_model("qwen35", false);
+    model.value("qwen35.attention.recurrent_layers", 9, &[5, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    refuses(model, "other gated delta layers");
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn undoes_the_rotary_order() {
+    let folder = temporary("rotary");
+    let container = repack(&folder, &small_model("llama").finish()).unwrap();
+    let stored = fixture(Kind::Q4K, 512, false);
+    let mut ordered = Vec::new();
+    for row in 0..512 {
+        let from = row / 128 * 128 + row % 64 * 2 + row / 64 % 2;
+        ordered.extend_from_slice(&stored[from * 288..][..288]);
+    }
+    let query = pack(Kind::Q4K, &ordered, 512, WIDTH);
+    let value = pack(Kind::Q4K, &stored[..256 * 288], 256, WIDTH);
+    let joined = blob(&container, "layers.0.qkv.packed");
+    assert!(joined.starts_with(&query.tiles) && joined.ends_with(&value.tiles));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn keeps_what_it_packed() {
+    let folder = temporary("cache");
+    let file = small_model("qwen3").finish();
+    let first = repack(&folder, &file).unwrap();
+    let path = fs::read_dir(&folder)
+        .unwrap()
+        .map(|it| it.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|it| it.ends_with(".w4a8"))
+        .map(|it| format!("{folder}/{it}"))
+        .unwrap();
+    assert!(Container::open(&path).unwrap()[..] == first[..]);
+
+    // A mark in the cached file is still there, so the second run only read it.
+    let mut marked = first.clone();
+    *marked.last_mut().unwrap() ^= 1;
+    fs::write(&path, &marked).unwrap();
+    // What a run left when it was stopped is removed, and other files aren't.
+    let hash = path.rsplit('/').next().unwrap().strip_suffix(".w4a8").unwrap();
+    let (leftover, other) = (format!("{folder}/{hash}.4294967295.part"), format!("{folder}/{hash}.txt"));
+    fs::write(&leftover, "").unwrap();
+    fs::write(&other, "").unwrap();
+    assert!(repack(&folder, &file).unwrap() == marked && fs::metadata(&leftover).is_ok());
+
+    // A file that is cut short is packed again.
+    fs::write(&path, &first[..first.len() - 1]).unwrap();
+    assert!(repack(&folder, &file).unwrap() == first);
+    assert!(fs::metadata(&leftover).is_err() && fs::metadata(&other).is_ok());
+
+    // Other weights in the middle of a tensor make another container, even if the header and the ends are the same.
+    let mut tuned = file.clone();
+    let middle = tuned.len() - fixture(Kind::Q4K, 256, false).len() / 2;
+    for byte in &mut tuned[middle + 16..middle + 144] {
+        *byte ^= 0xff;
+    }
+    assert!(repack(&folder, &tuned).unwrap() != first);
+    assert!(Container::open(&path).unwrap()[..] == first[..]);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The second run finds the container by the file's size, times and header. Its index is made to name a marked copy here,
+/// which only a run that doesn't hash the tensors can return.
+#[test]
+fn finds_an_unchanged_file_by_its_index() {
+    let folder = temporary("index");
+    let file = small_model("qwen3").finish();
+    let first = repack(&folder, &file).unwrap();
+    let source = format!("{folder}/model.gguf");
+    let index = || {
+        let names = fs::read_dir(&folder).unwrap().map(|it| it.unwrap().file_name().to_string_lossy().into_owned());
+        names.filter(|it| it.ends_with(".index")).map(|it| format!("{folder}/{it}")).collect::<Vec<_>>()
+    };
+    let load = || load_or_repack_in(&folder, &Model::open(&source).unwrap(), 3).unwrap().to_vec();
+    let indexes = index();
+    assert!(indexes.len() == 1);
+
+    let mut marked = first.clone();
+    *marked.last_mut().unwrap() ^= 1;
+    fs::write(format!("{folder}/0123456789abcdef.w4a8"), &marked).unwrap();
+    fs::write(&indexes[0], "0123456789abcdef").unwrap();
+    assert!(load() == marked);
+
+    // An index that names nothing, or isn't one, falls back to the hash and is written again.
+    for broken in ["fedcba9876543210", "../../0123456789", ""] {
+        fs::write(&indexes[0], broken).unwrap();
+        assert!(load() == first);
+        assert!(fs::read_to_string(&indexes[0]).unwrap() != broken);
+    }
+
+    // The same bytes written again have another time, so they are hashed, and the container is still found.
+    fs::write(&indexes[0], "0123456789abcdef").unwrap();
+    fs::write(&source, &file).unwrap();
+    assert!(load() == first && index().len() == 2);
+    let model = Model::open(&source).unwrap();
+    assert!(!find_or_repack(&folder, &model, 3).unwrap().contains("0123456789abcdef"));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn refuses_what_the_engine_lacks() {
+    let folder = temporary("refusals");
+    let mut model = small_model("qwen3");
+    model.tensor("blk.0.attn_q.bias", &[512], 0, &[0; 2048]);
+    assert!(repack(&folder, &model.finish()).unwrap_err().contains("blk.0.attn_q.bias"));
+
+    let mut model = small_model("llama");
+    model.number("llama.attention.sliding_window", 4096);
+    assert!(repack(&folder, &model.finish()).unwrap_err().contains("sliding window"));
+    assert!(repack(&folder, &small_model("gemma").finish()).unwrap_err().contains("gemma"));
+
+    let mut model = small_model("qwen3");
+    model.tensor("output.weight", &[WIDTH, 12], 0, &f32::INFINITY.to_le_bytes().repeat(WIDTH * 12));
+    assert!(repack(&folder, &model.finish()).unwrap_err().contains("output.weight"));
+
+    let file = small_model("qwen3").finish();
+    assert!(repack(&folder, &file[..file.len() - 4096]).unwrap_err().contains("leaves the file"));
+    // Nothing is left of a file that couldn't be packed.
+    let left = fs::read_dir(&folder).unwrap().map(|it| it.unwrap().file_name().to_string_lossy().into_owned());
+    assert!(left.collect::<Vec<_>>() == ["model.gguf"]);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Splits a model as llama.cpp does: the first file has the metadata, and the tensors are dealt out in order.
+fn split_model(model: &Writer, tensors: &[(String, Vec<usize>, u32, Vec<u8>)], count: usize) -> Vec<Vec<u8>> {
+    let mut parts: Vec<Writer> = (0..count).map(|_| Writer::default()).collect();
+    parts[0].values.extend_from_slice(&model.values);
+    parts[0].value_count = model.value_count;
+    for (index, part) in parts.iter_mut().enumerate() {
+        part.value("split.no", 2, &(index as u16).to_le_bytes());
+        part.value("split.count", 2, &(count as u16).to_le_bytes());
+        part.value("split.tensors.count", 5, &(tensors.len() as i32).to_le_bytes());
+    }
+    let each = tensors.len().div_ceil(count);
+    for (index, (name, shape, kind, bytes)) in tensors.iter().enumerate() {
+        parts[index / each].tensor(name, shape, *kind, bytes);
+    }
+    parts.into_iter().map(|it| it.finish()).collect()
+}
+
+/// A split model gives the container of the same model in one file, whichever of its files is named.
+#[test]
+fn packs_a_split_model() {
+    let folder = temporary("split");
+    let whole = small_model("qwen3");
+    let file = small_model("qwen3").finish();
+    let gguf = cli_core::gguf::Gguf::parse(&file).unwrap();
+    let tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)> = gguf
+        .tensors
+        .iter()
+        .map(|it| {
+            let shape = it.shape.iter().map(|&size| size as usize).collect();
+            (it.name.clone(), shape, it.kind, it.bytes(&file).to_vec())
+        })
+        .collect();
+    let expected = repack(&folder, &file).unwrap();
+
+    for count in [2, 3] {
+        let parts = split_model(&whole, &tensors, count);
+        let paths: Vec<String> = (1..count + 1).map(|it| format!("{folder}/m-{it:05}-of-{count:05}.gguf")).collect();
+        for (path, part) in paths.iter().zip(&parts) {
+            fs::write(path, part).unwrap();
+        }
+        let model = Model::open(&paths[0]).unwrap();
+        let container = load_or_repack_in(&folder, &model, 3).unwrap();
+        assert!(container[..] == expected[..], "{count} files are packed differently");
+        // The last file names the same model, which is found by its index.
+        let again = Model::open(&paths[count - 1]).unwrap();
+        assert!(again.stamp() == model.stamp());
+
+        // Another state of any file is another model.
+        let mut tuned = parts[count - 1].clone();
+        let middle = tuned.len() / 2;
+        tuned[middle] ^= 0xff;
+        fs::write(&paths[count - 1], &tuned).unwrap();
+        assert!(Model::open(&paths[0]).unwrap().stamp() != model.stamp());
+
+        fs::remove_file(&paths[1]).unwrap();
+        let error = Model::open(&paths[0]).err().unwrap();
+        assert!(error.contains("missing") && error.contains(&paths[1]), "{error}");
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}

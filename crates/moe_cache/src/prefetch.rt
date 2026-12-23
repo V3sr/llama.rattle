@@ -1,0 +1,103 @@
+//! What a layer has to copy before its experts can run.
+use crate::cache::ExpertCache;
+use crate::router::{MAX_EXPERTS, MAX_TOP_K, Route};
+
+/// How a model's experts are split between VRAM and host memory.
+#[derive(Copy, Clone)]
+pub struct OffloadConfig {
+    pub n_layers: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub vram_slots: usize,
+    /// Host memory that the device can read by DMA. Pages past it are still
+    /// planned, but marked as not pinned, so they need a staging copy.
+    pub pinned_ram_bytes: usize,
+    /// Copies that may be in flight at once.
+    pub max_parallel_slots: usize,
+}
+
+impl OffloadConfig {
+    /// Host pages: one per expert and layer. None if no such model can run.
+    ///
+    /// The slots have to hold a whole route, or placing its last expert could
+    /// evict its first.
+    pub fn host_slots(self) -> Option<usize> {
+        let routable = self.top_k > 0 && self.top_k <= MAX_TOP_K && self.top_k <= self.n_experts;
+        if !routable || self.n_experts > MAX_EXPERTS || self.n_layers == 0 {
+            return None;
+        }
+        if self.vram_slots < self.top_k || self.max_parallel_slots == 0 {
+            return None;
+        }
+        self.n_layers.checked_mul(self.n_experts)
+    }
+
+    pub fn cache(self, expert_bytes: usize) -> Option<ExpertCache> {
+        ExpertCache::new(self.vram_slots, self.host_slots()?, expert_bytes)
+    }
+}
+
+/// One expert of a layer's route.
+#[derive(Copy, Clone)]
+pub struct Transfer {
+    pub expert: usize,
+    pub weight: f32,
+    pub slot: usize,
+    /// Whether it is in VRAM already, so nothing is copied.
+    pub hit: bool,
+    pub host_offset: usize,
+    pub vram_offset: usize,
+    /// Whether the host page is within the pinned memory.
+    pub pinned: bool,
+    /// Copies of a wave may run at once. A wave starts when the last is done.
+    pub wave: usize,
+}
+
+#[derive(Drop)]
+pub struct LayerPlan {
+    pub transfers: Vec<Transfer>,
+    pub hits: usize,
+    pub misses: usize,
+    pub waves: usize,
+}
+
+/// Places a route's experts in the cache and says which need a copy. None if
+/// the layer, the route or the cache isn't one of this configuration's. The
+/// cache is unchanged then.
+pub fn plan_layer_prefetch(config: OffloadConfig, cache: &mut ExpertCache, layer: usize, route: &Route,
+                           expert_bytes: usize) -> Option<LayerPlan> {
+    let pages = config.host_slots()?;
+    if layer >= config.n_layers || pages != cache.host_slots() || config.vram_slots != cache.vram_slots() {
+        return None;
+    }
+    if route.count > config.top_k {
+        return None;
+    }
+    let base = layer.checked_mul(config.n_experts)?;
+    for &expert in route.experts.iter().take(route.count) {
+        if expert >= config.n_experts {
+            return None;
+        }
+    }
+    let mut plan = LayerPlan { transfers: Vec::with_capacity(MAX_TOP_K), hits: 0, misses: 0, waves: 0 };
+    for (&expert, &weight) in route.experts.iter().zip(route.weights.iter()).take(route.count) {
+        let page = base.checked_add(expert)?;
+        let put = cache.allocate_or_evict(page)?;
+        let host_offset = cache.host_offset(page)?;
+        let vram_offset = cache.vram_offset(put.slot)?;
+        let end = host_offset.checked_add(expert_bytes)?;
+        let mut wave = 0usize;
+        if put.hit {
+            plan.hits = plan.hits.checked_add(1)?;
+        } else {
+            wave = plan.misses.checked_div(config.max_parallel_slots)?;
+            plan.misses = plan.misses.checked_add(1)?;
+            plan.waves = wave.checked_add(1)?;
+        }
+        plan.transfers.push(Transfer {
+            expert, weight, slot: put.slot, hit: put.hit, host_offset, vram_offset,
+            pinned: end <= config.pinned_ram_bytes, wave,
+        });
+    }
+    Some(plan)
+}

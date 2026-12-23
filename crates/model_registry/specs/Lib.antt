@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌≤◌
+
+-- What `layers` layers take on the GPU, each with its own part of the KV cache.
+abbrev pub split_bytes : ℕ → ℕ → ℕ → ℕ
+split_bytes layers layer_bytes kv_bytes = layers * (layer_bytes + kv_bytes)
+
+-- `best` is at least each number of layers that the model has, that the caller
+-- allows and that fits the budget.
+abbrev pub is_most : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+is_most best n_layers requested budget layer_bytes kv_bytes =
+  (k : ℕ) → k ≤ n_layers → k ≤ requested → split_bytes k layer_bytes kv_bytes ≤ budget → k ≤ best

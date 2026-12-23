@@ -1,0 +1,28 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, length, true, ltb, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+
+-- Where a slot starts, in a table whose size has to be below `space`.
+abbrev pub slot_offset_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+slot_offset_spec space slot slots expert_bytes =
+  cond (ltb slot slots && ltb (slots * expert_bytes) space) (Some (slot * expert_bytes)) None
+
+-- Each slot is free, which is the number of pages, or holds a page that exists.
+abbrev pub pages_exist : ℕ → List ℕ → Type 0
+pages_exist pages resident = (i p : ℕ) → get_elem? resident i ≡ Some p → p ≤ pages
+
+-- No page is in two slots.
+abbrev pub no_page_twice : ℕ → List ℕ → Type 0
+no_page_twice pages resident =
+  (i j p : ℕ) → p < pages → get_elem? resident i ≡ Some p → get_elem? resident j ≡ Some p → i ≡ j
+
+-- What the routing loop keeps of the experts that it has picked: they exist,
+-- they are marked as used, and no two are the same.
+abbrev pub picked : ℕ → ℕ → List ℕ → List Bool → Type 0
+picked n count experts used =
+  (i e : ℕ) → i < count → get_elem? experts i ≡ Some e → (e < n) × (get_elem? used e ≡ Some true)
+
+abbrev pub all_distinct : ℕ → List ℕ → Type 0
+all_distinct count experts =
+  (i j e : ℕ) → i < j → j < count → get_elem? experts i ≡ Some e → get_elem? experts j ≢ Some e

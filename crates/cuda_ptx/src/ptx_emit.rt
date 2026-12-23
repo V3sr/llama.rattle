@@ -1,0 +1,117 @@
+//! No CUDA toolkit required. Returns a NUL-terminated image for cuModuleLoadData.
+//! argmax and RMSNorm use one thread per row, vec_add uses a 1D grid.
+pub fn utilities() -> Vec<u8> {
+    let mut image = br#".version 9.0
+.target sm_80
+.address_size 64
+
+.visible .entry vec_add_f32(.param .u64 x, .param .u64 y, .param .u64 dst, .param .u32 n)
+{
+    .reg .u32 r<5>;
+    .reg .u64 d<5>;
+    .reg .f32 f<3>;
+    .reg .pred p;
+    mov.u32 r0, %ctaid.x;
+    mov.u32 r1, %ntid.x;
+    mov.u32 r2, %tid.x;
+    mad.lo.u32 r3, r0, r1, r2;
+    ld.param.u32 r4, [n];
+    setp.ge.u32 p, r3, r4;
+    @p ret;
+    ld.param.u64 d0, [x];
+    ld.param.u64 d1, [y];
+    ld.param.u64 d2, [dst];
+    mul.wide.u32 d3, r3, 4;
+    add.u64 d0, d0, d3;
+    add.u64 d1, d1, d3;
+    add.u64 d2, d2, d3;
+    ld.global.f32 f0, [d0];
+    ld.global.f32 f1, [d1];
+    add.f32 f2, f0, f1;
+    st.global.f32 [d2], f2;
+    ret;
+}
+
+.visible .entry argmax_f32(.param .u64 x, .param .u64 ids, .param .u32 cols)
+{
+    .reg .u32 r<5>;
+    .reg .u64 d<5>;
+    .reg .f32 f<2>;
+    .reg .pred p;
+    mov.u32 r0, %ctaid.x;
+    ld.param.u32 r1, [cols];
+    ld.param.u64 d0, [x];
+    ld.param.u64 d1, [ids];
+    mul.wide.u32 d2, r0, 4;
+    add.u64 d1, d1, d2;
+    cvt.u64.u32 d3, r1;
+    mad.lo.u64 d0, d2, d3, d0;
+    mov.f32 f0, 0fFF800000;
+    mov.u32 r2, 0;
+    mov.u32 r3, 0;
+scan:
+    setp.ge.u32 p, r2, r1;
+    @p bra done;
+    ld.global.f32 f1, [d0];
+    setp.gt.f32 p, f1, f0;
+    @p mov.f32 f0, f1;
+    @p mov.u32 r3, r2;
+    add.u64 d0, d0, 4;
+    add.u32 r2, r2, 1;
+    bra scan;
+done:
+    st.global.u32 [d1], r3;
+    ret;
+}
+
+.visible .entry rmsnorm_f32(.param .u64 x, .param .u64 weight, .param .u64 dst,
+                            .param .u32 cols, .param .f32 eps)
+{
+    .reg .u32 r<4>;
+    .reg .u64 d<7>;
+    .reg .f32 f<6>;
+    .reg .pred p;
+    mov.u32 r0, %ctaid.x;
+    ld.param.u32 r1, [cols];
+    setp.eq.u32 p, r1, 0;
+    @p ret;
+    ld.param.u64 d0, [x];
+    ld.param.u64 d1, [weight];
+    ld.param.u64 d2, [dst];
+    mul.wide.u32 d3, r0, r1;
+    shl.b64 d3, d3, 2;
+    add.u64 d0, d0, d3;
+    add.u64 d2, d2, d3;
+    mov.u64 d4, d0;
+    mov.u32 r2, 0;
+    mov.f32 f0, 0f00000000;
+sum:
+    ld.global.f32 f1, [d4];
+    fma.rn.f32 f0, f1, f1, f0;
+    add.u64 d4, d4, 4;
+    add.u32 r2, r2, 1;
+    setp.lt.u32 p, r2, r1;
+    @p bra sum;
+    cvt.rn.f32.u32 f2, r1;
+    div.rn.f32 f0, f0, f2;
+    ld.param.f32 f3, [eps];
+    add.f32 f0, f0, f3;
+    rsqrt.approx.f32 f0, f0;
+apply:
+    ld.global.f32 f1, [d0];
+    ld.global.f32 f2, [d1];
+    mul.f32 f1, f1, f0;
+    mul.f32 f1, f1, f2;
+    st.global.f32 [d2], f1;
+    add.u64 d0, d0, 4;
+    add.u64 d1, d1, 4;
+    add.u64 d2, d2, 4;
+    sub.u32 r2, r2, 1;
+    setp.ne.u32 p, r2, 0;
+    @p bra apply;
+    ret;
+}
+"#.to_vec();
+    image.push(0);
+    image
+}

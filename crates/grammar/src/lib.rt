@@ -1,0 +1,19 @@
+//! Structured output: grammars that say which tokens may come next, JSON
+//! schemas as grammars, and the parts of a model's text that aren't its
+//! answer, which are its reasoning and its tool calls.
+//!
+//! `mask` is plain Rattle, where every function is total and has a contract.
+//! The other modules are safe code in the Rust dialect, so a bad index or an
+//! overflow aborts and is never undefined. They do no IO.
+
+#![targets("x86_64-linux")]
+
+pub mod gbnf;
+pub mod json;
+pub mod json_schema;
+pub mod mask;
+pub mod think;
+pub mod tool_call;
+
+#[cfg(test)]
+mod tests;

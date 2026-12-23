@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+-- No function with a contract has a loop, so there is no invariant to give.

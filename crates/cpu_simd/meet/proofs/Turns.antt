@@ -1,0 +1,140 @@
+-- `meet`'s code meets its contract.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use Argument, Implements, array, passed, shared, unique, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use
+    Registers, lane, r8, rax, rcx, rdi, rdx, rsi, size16, size32, size8
+from Rattle.meet.specs use IsMet, at, met
+from Rattle.meet.specs.Code use body, code, turn
+use Rattle.meet.crate.proofs.Bytes as B
+use Rattle.meet.crate.proofs.Cell as C
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev AreBytes : (count : ℕ) → List ℕ → Type 0
+AreBytes count all = (i : ℕ) → i < count → at all i < 256
+
+mod _ (w x s out : List ℕ)
+    (w-bytes : AreBytes 256 w) (x-bytes : AreBytes 512 x) (s-bytes : AreBytes 16 s)
+    (out-fits : (i : ℕ) → i < 128 → at out i < 2 ^ 32) where
+  abbrev wanted : ℕ → ℕ
+  wanted = met w x s out
+
+  abbrev pub arguments : List Argument
+  arguments = [ shared (array (unsigned size8) 256) w, shared (array (unsigned size8) 512) x,
+      shared (array (unsigned size8) 16) s, unique (array (unsigned size32) 128) out ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated 128 wanted, tt)
+
+  abbrev Has : (j vector : ℕ) → Type 0
+  Has = C.HasWeights w x w-bytes x-bytes
+
+  record Progress (entry : Entry) (t : ℕ) (now : Registers) (c : Contents) : Type 0 where
+    kept : saved now ≡ saved (registers_at entry)
+    registers :
+        (now.general rsi ≡ entry.general rsi)
+        × (now.general rcx ≡ entry.general rcx)
+        × (now.general rax ≡ 8 * t)
+        × t ≤ 16
+    has_weights :
+        Has 0 (now.vector 0) × Has 1 (now.vector 1) × Has 2 (now.vector 2) × Has 3 (now.vector 3)
+        × Has 4 (now.vector 4)
+        × Has 5 (now.vector 5)
+        × Has 6 (now.vector 6)
+        × Has 7 (now.vector 7)
+    has_scale : (m : ℕ) → m < 16 → lane size16 m (now.vector 8) ≡ at s m
+    has_source : (i : ℕ) → c 1 i ≡ at x i
+    filled : IsFilled (8 * t) (λ i. at out i) wanted (c 3)
+
+  mod _ (entry : Entry)
+      (bounds : entry.general rsi + 512 < 2 ^ 64 × entry.general rcx + 512 < 2 ^ 64) where
+    abbrev this : Job
+    this = job code call none entry
+
+    by_tokens : (left t : ℕ) (now : Registers) (c : Contents)
+        → 16 < t + left
+        → Progress entry t now c
+        → From this turn now c
+    by_tokens zero t now c is_enough known = absurd (omega known.registers)
+    by_tokens (suc left) t now c is_enough known =
+        let registers = known.registers in
+        run
+          (λ is_done. run (known.kept, tt,
+              (λ i is_in. known.filled.below i grind_qf ∙ sym (get_or-tabulated _ wanted i is_in),
+              tt)),
+            λ has_more.
+              let is_token : t < 16 = grind_qf in
+              within 1 (32 * t + 4 * 0) omega (
+              within 1 (32 * t + 4 * 1) omega (
+              within 1 (32 * t + 4 * 2) omega (
+              within 1 (32 * t + 4 * 3) omega (
+              within 1 (32 * t + 4 * 4) omega (
+              within 1 (32 * t + 4 * 5) omega (
+              within 1 (32 * t + 4 * 6) omega (
+              within 1 (32 * t + 4 * 7) omega (
+              within 3 (8 * t) omega (
+              within 3 (8 * t) omega (
+                by_tokens left (t + 1) _ _ omega (record {
+                  kept = known.kept;
+                  registers = omega;
+                  has_weights = known.has_weights;
+                  has_scale = known.has_scale;
+                  has_source = known.has_source;
+                  filled =
+                      let next : 8 * t + 8 ≡ 8 * (t + 1) = omega in
+                      let has = known.has_weights in
+                      rw (← next) (fills known.filled λ r is_row.
+                        let old = known.filled.above (8 * t + r) omega in
+                        C.turn-lane w x w-bytes x-bytes t is_token s out _ _ _ r _ s-bytes
+                          known.has_scale
+                          (λ m is_in. C.half-lane w x w-bytes x-bytes t is_token 0 _ _ _ _ _ _ _ _ m
+                            omega (has.0, has.1, has.2, has.3)
+                            (λ _ _. known.has_source _, λ _ _. known.has_source _,
+                              λ _ _. known.has_source _, λ _ _. known.has_source _) is_in)
+                          (λ m is_in. C.half-lane w x w-bytes x-bytes t is_token 4 _ _ _ _ _ _ _ _ m
+                            omega (has.4, has.5, has.6, has.7)
+                            (λ _ _. known.has_source _, λ _ _. known.has_source _,
+                              λ _ _. known.has_source _, λ _ _. known.has_source _) is_in)
+                          is_row old (rw old (out-fits (8 * t + r) omega)));
+                }))))))))))))
+
+  pub implements : Implements body arguments none λ _ left. IsMet w x s out left.0
+  implements = record {
+    result = tt;
+    left = (tabulated 128 wanted, tt);
+    is_valid = (tt, ((length-tabulated _ _,
+        λ i is_in. rw (get_or-tabulated 128 wanted i is_in) (mod-lt _ omega)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others valid each. (refl, λ i. (is_tabulated 128 wanted others.0 valid.1.0.0 each i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        within 0 (32 * 0) omega (
+        within 0 (32 * 1) omega (
+        within 0 (32 * 2) omega (
+        within 0 (32 * 3) omega (
+        within 0 (32 * 4) omega (
+        within 0 (32 * 5) omega (
+        within 0 (32 * 6) omega (
+        within 0 (32 * 7) omega (
+        within 2 0 omega (
+          by_tokens entry omega 17 0 _ _ omega (record {
+            kept = refl;
+            registers = omega;
+            has_weights = (C.has_weights w x w-bytes x-bytes 0 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 1 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 2 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 3 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 4 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 5 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 6 _ omega λ _ _. refl, C.has_weights w x w-bytes x-bytes 7 _ omega λ _ _. refl);
+            has_scale = λ m is_in.
+                let first : 0 + m ≡ m = omega in
+                B.widened-lane (λ k. at s (0 + k)) m is_in (rw first (s-bytes m is_in))
+                ∙ ap (at s) first;
+            has_source = λ _. refl;
+            filled = unfilled;
+          }))))))))));
+  }

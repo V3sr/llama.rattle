@@ -1,0 +1,88 @@
+//! What several texts and split layers need of the dense decoder. The weights are there once in each case, and only the
+//! contexts are apart.
+
+use std::ops::Range;
+
+use cli_core::lanes::Lanes;
+use cli_core::ngl::{Ends, LayerBackend};
+
+use crate::cpu_dense::{Session, State};
+
+/// One session with a context for each lane. The one at work is in the session, and its place in `parked` has another.
+pub struct DenseLanes<'a> {
+    session: &'a Session<'a>,
+    vocab: usize,
+    parked: Vec<State>,
+    at_work: usize,
+    logits: Vec<f32>,
+}
+
+impl<'a> DenseLanes<'a> {
+    /// The session has the first lane's context, and these are for the others.
+    pub fn new(session: &'a Session<'a>, vocab: usize, others: Vec<State>) -> DenseLanes<'a> {
+        let mut parked = vec![State::default()];
+        parked.extend(others);
+        DenseLanes { session, vocab, parked, at_work: 0, logits: Vec::new() }
+    }
+}
+
+impl Lanes for DenseLanes<'_> {
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    fn feed(&mut self, lane: usize, tokens: &[u32], start: usize, wants_logits: bool) -> Result<(), String> {
+        if lane >= self.parked.len() {
+            return Err(format!("there is no lane {lane}"));
+        }
+        if lane != self.at_work {
+            self.session.swap_state(&mut self.parked[self.at_work]);
+            self.session.swap_state(&mut self.parked[lane]);
+            self.at_work = lane;
+        }
+        self.session.feed(tokens, start, wants_logits);
+        if wants_logits {
+            self.session.logits_to(&mut self.logits);
+        }
+        Ok(())
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+}
+
+/// Some of the layers, on the CPU.
+pub struct DenseLayers<'a> {
+    pub session: &'a Session<'a>,
+    pub layers: Range<usize>,
+}
+
+impl LayerBackend for DenseLayers<'_> {
+    fn name(&self) -> &str {
+        "cpu"
+    }
+
+    fn layers(&self) -> Range<usize> {
+        self.layers.clone()
+    }
+
+    fn run_layers(&mut self, hidden: &mut Vec<f32>, start: usize) -> Result<(), String> {
+        self.session.run_layer_range(self.layers.clone(), hidden, start);
+        Ok(())
+    }
+}
+
+/// The embedding and the output, on the CPU.
+pub struct DenseEnds<'a>(pub &'a Session<'a>);
+
+impl Ends for DenseEnds<'_> {
+    fn embed(&mut self, tokens: &[u32], hidden: &mut Vec<f32>) {
+        self.0.embed(tokens, hidden);
+    }
+
+    fn finish_logits(&mut self, hidden: &[f32], logits: &mut Vec<f32>) {
+        self.0.finish_logits(hidden);
+        self.0.logits_to(logits);
+    }
+}

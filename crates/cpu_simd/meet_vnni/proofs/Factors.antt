@@ -1,0 +1,44 @@
+-- A factor that each row has once is the pair of factors that `meet` and `meet_six` take.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from Rattle.meet.specs use at, signed
+from Rattle.meet_vnni.specs use doubled, half_word, narrowed, word
+from native.List use get_or, length
+from native.Nat use mul-mod-mod
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub factor : List ℤ → (index : ℕ) → ℤ
+factor s r = get_or s r (pos 0)
+
+pub both : (f : ℤ → ℕ) (s : List ℤ) (r : ℕ)
+    → r < length s
+    → (at (doubled f s) (2 * r) ≡ f (factor s r)) × (at (doubled f s) (2 * r + 1) ≡ f (factor s r))
+both f [] r is_in = absurd omega
+both f (n ∷ rest) zero is_in = (refl, refl)
+both f (n ∷ rest) (suc r) is_in =
+    let earlier = both f rest r omega in
+    let even : 2 * suc r ≡ suc (suc (2 * r)) = omega in
+    let odd : 2 * suc r + 1 ≡ suc (suc (2 * r + 1)) = omega in
+    (rw even earlier.0, rw odd earlier.1)
+
+pub signed-narrowed : (n : ℕ) → n < 2 ^ 32 → signed (narrowed n) % 2 ^ 32 ≡ n
+signed-narrowed n fits = omega
+
+pub word-lt : (n : ℤ) → word n < 2 ^ 32
+word-lt (pos m) = omega
+word-lt (negsuc m) = omega
+
+-- `meet_six` multiplies by its 16 bits what the code multiplies by all 32.
+pub same-product : (a : ℕ) (n : ℤ) → a * signed (half_word n) % 2 ^ 32 ≡ a * word n % 2 ^ 32
+same-product a n =
+    sym (mul-mod-mod a (signed (half_word n)) (2 ^ 32))
+    ∙ ap (λ f. a * f % 2 ^ 32) (signed-narrowed (word n) (word-lt n))
+
+-- A factor from -32768 to 32767 has the 16 bits that `meet_six`'s callers give it.
+pub half_word-small : (n : ℕ) → n < 32768 → half_word (pos n) ≡ n
+half_word-small n small = omega
+
+pub half_word-negative : (n : ℕ) → n < 32768 → half_word (negsuc n) ≡ 65535 - n
+half_word-negative n small = omega

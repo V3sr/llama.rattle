@@ -1,0 +1,926 @@
+#![dialect(Rust)]
+
+use crate::gbnf::{Grammar, MAX_STACK, Matcher, Vocabulary};
+use crate::json::Json;
+use crate::json_schema::{self, SchemaGrammar};
+use crate::mask::{self, StackStep};
+use crate::think::{ThinkConfig, ThinkStream};
+use crate::tool_call::{self, Tool, ToolCall, ToolCallStream, ToolChoice, ToolStyle};
+
+fn grammar(source: &str) -> Grammar {
+    match Grammar::parse(source) {
+        Ok(grammar) => grammar,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// The error of a grammar, or nothing if it is valid.
+fn grammar_error(source: &str) -> String {
+    match Grammar::parse(source) {
+        Ok(_) => String::new(),
+        Err(error) => error,
+    }
+}
+
+fn is_match(grammar: &Grammar, text: &str) -> bool {
+    let mut matcher = Matcher::new(grammar);
+    matcher.accept_bytes(text.as_bytes()) && matcher.is_complete()
+}
+
+#[track_caller]
+fn check(source: &str, valid: &[&str], invalid: &[&str]) {
+    let grammar = grammar(source);
+    for text in valid {
+        assert!(is_match(&grammar, text), "{source} should match {text:?}");
+    }
+    for text in invalid {
+        assert!(!is_match(&grammar, text), "{source} shouldn't match {text:?}");
+    }
+}
+
+fn json(source: &str) -> Json {
+    match Json::parse(source) {
+        Ok(json) => json,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn schema(source: &str) -> SchemaGrammar {
+    match json_schema::compile(&json(source)) {
+        Ok(schema) => schema,
+        Err(error) => panic!("{source}: {error}"),
+    }
+}
+
+#[track_caller]
+fn check_schema(source: &str, valid: &[&str], invalid: &[&str]) {
+    let schema = schema(source);
+    for text in valid {
+        assert!(is_match(&schema.grammar, text), "{source} should allow {text}\n{}", schema.gbnf);
+        assert!(Json::parse(text).is_ok(), "{text} isn't JSON");
+    }
+    for text in invalid {
+        assert!(!is_match(&schema.grammar, text), "{source} shouldn't allow {text}\n{}", schema.gbnf);
+    }
+}
+
+#[track_caller]
+fn check_schema_error(source: &str, part: &str) {
+    match json_schema::compile(&json(source)) {
+        Ok(_) => panic!("{source} should be refused"),
+        Err(error) => assert!(error.contains(part), "{error}"),
+    }
+}
+
+fn vocabulary(tokens: &[&str], ends: &[usize]) -> Vocabulary {
+    let tokens: Vec<&[u8]> = tokens.iter().map(|it| it.as_bytes()).collect();
+    Vocabulary::new(&tokens, ends)
+}
+
+/// The tokens that may come next.
+fn allowed(matcher: &mut Matcher, vocabulary: &Vocabulary) -> Vec<usize> {
+    let mut mask = Vec::new();
+    let count = matcher.fill_mask(vocabulary, &mut mask);
+    let ids: Vec<usize> = (0..mask.len()).filter(|id| mask[*id]).collect();
+    assert_eq!(count, ids.len());
+    ids
+}
+
+// mask
+
+#[test]
+fn masked_logit_is_minus_infinity() {
+    assert!(mask::masked_logit() == f32::NEG_INFINITY);
+}
+
+#[test]
+fn mask_keeps_the_allowed_logits() {
+    let mut logits = [1.0f32, 2.0, 3.0, 4.0];
+    assert_eq!(mask::apply_allowed_mask(&mut logits, &[false, true, false, true]), Some(1));
+    assert!(logits == [f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY, 4.0]);
+}
+
+#[test]
+fn mask_that_leaves_nothing_changes_nothing() {
+    let mut logits = [1.0f32, 2.0];
+    assert_eq!(mask::apply_allowed_mask(&mut logits, &[false, false]), None);
+    assert_eq!(mask::apply_allowed_mask(&mut logits, &[]), None);
+    assert!(logits == [1.0, 2.0]);
+}
+
+#[test]
+fn mask_and_logits_can_differ_in_length() {
+    let mut logits = [1.0f32, 2.0, 3.0];
+    assert_eq!(mask::apply_allowed_mask(&mut logits, &[true]), Some(0));
+    assert!(logits == [1.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+    let mut logits = [1.0f32];
+    assert_eq!(mask::apply_allowed_mask(&mut logits, &[false, true, true]), None);
+    assert!(logits == [1.0]);
+}
+
+#[test]
+fn token_ids_are_checked() {
+    let mut mask = [false, false];
+    assert!(mask::allow_token(&mut mask, 1));
+    assert!(!mask::allow_token(&mut mask, 2));
+    assert!(!mask::allow_token(&mut mask, usize::MAX));
+    assert!(mask == [false, true]);
+    assert_eq!(mask::mask_allowed_count(&mask), 1);
+    assert!(!mask::is_valid_token_id(0, 0));
+}
+
+#[test]
+fn stack_and_fuel_are_bounded() {
+    let mut stack = Vec::new();
+    let mut fuel = 10usize;
+    assert_eq!(mask::advance_grammar_step(&mut stack, &mut fuel, StackStep::Call(5, 9), 1), Some(5));
+    assert_eq!(mask::advance_grammar_step(&mut stack, &mut fuel, StackStep::Call(5, 9), 1), None);
+    assert_eq!(mask::advance_grammar_step(&mut stack, &mut fuel, StackStep::Return, 1), Some(9));
+    assert_eq!(mask::advance_grammar_step(&mut stack, &mut fuel, StackStep::Return, 1), None);
+    let mut empty = 0usize;
+    assert_eq!(mask::advance_grammar_step(&mut stack, &mut empty, StackStep::Jump(3), 1), None);
+    assert!(mask::stack_push_bounded(&mut stack, 1, 1));
+    assert!(!mask::stack_push_bounded(&mut stack, 2, 1));
+    assert_eq!(stack, vec![1u32]);
+}
+
+// gbnf
+
+#[test]
+fn literals_and_alternatives() {
+    check(r#"root ::= "yes" | "no" | """#, &["yes", "no", ""], &["y", "yesno", "Yes"]);
+}
+
+#[test]
+fn quantifiers() {
+    check(r#"root ::= "a"* "b"+ "c"?"#, &["b", "aabbc", "bc"], &["a", "c", "abcc"]);
+    check(r#"root ::= "a"{2}"#, &["aa"], &["a", "aaa"]);
+    check(r#"root ::= "a"{2,}"#, &["aa", "aaaaa"], &["a", ""]);
+    check(r#"root ::= ("ab"){1,3}"#, &["ab", "ababab"], &["", "aba", "abababab"]);
+    check(r#"root ::= "a"{0,0} "b""#, &["b"], &["ab"]);
+}
+
+#[test]
+fn repetition_of_something_empty_ends() {
+    check(r#"root ::= (("a"?)*)+ "b""#, &["b", "aaab"], &["", "a"]);
+}
+
+#[test]
+fn classes() {
+    check("root ::= [a-z0-9_]+", &["ab_9"], &["", "A", "a b"]);
+    check("root ::= [^a-c]", &["d", "\n", "\u{e9}", "\u{1f600}"], &["a", "b", "c", "dd"]);
+    check(r"root ::= [\]\\\x41\u00e9-]", &["]", "\\", "A", "\u{e9}", "-"], &["B", "x"]);
+    check("root ::= .", &["a", "\n", "\u{10ffff}"], &["", "ab"]);
+}
+
+#[test]
+fn ranges_beyond_ascii() {
+    check("root ::= [\u{3b1}-\u{3c9}]+", &["\u{3b1}\u{3c9}\u{3bc}"], &["a", "\u{3b0}", "\u{3ca}"]);
+    // Across every length of UTF-8, and around the surrogates.
+    let source = r"root ::= [\x7e-\U0001F600]";
+    let inside = ["~", "\u{7f}", "\u{80}", "\u{7ff}", "\u{800}", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10000}", "\u{1f600}"];
+    check(source, &inside, &["}", "\u{1f601}", "\u{10ffff}"]);
+    let mut matcher = Matcher::new(&grammar(source));
+    // The start of a surrogate, and of an overlong form.
+    assert!(!matcher.accept_bytes(&[0xed, 0xa0]));
+    assert!(!matcher.accept_bytes(&[0xe0, 0x80]));
+    assert!(!matcher.accept_bytes(&[0xc0]));
+}
+
+#[test]
+fn every_range_of_code_points_is_exact() {
+    let edges = [0x61u32, 0x7f, 0x80, 0x7ff, 0x800, 0xfff, 0x1000, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x3ffff, 0x10ffff];
+    for low in edges {
+        for high in edges {
+            if low > high {
+                continue;
+            }
+            let grammar = grammar(&format!("root ::= [\\U{low:08x}-\\U{high:08x}]"));
+            for edge in edges {
+                for code in edge - 1..=edge + 1 {
+                    let Some(c) = char::from_u32(code) else {
+                        continue;
+                    };
+                    let text = String::from(c);
+                    assert_eq!(is_match(&grammar, &text), low <= code && code <= high, "{low:x} {high:x} {code:x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn comments_and_line_ends() {
+    let source = "# a list\r\nroot ::= # the items\n  item (\n \",\" item # more\n )* |\n \"none\"\n\nitem ::= [a-z]+\n";
+    check(source, &["a,bc", "none"], &["", "a,"]);
+}
+
+#[test]
+fn rules_can_nest() {
+    let source = r#"root ::= "(" root ")" | "x""#;
+    check(source, &["x", "((x))"], &["((x)", "()"]);
+}
+
+#[test]
+fn invalid_grammars_are_refused() {
+    for (source, part) in [
+        ("", "no rule `root`"),
+        ("a ::= \"x\"", "no rule `root`"),
+        ("root ::= other", "no rule `other`"),
+        ("root ::= \"a\"\nroot ::= \"b\"", "defined twice"),
+        ("root ::= \"a", "no end"),
+        ("root ::= [a", "no end"),
+        ("root ::= []", "no characters"),
+        ("root ::= [z-a]", "wrong way round"),
+        ("root ::= (\"a\"", "expected `)`"),
+        ("root ::= \"a\")", "expected the end"),
+        ("root ::= \"a\"{3,1}", "wrong way round"),
+        ("root ::= \"a\"{x}", "expected a number"),
+        ("root ::= \"a\"**", "two quantifiers"),
+        ("root ::= *", "expected the end"),
+        ("root = \"a\"", "expected `::=`"),
+        ("root ::= \"\\q\"", "unknown escape"),
+        ("root ::= \"\\ud800\"", "isn't a character"),
+        ("root ::= \"\\Uffffffff\"", "isn't a character"),
+        ("root ::= \"a\"\n!", "line 2"),
+    ] {
+        let error = grammar_error(source);
+        assert!(error.contains(part), "{source:?} gave {error:?}");
+    }
+}
+
+#[test]
+fn left_recursion_is_refused() {
+    for source in [
+        "root ::= root \"a\" | \"b\"",
+        "root ::= a\na ::= b \"x\"\nb ::= a | \"y\"",
+        // The rule before the recursion can be empty.
+        "root ::= blank root | \"a\"\nblank ::= \" \"*",
+        "root ::= a root\na ::= b\nb ::= \"\"",
+        "root ::= (root)*",
+        "root ::= root",
+    ] {
+        assert!(grammar_error(source).contains("left recursive"), "{source}");
+    }
+}
+
+#[test]
+fn adversarial_grammars_are_bounded() {
+    let deep = format!("root ::= {}\"a\"{}", "(".repeat(100_000), ")".repeat(100_000));
+    assert!(grammar_error(&deep).contains("nest too deeply"));
+    let huge = format!("root ::= {}\"a\"{}", "(".repeat(8), "){1000}".repeat(8));
+    assert!(grammar_error(&huge).contains("too large"));
+    let empty = format!("root ::= {}\"\"{}", "(".repeat(8), "){1000}".repeat(8));
+    assert!(grammar_error(&empty).contains("too large"));
+    assert!(grammar_error("root ::= \"a\"{99999999999999999999999}").contains("too long"));
+}
+
+#[test]
+fn nesting_stops_at_the_stack_limit() {
+    let grammar = grammar(r#"root ::= "(" root ")" | "x""#);
+    let mut matcher = Matcher::new(&grammar);
+    let mut depth = 0;
+    while matcher.accept_bytes(b"(") {
+        depth += 1;
+        assert!(depth <= MAX_STACK);
+    }
+    assert!(depth + 1 >= MAX_STACK);
+    assert!(matcher.was_limited());
+    // The text can still be finished.
+    assert!(matcher.accept_bytes(b"x"));
+    assert!(matcher.accept_bytes(")".repeat(depth).as_bytes()));
+    assert!(matcher.is_complete());
+}
+
+#[test]
+fn right_recursion_needs_no_stack() {
+    let grammar = grammar(r#"root ::= "a" root | "b""#);
+    let mut matcher = Matcher::new(&grammar);
+    assert!(matcher.accept_bytes("a".repeat(20_000).as_bytes()));
+    assert!(matcher.accept_bytes(b"b"));
+    assert!(matcher.is_complete() && matcher.must_end() && !matcher.was_limited());
+}
+
+#[test]
+fn ambiguity_doesn_t_explode() {
+    // Each `a` can be read in many ways, with ever more places to be in.
+    let grammar = grammar("root ::= (x x | x)* \"b\"\nx ::= \"a\" x \"a\"? | \"a\"");
+    let mut matcher = Matcher::new(&grammar);
+    for _ in 0..300 {
+        if !matcher.accept_bytes(b"a") {
+            break;
+        }
+    }
+    // It ends, whatever it says.
+    let _ = matcher.accept_bytes(b"b");
+    let tokens: Vec<String> = (1..200).map(|it| "a".repeat(it)).collect();
+    let tokens: Vec<&str> = tokens.iter().map(|it| it.as_str()).collect();
+    let vocabulary = vocabulary(&tokens, &[]);
+    assert!(allowed(&mut Matcher::new(&grammar), &vocabulary).contains(&0));
+}
+
+#[test]
+fn large_vocabularies() {
+    let mut tokens = vec![String::from("\""), String::from("{\"")];
+    let letters: Vec<String> = (b'a'..=b'z').map(|it| String::from(it as char)).collect();
+    for a in &letters {
+        tokens.push(a.clone());
+        for b in &letters {
+            tokens.push(format!("{a}{b}"));
+            for c in &letters {
+                tokens.push(format!("{a}{b}{c}"));
+                tokens.push(format!("{a}{b}{c}\""));
+            }
+        }
+    }
+    let tokens: Vec<&str> = tokens.iter().map(|it| it.as_str()).collect();
+    let vocabulary = vocabulary(&tokens, &[]);
+    let schema = schema(r#"{"type":"object","properties":{"abc":{"type":"string"}},"required":["abc"]}"#);
+    let mut matcher = Matcher::new(&schema.grammar);
+    assert_eq!(allowed(&mut matcher, &vocabulary), vec![1usize]);
+    assert!(matcher.accept_bytes(b"{\""));
+    // `a`, `ab`, `abc` and `abc"`.
+    assert_eq!(allowed(&mut matcher, &vocabulary).len(), 4);
+    assert!(matcher.accept_bytes(b"abc\":\""));
+    for _ in 0..20 {
+        // Even `{"`, which is a brace and the end of the string.
+        assert_eq!(allowed(&mut matcher, &vocabulary).len(), tokens.len());
+        assert!(matcher.accept_bytes(b"xyz"));
+    }
+}
+
+#[test]
+fn allowed_bytes_follow_utf_8() {
+    let mut matcher = Matcher::new(&grammar("root ::= [\u{e9}\u{ea}] \"!\""));
+    let next = |matcher: &Matcher| -> Vec<usize> {
+        let bytes = matcher.allowed_bytes();
+        (0..256).filter(|it| bytes[*it]).collect()
+    };
+    assert_eq!(next(&matcher), vec![0xc3usize]);
+    assert!(matcher.accept_bytes(&[0xc3]));
+    assert_eq!(next(&matcher), vec![0xa9usize, 0xaa]);
+    assert!(matcher.accept_bytes(&[0xa9]));
+    assert_eq!(next(&matcher), vec![b'!' as usize]);
+}
+
+#[test]
+fn bytes_that_don_t_fit_change_nothing() {
+    let mut matcher = Matcher::new(&grammar(r#"root ::= "abc""#));
+    assert!(matcher.accept_bytes(b"a"));
+    assert!(!matcher.accept_bytes(b"bx"));
+    assert!(matcher.accept_bytes(b"bc"));
+    assert!(matcher.is_complete());
+    assert!(!matcher.accept_bytes(b"c"));
+}
+
+#[test]
+fn tokens_are_filtered() {
+    let vocabulary = vocabulary(&["a", "ab", "abc", "abd", "b", "", "<end>", "x"], &[6]);
+    let mut matcher = Matcher::new(&grammar(r#"root ::= "abc" | "a""#));
+    assert_eq!(allowed(&mut matcher, &vocabulary), vec![0usize, 1, 2]);
+    assert!(!matcher.accept_token(&vocabulary, 6));
+    assert!(!matcher.accept_token(&vocabulary, 5));
+    assert!(!matcher.accept_token(&vocabulary, 99));
+    assert!(matcher.accept_token(&vocabulary, 0));
+    // The text may end here or go on.
+    assert_eq!(allowed(&mut matcher, &vocabulary), vec![4usize, 6]);
+    assert!(matcher.accept_token(&vocabulary, 6));
+}
+
+#[test]
+fn tokens_can_split_characters() {
+    let tokens: [&[u8]; 5] = [&[0xf0, 0x9f], &[0x98, 0x80], &[0x98], &[0x80], &[0x81]];
+    let vocabulary = Vocabulary::new(&tokens, &[]);
+    let mut matcher = Matcher::new(&grammar("root ::= \"\u{1f600}\""));
+    assert_eq!(allowed(&mut matcher, &vocabulary), vec![0usize]);
+    assert!(matcher.accept_token(&vocabulary, 0));
+    assert_eq!(allowed(&mut matcher, &vocabulary), vec![1usize, 2]);
+    assert!(matcher.accept_token(&vocabulary, 2));
+    assert_eq!(allowed(&mut matcher, &vocabulary), vec![3usize]);
+}
+
+#[test]
+fn constrain_masks_the_logits() {
+    let vocabulary = vocabulary(&["a", "b", "<end>"], &[2]);
+    let mut matcher = Matcher::new(&grammar(r#"root ::= "b""#));
+    // More logits than tokens, as when a model's table is padded.
+    let mut logits = [5.0f32, 1.0, 4.0, 9.0];
+    assert_eq!(matcher.constrain(&vocabulary, &mut logits), Some(1));
+    assert!(logits == [f32::NEG_INFINITY, 1.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+    assert!(matcher.accept_token(&vocabulary, 1));
+    let mut logits = [5.0f32, 1.0, 4.0];
+    assert_eq!(matcher.constrain(&vocabulary, &mut logits), Some(2));
+}
+
+#[test]
+fn constrain_without_a_valid_token_changes_nothing() {
+    let vocabulary = vocabulary(&["a"], &[]);
+    let mut matcher = Matcher::new(&grammar(r#"root ::= "b""#));
+    let mut logits = [5.0f32];
+    assert_eq!(matcher.constrain(&vocabulary, &mut logits), None);
+    assert!(logits == [5.0]);
+}
+
+/// Compares each mask with trying the tokens one by one, along random texts.
+#[test]
+fn masks_agree_with_single_tokens() {
+    let schema = schema(r#"{"type":"object","properties":{"a":{"type":["string","null"]},"b":{"type":"array","items":{"type":"number"}}},"required":["b"],"additionalProperties":{"type":"boolean"}}"#);
+    let tokens = [
+        "{", "}", "{\"", "\"", "\":", "a", "b", "a\"", "\"a\":", "\"b\":", "\"b\": [", " ", "\n", "\n  ", ",", ", \"", "[", "]", "]}", "1",
+        "0", "12", "-", ".5", "1.5e", "e+", "true", "tru", "e", "null", "\\", "\\n", "u00", "x", "\u{e9}", "\",", ":", "<end>",
+    ];
+    let vocabulary = vocabulary(&tokens, &[37]);
+    let mut state = 1u64;
+    for _ in 0..40 {
+        let mut matcher = Matcher::new(&schema.grammar);
+        for _ in 0..40 {
+            let ids = allowed(&mut matcher, &vocabulary);
+            for id in 0..tokens.len() {
+                let mut other = Matcher::new(&schema.grammar);
+                std::mem::swap(&mut other, &mut matcher);
+                let is_allowed = if id == 37 { other.is_complete() } else { fits(&mut other, tokens[id]) };
+                std::mem::swap(&mut other, &mut matcher);
+                assert_eq!(ids.contains(&id), is_allowed, "{}", tokens[id]);
+            }
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let Some(id) = ids.get((state >> 33) as usize % ids.len().max(1)) else {
+                break;
+            };
+            if *id == 37 {
+                break;
+            }
+            assert!(matcher.accept_token(&vocabulary, *id));
+        }
+    }
+}
+
+/// Whether a text fits, one byte at a time by the set of allowed bytes. The
+/// matcher is left as it was.
+fn fits(matcher: &mut Matcher, text: &str) -> bool {
+    // A byte that fits is followed by one that never does, so nothing moves.
+    let mut bytes = Vec::new();
+    for byte in text.bytes() {
+        bytes.push(byte);
+        let mut probe = bytes.clone();
+        probe.push(0xff);
+        assert!(!matcher.accept_bytes(&probe));
+    }
+    matcher.would_accept(&bytes)
+}
+
+// json
+
+#[test]
+fn json_keeps_order_and_numbers() {
+    let source = r#"{"b":1.50e+3,"a":[true,null,-0,"\u00e9\ud83d\ude00\n\u0001"],"c":{}}"#;
+    let expected = "{\"b\":1.50e+3,\"a\":[true,null,-0,\"\u{e9}\u{1f600}\\n\\u0001\"],\"c\":{}}";
+    assert_eq!(json(source).compact(), expected);
+    assert_eq!(json(r#"{"a":[1,2]}"#).spaced(), r#"{"a": [1, 2]}"#);
+    assert_eq!(json(r#"{"a":1,"a":2}"#).get("a"), Some(&Json::Number(String::from("2"))));
+}
+
+#[test]
+fn invalid_json_is_refused() {
+    for source in ["", "{", "[1,]", "{\"a\"}", "01", "1.", "-", "+1", "nul", "\"a", "\"\\x\"", "\"\n\"", "1 2", "{a:1}", "\"\\u12\"", "NaN"] {
+        assert!(Json::parse(source).is_err(), "{source:?}");
+    }
+    assert!(Json::parse(&"[".repeat(100_000)).is_err());
+    assert_eq!(Json::parse_lenient("\"a\nb\""), Ok(Json::text("a\nb")));
+}
+
+// json_schema
+
+#[test]
+fn any_object() {
+    let valid = ["{}", "{ }", r#"{"a": 1}"#, r#"{"a":{"b":[1,-2.5e3,true,null,"x\n\u00e9"]},"c":[]}"#, "{\n  \"a\": 1\n}"];
+    check_schema(r#"{"type":"object"}"#, &valid, &["", "[]", "1", "{", r#"{"a"}"#, r#"{"a":01}"#, r#"{"a":1,}"#, "{} "]);
+}
+
+#[test]
+fn scalars() {
+    check_schema(r#"{"type":"integer"}"#, &["0", "-12", "123"], &["1.5", "01", "", "-", "1e3"]);
+    check_schema(r#"{"type":"number"}"#, &["0", "-1.5", "1e10", "2.5E-3"], &[".5", "1.", "e1", "00"]);
+    check_schema(r#"{"type":"boolean"}"#, &["true", "false"], &["True", "1"]);
+    check_schema(r#"{"type":"null"}"#, &["null"], &["", "nil"]);
+    let strings = [r#""""#, r#""a\"b\\""#, "\"\u{e9}\u{1f600}\"", r#""\ud83d\ude00""#];
+    check_schema(r#"{"type":"string"}"#, &strings, &["\"a\nb\"", r#""\x""#, r#""\ud83d""#, r#""\ude00""#, "a", "\""]);
+    check_schema(r#"{"type":["string","null"]}"#, &["null", "\"a\""], &["1"]);
+    check_schema(r#"{"type":"integer","nullable":true}"#, &["null", "3"], &["\"a\""]);
+    check_schema("true", &["1", "[{}]"], &["", "x"]);
+    check_schema("{}", &["1", "[{}]"], &["", "x"]);
+}
+
+#[test]
+fn string_lengths() {
+    let source = r#"{"type":"string","minLength":2,"maxLength":3}"#;
+    check_schema(source, &[r#""ab""#, "\"\u{e9}\u{e9}\u{e9}\"", r#""\n\u0041""#, r#""a\ud83d\ude00""#], &[r#""a""#, r#""abcd""#, r#""""#]);
+    check_schema(r#"{"type":"string","minLength":1}"#, &[r#""abcdef""#], &[r#""""#]);
+}
+
+#[test]
+fn lists() {
+    check_schema(r#"{"type":"array","items":{"type":"integer"}}"#, &["[]", "[1]", "[1, 2,3]", "[ 1 ]"], &["[1,]", "[\"a\"]", "[,1]"]);
+    check_schema(r#"{"items":{"type":"integer"},"minItems":2,"maxItems":3}"#, &["[1,2]", "[1,2,3]"], &["[]", "[1]", "[1,2,3,4]"]);
+    check_schema(r#"{"type":"array","maxItems":1}"#, &["[]", "[{}]"], &["[1,2]"]);
+    check_schema(r#"{"type":"array","maxItems":0}"#, &["[]"], &["[1]"]);
+    check_schema(r#"{"type":"array","minItems":1}"#, &["[1]", "[1,2,3]"], &["[]"]);
+}
+
+#[test]
+fn required_and_optional_properties() {
+    let source = r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"},"c":{"type":"null"}},"required":["b"]}"#;
+    let valid = [r#"{"b":"x"}"#, r#"{"a":1,"b":"x"}"#, r#"{"b":"x","c":null}"#, r#"{ "a": 1, "b": "x", "c": null }"#];
+    let invalid = ["{}", r#"{"a":1}"#, r#"{"b":1}"#, r#"{"b":"x","a":1}"#, r#"{"b":"x","d":1}"#, r#"{"b":"x","b":"x"}"#, r#"{"b":"x",}"#, r#"{,"b":"x"}"#];
+    check_schema(source, &valid, &invalid);
+    let source = r#"{"properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#;
+    check_schema(source, &["{}", r#"{"a":1}"#, r#"{"b":1}"#, r#"{"a":1,"b":2}"#], &[r#"{"b":1,"a":2}"#, r#"{"c":1}"#]);
+    // A name that is required but not declared.
+    check_schema(r#"{"type":"object","required":["x"]}"#, &[r#"{"x":1}"#, r#"{"x":[],"y":2}"#], &["{}", r#"{"y":2}"#]);
+    check_schema(r#"{"type":"object","additionalProperties":false}"#, &["{}"], &[r#"{"a":1}"#]);
+    check_schema(r#"{"properties":{"a\"\n/\u00e9":{"type":"null"}}}"#, &["{\"a\\\"\\n/\u{e9}\":null}"], &[r#"{"a":null}"#]);
+}
+
+#[test]
+fn additional_properties() {
+    let source = r#"{"properties":{"ab":{"type":"integer"},"ac":{"type":"integer"}},"required":["ab"],"additionalProperties":{"type":"boolean"}}"#;
+    let valid = [
+        r#"{"ab":1}"#, r#"{"ab":1,"x":true}"#, r#"{"ab":1,"ac":2,"a":true,"abc":false}"#, r#"{"ab":1,"":true}"#,
+        r#"{"ab":1,"x\n":true}"#, "{\"ab\":1,\"\u{e9}\":true}",
+    ];
+    // An escape would otherwise allow a declared name with another type.
+    let invalid = [r#"{"x":true}"#, r#"{"ab":true}"#, r#"{"ab":1,"ac":true}"#, r#"{"ab":1,"x":1}"#, r#"{"ab":1,"\u0061c":true}"#, r#"{"ab":1,"a\u0063":true}"#];
+    check_schema(source, &valid, &invalid);
+    check_schema(r#"{"type":"object","additionalProperties":{"type":"integer"}}"#, &["{}", r#"{"a":1,"b":2}"#], &[r#"{"a":"x"}"#]);
+    check_schema(r#"{"properties":{"a":false},"additionalProperties":true}"#, &["{}", r#"{"b":1}"#], &[r#"{"a":1}"#]);
+}
+
+#[test]
+fn enums_and_constants() {
+    check_schema(r#"{"enum":["a","b\"",1,null,true]}"#, &[r#""a""#, r#""b\"""#, "1", "null", "true"], &["a", "2", "false"]);
+    check_schema(r#"{"type":"string","enum":["a",1]}"#, &[r#""a""#], &["1"]);
+    check_schema(r#"{"const":{"k":[1]}}"#, &[r#"{"k":[1]}"#], &["{}"]);
+}
+
+#[test]
+fn unions() {
+    let source = r#"{"anyOf":[{"type":"integer"},{"type":"object","properties":{"a":{"type":"null"}},"required":["a"]}],"description":"d"}"#;
+    check_schema(source, &["1", r#"{"a":null}"#], &["{}", "null"]);
+    check_schema(r#"{"oneOf":[{"type":"integer"},{"type":"null"}]}"#, &["1", "null"], &["true"]);
+    check_schema(r#"{"allOf":[{"type":"integer"}]}"#, &["1"], &["null"]);
+}
+
+#[test]
+fn references_can_recurse() {
+    let source = r##"{"$defs":{"node":{"type":"object","properties":{"v":{"type":"integer"},"next":{"anyOf":[{"$ref":"#/$defs/node"},{"type":"null"}]}},"required":["v","next"]}},"$ref":"#/$defs/node"}"##;
+    check_schema(source, &[r#"{"v":1,"next":null}"#, r#"{"v":1,"next":{"v":2,"next":null}}"#], &["null", r#"{"v":1}"#]);
+    let tree = r##"{"type":"object","properties":{"kids":{"type":"array","items":{"$ref":"#"}}},"required":["kids"]}"##;
+    check_schema(tree, &[r#"{"kids":[{"kids":[]},{"kids":[]}]}"#], &[r#"{"kids":[1]}"#]);
+    check_schema(r##"{"definitions":{"a/b":{"type":"null"}},"properties":{"x":{"$ref":"#/definitions/a~1b"}}}"##, &[r#"{"x":null}"#], &[r#"{"x":1}"#]);
+}
+
+#[test]
+fn unsupported_schemas_are_refused() {
+    check_schema_error("false", "no value is valid");
+    check_schema_error("3", "isn't a schema");
+    check_schema_error(r#"{"not":{}}"#, "`not`");
+    check_schema_error(r#"{"properties":{"a":{"patternProperties":{}}}}"#, "/properties/a");
+    check_schema_error(r#"{"type":"thing"}"#, "unknown type");
+    check_schema_error(r#"{"type":[]}"#, "no type");
+    check_schema_error(r#"{"enum":[]}"#, "no value is valid");
+    check_schema_error(r#"{"anyOf":[]}"#, "isn't empty");
+    check_schema_error(r#"{"anyOf":[{}],"properties":{}}"#, "`properties` beside `anyOf`");
+    check_schema_error(r#"{"allOf":[{},{}]}"#, "more than one");
+    check_schema_error(r##"{"$ref":"#/$defs/x"}"##, "names nothing");
+    check_schema_error(r#"{"$ref":"other.json"}"#, "start with `#`");
+    check_schema_error(r##"{"$ref":"#"}"##, "left recursive");
+    check_schema_error(r#"{"type":"array","minItems":2,"maxItems":1}"#, "is less than");
+    check_schema_error(r#"{"type":"string","minLength":-1}"#, "whole number");
+    check_schema_error(r#"{"required":["a"],"additionalProperties":false}"#, "isn't allowed");
+}
+
+#[test]
+fn keywords_that_aren_t_enforced_are_listed() {
+    let source = r#"{"title":"t","properties":{"z":{"type":"string","pattern":"a+","minLength":1,"minimum":3},"n":{"type":"integer","minimum":0}},"x-other":1}"#;
+    assert_eq!(schema(source).unenforced, ["/x-other", "/properties/z/pattern", "/properties/n/minimum"]);
+    assert_eq!(schema(r#"{"type":"array","maxItems":100000000000000000000000}"#).unenforced, ["/maxItems"]);
+    assert!(schema(r#"{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}"#).unenforced.is_empty());
+}
+
+#[test]
+fn large_schemas_compile() {
+    let mut members = Vec::new();
+    for index in 0..500 {
+        members.push(format!("\"field_{index}\":{{\"type\":\"integer\"}}"));
+    }
+    let source = format!("{{\"properties\":{{{}}},\"additionalProperties\":true}}", members.join(","));
+    check_schema(&source, &["{}", r#"{"field_499":1}"#, r#"{"field_0":1,"field_250":2,"other":"x"}"#], &[r#"{"field_7":"x"}"#]);
+}
+
+#[test]
+fn response_formats() {
+    let compile = |source: &str| json_schema::response_format(&json(source));
+    assert!(matches!(compile("null"), Ok(None)));
+    assert!(matches!(compile(r#"{"type":"text"}"#), Ok(None)));
+    let Ok(Some(object)) = compile(r#"{"type":"json_object"}"#) else {
+        panic!("json_object should compile");
+    };
+    assert!(is_match(&object.grammar, r#"{"a":[1]}"#) && !is_match(&object.grammar, "[1]"));
+    for source in [
+        r#"{"type":"json_schema","json_schema":{"name":"n","strict":true,"schema":{"type":"integer"}}}"#,
+        r#"{"type":"json_schema","name":"n","schema":{"type":"integer"}}"#,
+        r#"{"type":"json_object","schema":{"type":"integer"}}"#,
+    ] {
+        let Ok(Some(schema)) = compile(source) else {
+            panic!("{source} should compile");
+        };
+        assert!(is_match(&schema.grammar, "12") && !is_match(&schema.grammar, "{}"));
+    }
+    assert!(compile(r#"{"type":"json_schema","json_schema":{"name":"n"}}"#).is_err());
+    assert!(compile(r#"{"type":"yaml"}"#).is_err());
+    assert!(compile("3").is_err());
+}
+
+/// The highest logits spell something else, and the result is still valid.
+#[test]
+fn sampling_with_a_schema_gives_valid_json() {
+    let schema = schema(r#"{"type":"object","properties":{"city":{"enum":["Oslo","Paris"]},"days":{"type":"integer"}},"required":["city","days"]}"#);
+    let tokens = ["Sure", ":", "{", "\"", "city", "\":", " \"", "Par", "is", "Oslo", ",", "days", "7", "}", "<end>", "\n"];
+    let vocabulary = vocabulary(&tokens, &[14]);
+    let mut matcher = Matcher::new(&schema.grammar);
+    let mut text = String::new();
+    for _ in 0..30 {
+        let mut logits: Vec<f32> = (0..tokens.len()).map(|it| 20.0 - it as f32).collect();
+        // The end is likely, and blanks and digits aren't.
+        logits[14] = 30.0;
+        logits[12] = -5.0;
+        logits[15] = -9.0;
+        assert!(matcher.constrain(&vocabulary, &mut logits).is_some());
+        let mut best = 0;
+        for id in 0..logits.len() {
+            if logits[id] > logits[best] {
+                best = id;
+            }
+        }
+        if best == 14 {
+            break;
+        }
+        assert!(matcher.accept_token(&vocabulary, best));
+        text.push_str(tokens[best]);
+    }
+    assert_eq!(text, r#"{"city":"Paris","days":7}"#);
+}
+
+// think
+
+/// Everything that a stream gives for these parts.
+fn think(config: ThinkConfig, parts: &[&str]) -> (String, String) {
+    let mut stream = ThinkStream::new(config);
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    for part in parts {
+        let delta = stream.push(part);
+        reasoning.push_str(&delta.reasoning_content);
+        content.push_str(&delta.content);
+    }
+    let delta = stream.finish();
+    reasoning.push_str(&delta.reasoning_content);
+    content.push_str(&delta.content);
+    (reasoning, content)
+}
+
+/// Checks a text whole, by character, and split at each place.
+#[track_caller]
+fn check_think(config: ThinkConfig, text: &str, reasoning: &str, content: &str) {
+    let expected = (String::from(reasoning), String::from(content));
+    assert_eq!(think(config.clone(), &[text]), expected);
+    let letters: Vec<String> = text.chars().map(|c| String::from(c)).collect();
+    let letters: Vec<&str> = letters.iter().map(|it| it.as_str()).collect();
+    assert_eq!(think(config.clone(), &letters), expected);
+    for (at, _) in text.char_indices() {
+        assert_eq!(think(config.clone(), &[&text[..at], &text[at..]]), expected, "split at {at}");
+    }
+}
+
+#[test]
+fn reasoning_is_split_from_the_answer() {
+    check_think(ThinkConfig::new(), "<think>\nI add.\n\nThen </b>.\n</think>\n\nIt is 4.\n", "I add.\n\nThen </b>.", "It is 4.\n");
+    check_think(ThinkConfig::new(), "\n<think></think>Hi", "", "Hi");
+    check_think(ThinkConfig::new(), "<think>\n\n</think>\n\nHi", "", "Hi");
+}
+
+#[test]
+fn reasoning_that_the_prompt_opened() {
+    check_think(ThinkConfig::inside(), "I add.\n</think>\n4", "I add.", "4");
+    check_think(ThinkConfig::inside(), "<think>\nI add.</think>4", "I add.", "4");
+    check_think(ThinkConfig::inside(), "I never stop", "I never stop", "");
+}
+
+#[test]
+fn answers_without_reasoning() {
+    check_think(ThinkConfig::new(), "  a < b", "", "  a < b");
+    check_think(ThinkConfig::new(), "<thin", "", "<thin");
+    check_think(ThinkConfig::new(), "The tag <think> opens, </think> closes.", "", "The tag <think> opens, </think> closes.");
+    check_think(ThinkConfig::new(), "", "", "");
+}
+
+#[test]
+fn unfinished_reasoning_is_kept() {
+    check_think(ThinkConfig::new(), "<think>so </thi", "so </thi", "");
+}
+
+#[test]
+fn reasoning_between_answers() {
+    let config = ThinkConfig { is_interleaved: true, ..ThinkConfig::new() };
+    check_think(config, "<think>a</think>b<think>c</think>d <thin", "a\nc", "bd <thin");
+}
+
+#[test]
+fn other_tags() {
+    let config = ThinkConfig { open: String::from("[THINK]"), close: String::from("[/THINK]"), ..ThinkConfig::new() };
+    check_think(config, "[THINK]a[/THINK]b", "a", "b");
+}
+
+#[test]
+fn text_is_given_as_soon_as_it_is_known() {
+    let mut stream = ThinkStream::new(ThinkConfig::new());
+    assert!(stream.push("<th").is_empty() && stream.push("ink>").is_empty() && stream.is_thinking());
+    assert_eq!(stream.push("one").reasoning_content, "one");
+    assert_eq!(stream.push(" two<").reasoning_content, " two");
+    assert_eq!(stream.push("3 </").reasoning_content, "<3");
+    assert!(stream.push("think>").is_empty() && !stream.is_thinking());
+    assert_eq!(stream.push("done <").content, "done <");
+}
+
+#[test]
+fn characters_split_between_tokens() {
+    let mut stream = ThinkStream::new(ThinkConfig::inside());
+    assert!(stream.push_bytes(&[0xf0, 0x9f]).is_empty());
+    assert_eq!(stream.push_bytes(&[0x98, 0x80]).reasoning_content, "\u{1f600}");
+    assert_eq!(stream.push_bytes(b"</think>a\xffb").content, "a\u{fffd}b");
+    assert!(stream.push_bytes(&[0xc3]).is_empty());
+    assert_eq!(stream.finish().content, "\u{fffd}");
+}
+
+// tool_call
+
+fn tools() -> Vec<Tool> {
+    let source = r#"[{"type":"function","function":{"name":"get_weather","description":"Gets it","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},{"name":"Bash","input_schema":{"type":"object"}},{"type":"function","name":"now"}]"#;
+    match tool_call::parse_tools(&json(source)) {
+        Ok(tools) => tools,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn calls(parts: &[&str]) -> (String, Vec<ToolCall>) {
+    let mut stream = ToolCallStream::new(&tools(), 7);
+    let (mut content, mut calls) = (String::new(), Vec::new());
+    for part in parts {
+        let delta = stream.push(part);
+        content.push_str(&delta.content);
+        calls.extend(delta.calls);
+    }
+    let delta = stream.finish();
+    content.push_str(&delta.content);
+    calls.extend(delta.calls);
+    assert_eq!(stream.has_calls(), !calls.is_empty());
+    (content, calls)
+}
+
+/// Checks a text whole, by character, and split at each place.
+#[track_caller]
+fn check_calls(text: &str, content: &str, expected: &[(&str, &str)]) {
+    let whole = calls(&[text]);
+    let found: Vec<(&str, &str)> = whole.1.iter().map(|it| (it.name.as_str(), it.arguments_json.as_str())).collect();
+    assert_eq!(found, expected);
+    assert_eq!(whole.0, content);
+    let letters: Vec<String> = text.chars().map(|c| String::from(c)).collect();
+    let letters: Vec<&str> = letters.iter().map(|it| it.as_str()).collect();
+    assert_eq!(calls(&letters), whole);
+    for (at, _) in text.char_indices() {
+        assert_eq!(calls(&[&text[..at], &text[at..]]), whole, "split at {at}");
+    }
+}
+
+#[test]
+fn tagged_calls() {
+    let text = "Let me look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n</tool_call>";
+    check_calls(text, "Let me look.", &[("get_weather", r#"{"city":"Oslo"}"#)]);
+    let two = "<tool_call>{\"name\":\"now\"}</tool_call>\n<tool_call>{\"name\":\"other\",\"arguments\":{}}</tool_call>\nDone < 1";
+    check_calls(two, "Done < 1", &[("now", "{}"), ("other", "{}")]);
+}
+
+#[test]
+fn a_closing_tag_can_be_missing_or_inside_a_string() {
+    check_calls("<tool_call>{\"name\":\"now\",\"arguments\":{}}", "", &[("now", "{}")]);
+    let inside = r#"<tool_call>{"name":"Bash","arguments":{"command":"echo \"</tool_call>}\""}}</tool_call>"#;
+    check_calls(inside, "", &[("Bash", r#"{"command":"echo \"</tool_call>}\""}"#)]);
+}
+
+#[test]
+fn bare_calls() {
+    check_calls(r#"{"name": "get_weather", "parameters": {"city": "Oslo"}}"#, "", &[("get_weather", r#"{"city":"Oslo"}"#)]);
+    check_calls("<|python_tag|>{\"name\":\"now\",\"parameters\":{}}; {\"name\":\"now\"}\n", "", &[("now", "{}"), ("now", "{}")]);
+    check_calls(r#"[{"name":"now"},{"type":"function","function":{"name":"Bash","arguments":"{\"command\": \"ls\"}"}}]"#, "", &[("now", "{}"), ("Bash", r#"{"command":"ls"}"#)]);
+}
+
+#[test]
+fn json_that_isn_t_a_call_is_content() {
+    for text in [
+        r#"{"name": "Ada", "age": 36}"#, r#"{"city": "Oslo"}"#, "[1, 2]", "[a link](x) and more", "{", "{\"name\": \"now\"",
+        r#"I would call {"name":"now"}"#, "a <tool_cal", " \n x ", "[]", "{}",
+    ] {
+        check_calls(text, text, &[]);
+    }
+}
+
+#[test]
+fn broken_calls_are_content() {
+    for text in [
+        "<tool_call>now()</tool_call>", "<tool_call>{\"name\":\"now\",\"arguments\":[1]}</tool_call>", "<tool_call>{\"name\":\"now\",}</tool_call>",
+        "<tool_call>{\"arguments\":{}}</tool_call>", "<tool_call>{\"name\":\"now\",\"argu", "<tool_call>",
+        "<tool_call>{\"name\":\"now\",\"arguments\":\"not json\"}</tool_call>", "<tool_call>[]</tool_call>",
+    ] {
+        check_calls(text, text, &[]);
+    }
+}
+
+#[test]
+fn arguments_with_raw_line_ends() {
+    let text = "<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"a\nb\t\u{e9}\",\"n\":1.0}}</tool_call>";
+    check_calls(text, "", &[("Bash", "{\"command\":\"a\\nb\\t\u{e9}\",\"n\":1.0}")]);
+}
+
+#[test]
+fn other_json_isn_t_held_back() {
+    let mut stream = ToolCallStream::new(&tools(), 1);
+    assert_eq!(stream.push(r#"{"ci"#).content, r#"{"ci"#);
+    assert_eq!(stream.push(r#"ty":"#).content, r#"ty":"#);
+}
+
+#[test]
+fn ids_are_unique_and_repeatable() {
+    let text = "{\"name\":\"now\"}{\"name\":\"now\"}";
+    let first = calls(&[text]).1;
+    assert_eq!(first, calls(&[text]).1);
+    assert!(first[0].id != first[1].id);
+    let mut other = ToolCallStream::new(&tools(), 8);
+    let other = other.push(text).calls;
+    assert!(other[0].id != first[0].id && other[0].id != first[1].id && other[1].id != first[0].id);
+    for call in first.iter().chain(other.iter()) {
+        assert!(call.id.len() == 29 && call.id.starts_with("call_"));
+        assert!(call.id[5..].bytes().all(|it| it.is_ascii_alphanumeric()));
+    }
+}
+
+#[test]
+fn calls_as_json() {
+    let call = ToolCall { id: String::from("call_1"), name: String::from("Bash"), arguments_json: String::from(r#"{"command":"ls"}"#) };
+    let expected = r#"{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}}"#;
+    assert_eq!(call.to_json().compact(), expected);
+    assert!(call.to_delta_json(2).compact().starts_with(r#"{"index":2,"id":"call_1","#));
+    // What is written into the prompt is read back as the same call.
+    for style in [ToolStyle::Qwen, ToolStyle::Hermes, ToolStyle::Llama] {
+        let again = calls(&[&call.to_prompt(style)]).1;
+        assert!(again.len() == 1 && again[0].name == call.name && again[0].arguments_json == call.arguments_json);
+    }
+    assert_eq!(tool_call::format_tool_result("7", ToolStyle::Qwen), "<tool_response>\n7\n</tool_response>");
+}
+
+#[test]
+fn tools_in_the_prompt() {
+    let tools = tools();
+    let format = |choice: ToolChoice, style: ToolStyle| match tool_call::format_tools(&tools, &choice, style) {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => String::from("none"),
+        Err(error) => error,
+    };
+    let line = r#"{"type": "function", "function": {"name": "get_weather", "description": "Gets it", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}"#;
+    let qwen = format(ToolChoice::Auto, ToolStyle::Qwen);
+    assert!(qwen.starts_with("# Tools\n\nYou may call one or more functions"));
+    assert!(qwen.contains(&format!("<tools>\n{line}\n{{")));
+    assert!(qwen.ends_with("<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"));
+    assert!(format(ToolChoice::Auto, ToolStyle::Hermes).contains(line));
+    assert!(format(ToolChoice::Auto, ToolStyle::Llama).contains("\"parameters\": dictionary"));
+    assert!(format(ToolChoice::Required, ToolStyle::Qwen).ends_with("You must call at least one function."));
+    assert!(format(ToolChoice::Function(String::from("Bash")), ToolStyle::Llama).ends_with("You must call the function `Bash`."));
+    assert!(format(ToolChoice::Function(String::from("x")), ToolStyle::Qwen).contains("isn't given"));
+    assert_eq!(format(ToolChoice::None, ToolStyle::Qwen), "none");
+    assert_eq!(tool_call::format_tools(&[], &ToolChoice::Auto, ToolStyle::Qwen), Ok(None));
+    assert!(tool_call::format_tools(&[], &ToolChoice::Required, ToolStyle::Qwen).is_err());
+}
+
+#[test]
+fn tool_requests() {
+    let choice = |source: &str| tool_call::parse_tool_choice(&json(source));
+    assert_eq!(choice("null"), Ok(ToolChoice::Auto));
+    assert_eq!(choice(r#""none""#), Ok(ToolChoice::None));
+    assert_eq!(choice(r#""required""#), Ok(ToolChoice::Required));
+    assert_eq!(choice(r#"{"type":"any"}"#), Ok(ToolChoice::Required));
+    for source in [r#"{"type":"function","function":{"name":"f"}}"#, r#"{"type":"function","name":"f"}"#, r#"{"type":"tool","name":"f"}"#] {
+        assert_eq!(choice(source), Ok(ToolChoice::Function(String::from("f"))));
+    }
+    assert!(choice(r#""maybe""#).is_err() && choice(r#"{"type":"function"}"#).is_err() && choice("1").is_err());
+    let tools = |source: &str| tool_call::parse_tools(&json(source));
+    assert_eq!(tools("null"), Ok(Vec::new()));
+    assert!(tools("{}").is_err() && tools("[{}]").is_err() && tools(r#"[{"name":"a"},{"name":"a"}]"#).is_err());
+    assert!(tools(r#"[{"name":"a","parameters":3}]"#).is_err());
+}

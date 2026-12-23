@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+-- All total functions are straight-line. Their bounds need no loop hypotheses.

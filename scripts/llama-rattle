@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# Runs llama.rattle from any folder, on the GPU if there is one and on the CPU otherwise.
+#
+#     llama-rattle [--cpu|--gpu] [COMMAND] [OPTIONS]
+#     llama-rattle -hf OWNER/REPO[:QUANT] [COMMAND] [OPTIONS]
+#     llama-rattle doctor
+#     llama-rattle --version
+#
+#     llama-rattle -hf Qwen/Qwen3-0.6B-GGUF:Q8_0 run --chat -p "Hello"
+#     llama-rattle serve -m model.gguf --port 8080
+#
+# It takes the commands and options of llama-rattle-cpu and llama-rattle-gpu: see `llama-rattle help`.
+#
+#     -hf OWNER/REPO[:QUANT]   a model from Hugging Face (Q4_K_M), which is downloaded if it isn't there yet
+#     --cpu, --gpu             picks the program. Without these, `-ngl 0` means the CPU.
+#     doctor                   says what this machine has, and what is missing
+#
+#     LLAMA_RATTLE_BIN         the folder of the programs, if they aren't beside this script, a folder above, or in PATH
+#     LLAMA_RATTLE_ISA         `avx2` keeps the CPU's program to AVX2. Without it (`auto`), a processor with AVX-512 VNNI
+#                              gets llama-rattle-cpu-v4, which gives the same tokens.
+#     HF_TOKEN                 for a private or gated repo
+set -euo pipefail
+
+VERSION="0.1.0"
+MIN_DRIVER_MAJOR=580
+
+fail() {
+    echo "llama-rattle: $*" >&2
+    exit 1
+}
+
+usage() {
+    sed -n '2,/^set -/{/^#/s/^# \{0,1\}//p;}' "$SELF"
+}
+
+# ---- Where things are
+
+# Follows links by hand, since `readlink -f` isn't everywhere.
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do
+    TARGET="$(readlink "$SELF")"
+    [[ "$TARGET" == /* ]] || TARGET="$(dirname "$SELF")/$TARGET"
+    SELF="$TARGET"
+done
+DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+SELF="$DIR/$(basename "$SELF")"
+ROOT="$(dirname "$DIR")"
+
+# What llama-rattle-cpu-v4 runs on. On any other processor it would die of an illegal instruction.
+V4_FLAGS="avx512f avx512dq avx512cd avx512bw avx512vl avx512vbmi avx512_vbmi2 avx512_vnni avx512_vpopcntdq"
+
+# Whether every core has all of those. Linux leaves out what the system hasn't turned on. Any doubt means no.
+has_v4() {
+    case "${LLAMA_RATTLE_ISA:-auto}" in
+        auto) ;;
+        avx2) return 1 ;;
+        *) echo "llama-rattle: LLAMA_RATTLE_ISA is \`auto\` or \`avx2\`, so \`$LLAMA_RATTLE_ISA\` means \`avx2\`" >&2; return 1 ;;
+    esac
+    awk -v need="$V4_FLAGS" '
+        BEGIN { count = split(need, names, " ") }
+        /^flags[ \t]*:/ {
+            seen = 1
+            for (i = 1; i <= count; i++) if (!index($0 " ", " " names[i] " ")) missing = 1
+        }
+        END { exit !(seen && !missing) }
+    ' /proc/cpuinfo 2> /dev/null
+}
+
+# Prints the path of the CPU's program. The one for AVX-512 VNNI only counts beside the other, so that both are
+# of the same version.
+find_cpu() {
+    local path v4
+    path="$(find_program cpu)" || return 1
+    case "$path" in
+        *_cpu) v4="${path}_v4" ;;
+        *) v4="$path-v4" ;;
+    esac
+    if [[ -f "$v4" && -x "$v4" ]] && has_v4; then path="$v4"; fi
+    echo "$path"
+}
+
+# Prints the path of llama-rattle-cpu or llama-rattle-gpu. Bazel's names have underscores.
+find_program() {
+    local name="llama-rattle-$1" path
+    for path in ${LLAMA_RATTLE_BIN:+"$LLAMA_RATTLE_BIN/$name"} "$DIR/$name" "$ROOT/$name" \
+        "$ROOT/bazel-bin/llama_rattle_$1"; do
+        if [[ -f "$path" && -x "$path" ]]; then
+            echo "$path"
+            return
+        fi
+    done
+    command -v "$name"
+}
+
+find_gpu() {
+    find_program gpu
+}
+
+# Prints the folder of the GPU's kernels.
+find_ptx() {
+    local path
+    for path in "$DIR/ptx" "$ROOT/ptx" ${LLAMA_RATTLE_BIN:+"$LLAMA_RATTLE_BIN/ptx"}; do
+        if [[ -f "$path/sm86_dense_gqa.ptx" ]]; then
+            echo "$path"
+            return
+        fi
+    done
+    return 1
+}
+
+# ---- What the machine has
+
+WSL_DRIVER=/usr/lib/wsl/lib
+
+is_wsl() {
+    grep -qi microsoft /proc/sys/kernel/osrelease 2> /dev/null
+}
+
+find_libcuda() {
+    local path
+    for path in "$WSL_DRIVER" /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib; do
+        if [[ -e "$path/libcuda.so.1" ]]; then
+            echo "$path/libcuda.so.1"
+            return
+        fi
+    done
+    { ldconfig -p 2> /dev/null || /sbin/ldconfig -p 2> /dev/null; } |
+        awk '$1 == "libcuda.so.1" { path = $NF } END { if (path == "") exit 1; print path }'
+}
+
+find_smi() {
+    command -v nvidia-smi || { [[ -x "$WSL_DRIVER/nvidia-smi" ]] && echo "$WSL_DRIVER/nvidia-smi"; }
+}
+
+# Prints the name, the driver's version and the memory of each GPU.
+list_gpus() {
+    local smi
+    smi="$(find_smi)" || return 1
+    # A driver that hangs must not hang this too.
+    if command -v timeout > /dev/null; then smi="timeout 10 $smi"; fi
+    $smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2> /dev/null | grep .
+}
+
+# Prints the first GPU's NVIDIA driver version string (e.g. "610.88"), if nvidia-smi reports one.
+driver_version() {
+    local smi ver
+    smi="$(find_smi)" || return 1
+    if command -v timeout > /dev/null; then smi="timeout 10 $smi"; fi
+    ver="$($smi --query-gpu=driver_version --format=csv,noheader 2> /dev/null | head -n 1 | tr -d '[:space:]')"
+    [[ -n "$ver" ]] || return 1
+    echo "$ver"
+}
+
+# Returns 0 if an NVIDIA driver version is detected and its major version is below MIN_DRIVER_MAJOR.
+driver_too_old() {
+    local ver major
+    ver="$(driver_version)" || return 1
+    major="${ver%%.*}"
+    [[ "$major" =~ ^[0-9]+$ ]] || return 1
+    ((major < MIN_DRIVER_MAJOR))
+}
+
+# The program opens libcuda.so.1 itself, so that and a device are what it needs. nvidia-smi is only asked for details.
+has_gpu() {
+    find_libcuda > /dev/null || return 1
+    if is_wsl; then [[ -e /dev/dxg ]]; else [[ -e /dev/nvidiactl ]] || list_gpus > /dev/null; fi
+}
+
+# How to get the GPU to work.
+gpu_fix() {
+    if is_wsl; then
+        if [[ ! -e /dev/dxg ]]; then
+            echo "WSL passes no GPU on: /dev/dxg is missing. This needs WSL 2 (\`wsl -l -v\` in Windows says which it is) and"
+            echo "a current kernel (\`wsl --update\`)."
+        else
+            echo "$WSL_DRIVER/libcuda.so.1 is missing. Install NVIDIA's driver in Windows, from https://www.nvidia.com/drivers,"
+            echo "and then restart WSL. Don't install a Linux driver inside of WSL."
+        fi
+    elif [[ "$(uname -s)" != Linux ]]; then
+        echo "llama-rattle-gpu only runs on Linux and in WSL 2."
+    else
+        echo "No NVIDIA driver was found: there is no libcuda.so.1, or no device for it. Install the driver from your"
+        echo "distribution, such as with \`sudo ubuntu-drivers install\`, restart, and check it with \`nvidia-smi\`."
+    fi
+}
+
+count_threads() {
+    getconf _NPROCESSORS_ONLN 2> /dev/null || nproc 2> /dev/null || echo unknown
+}
+
+doctor() {
+    local problems=0 path kind gpus system threads
+    system="$(uname -s) $(uname -r) $(uname -m)"
+    if [[ -r /etc/os-release ]]; then
+        system="$(. /etc/os-release && echo "${PRETTY_NAME:-Linux}"), $system"
+    fi
+    threads="$(count_threads)"
+    echo "llama.rattle $VERSION"
+    echo "system:      $system"
+    if is_wsl; then
+        echo "WSL:         yes, /dev/dxg is $([[ -e /dev/dxg ]] && echo there || echo missing)"
+    else
+        echo "WSL:         no"
+    fi
+    echo "CPU threads: $threads"
+
+    if path="$(find_libcuda)"; then echo "libcuda:     $path"; else echo "libcuda:     not found"; fi
+    if gpus="$(list_gpus)"; then
+        while IFS= read -r path; do echo "GPU:         $path"; done <<< "$gpus"
+    else
+        echo "GPU:         nvidia-smi tells of none"
+    fi
+    for kind in cpu gpu; do
+        if path="$(find_"$kind")"; then
+            echo "$kind program: $path"
+        else
+            echo "$kind program: not found"
+            problems=$((problems + 1))
+        fi
+    done
+    if path="$(find_ptx)"; then
+        echo "GPU kernels: $path"
+    else
+        echo "GPU kernels: not found"
+        problems=$((problems + 1))
+    fi
+    echo "models:      $(cache_folder)"
+    echo
+
+    if has_gpu; then
+        if driver_too_old; then
+            local drv
+            drv="$(driver_version || echo unknown)"
+            echo "NVIDIA driver $drv is too old for the GPU kernels (PTX 9.0 needs driver $MIN_DRIVER_MAJOR or newer)."
+            echo "Update the NVIDIA driver to $MIN_DRIVER_MAJOR+, or run on CPU with --cpu or -ngl 0."
+            problems=$((problems + 1))
+        else
+            echo "Models run on the GPU, unless you add --cpu or -ngl 0."
+        fi
+    else
+        echo "Models run on the CPU. For the GPU:"
+        gpu_fix
+    fi
+    if ((problems > 0)); then
+        echo "Something is missing. A release has the programs and ptx/ in one folder, and scripts/ in it. In the source, build"
+        echo "them with \`bazel build //:llama_rattle_cpu //:llama_rattle_cpu_v4 //:llama_rattle_gpu\`, or set LLAMA_RATTLE_BIN"
+        echo "to their folder."
+        return 1
+    fi
+}
+
+cache_folder() {
+    if [[ "${XDG_CACHE_HOME:-}" == /* ]]; then
+        echo "$XDG_CACHE_HOME/llama.rattle/hf"
+    else
+        echo "${HOME:-~}/.cache/llama.rattle/hf"
+    fi
+}
+
+# ---- The command line
+
+PLACE=""
+MODEL=""
+HAS_PTX=""
+LAYERS=""
+WORDS=()
+
+# The first word can be a command of this script.
+case "${1:-}" in
+    "") usage >&2; exit 1 ;;
+    doctor) doctor; exit ;;
+    version) echo "llama.rattle $VERSION"; exit ;;
+    -h | --help | help)
+        usage
+        if PROGRAM="$(find_cpu)"; then echo; "$PROGRAM" --help; fi
+        exit
+        ;;
+esac
+
+# Options that take a value, so that a prompt that looks like one of this script's options stays a prompt.
+takes_value() {
+    case "$1" in
+        --chat | --ignore-end | --suffix-anchor | --jinja | -i | --interactive | --spec | --no-spec) return 1 ;;
+        # Its value is optional, and is a word of its own here.
+        -fa | --flash-attn | --moe-cache-fit) return 1 ;;
+        # The flags of the GPU's program.
+        --spec-tree | --disk-stream | --warmup) return 1 ;;
+        -*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+while (($# > 0)); do
+    case "$1" in
+        --version | -V) echo "llama.rattle $VERSION"; exit ;;
+        --cpu | --gpu) PLACE="${1#--}"; shift; continue ;;
+        -hf | -hfr | --hf-repo)
+            (($# > 1)) || fail "\`$1\` needs a model, such as \`$1 Qwen/Qwen3-0.6B-GGUF:Q8_0\`"
+            MODEL="$2"
+            shift 2
+            continue
+            ;;
+        --ptx) HAS_PTX=yes ;;
+        -ngl | --n-gpu-layers | --gpu-layers) LAYERS="${2:-}" ;;
+    esac
+    WORDS+=("$1")
+    if takes_value "$1" && (($# > 1)); then
+        WORDS+=("$2")
+        shift
+    fi
+    shift
+done
+
+if [[ -z "$PLACE" ]]; then
+    # Only the CPU's program has that command.
+    if [[ "$LAYERS" == 0 || "${WORDS[0]:-}" == verify-gguf ]]; then
+        PLACE=cpu
+    elif has_gpu; then
+        PLACE=gpu
+    else
+        PLACE=cpu
+        { echo "llama-rattle: running on the CPU, since there is no GPU to use. \`--cpu\` leaves this out."; gpu_fix; } >&2
+    fi
+elif [[ "$PLACE" == gpu ]] && ! has_gpu; then
+    gpu_fix >&2
+    exit 1
+fi
+
+PROGRAM="$(find_"$PLACE")" ||
+    fail "there is no llama-rattle-$PLACE beside this script, a folder above, in bazel-bin or in PATH. \`llama-rattle doctor\` says more."
+
+if [[ -n "$MODEL" ]]; then
+    [[ -f "$DIR/llama-rattle-hf.sh" ]] || fail "\`-hf\` needs llama-rattle-hf.sh in $DIR"
+    # Without a quant it picks Q4_K_M first. It prints each part of the model, and the first one names the others.
+    FILES="$(bash "$DIR/llama-rattle-hf.sh" "$MODEL")" || exit 1
+    WORDS+=(-m "${FILES%%$'\n'*}")
+fi
+
+if [[ "$PLACE" == gpu ]] && driver_too_old; then
+    DRV="$(driver_version || echo unknown)"
+    fail "NVIDIA driver $DRV is too old for the PTX 9.0 GPU kernels (needs driver $MIN_DRIVER_MAJOR or newer). Update the driver, or pass --cpu / -ngl 0."
+fi
+
+if [[ "$PLACE" == gpu && -z "$HAS_PTX" ]]; then
+    PTX="$(find_ptx)" || fail "the GPU's kernels are missing: there is no ptx/ in $DIR or $ROOT"
+    WORDS+=(--ptx "$PTX")
+fi
+
+exec "$PROGRAM" "${WORDS[@]}"

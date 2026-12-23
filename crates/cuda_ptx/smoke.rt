@@ -1,0 +1,533 @@
+//! Manual check from the repository root with trusted PTX and model inputs.
+//! gpu_smoke TARGET [DRAFT|- [PROMPT_IDS [decode|edit_w64|measure|greedy|q4|q4-reuse|q4-dflash]]]
+//! tree-suite takes slash-separated prompts, each a comma-separated list.
+//! It times AR, DFlash and tree verification, then forces a displaced child
+//! and checks logits before and after a fresh decode. Muse prompts of at
+//! least 400 tokens also run both suffix widths with 512 generated tokens.
+//! For Muse, greedy and q4 modes zero the draft payload before opening.
+//! q4 takes a prefix length and generates 64 tokens. q4-reuse times
+//! 64 decode steps repeatedly on a single populated prefix. q4-dflash
+//! retains the draft and checks the same continuation against greedy.
+//! For either reuse mode, pass prefix,capacity to overallocate the cache.
+//! Use "-" for a recurrent target with prompt IDs. Discard the first timed trial.
+//! Decode generates 128 tokens and edit_w64 generates 1024.
+//! Decode also checks prefill and cache codecs. The recurrent target checks rollback.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use cuda_ptx::{Images, KvQuant, Package, Status, dense_gpu, hybrid_gpu, qwen_hybrid_gpu};
+use cuda_ptx::suffix_anchor::SuffixAnchor;
+use std::time::Instant;
+
+// For slow mounted drives, pipe the two model files in order and use
+// stdin=SIZE for each path. Sizes are in bytes. Do not time model loading.
+fn read(path: &str) -> Status<Vec<u8>> {
+    use std::io::Read;
+    if let Some(size) = path.strip_prefix("stdin=") {
+        let count = size.parse::<usize>().map_err(|_| -10)?;
+        if count == 0 || count > 32usize << 30 { return Err(-10); }
+        let mut bytes = vec![0u8; count];
+        std::io::stdin().read_exact(&mut bytes).map_err(|_| -10)?;
+        return Ok(bytes);
+    }
+    std::fs::read(path).map_err(|_| -10)
+}
+
+// Optional comma-separated prompt IDs exercise fixed-length greedy decoding.
+// Report raw samples, excluding the first token and one warmup from decode time.
+fn benchmark(e: &mut cuda_ptx::Engine, prompt: &[u32], edit: bool) -> Status<()> {
+    let limit = if edit { 1024 } else { 128 };
+    let mut reference = Vec::new();
+    let mut parity = true;
+    for trial in 0..5 {
+        e.reset();
+        let mut history = SuffixAnchor::default();
+        for &id in prompt { history.push(id); }
+        let start = Instant::now();
+        let mut id = e.prefill_tokens(prompt)?;
+        let prefill = start.elapsed().as_nanos() as u64;
+        let mut output = vec![id];
+        let mut steps = 0;
+        let start = Instant::now();
+        while output.len() < limit {
+            if trial == 0 {
+                output.push(e.prefill(id)?);
+            } else if edit {
+                history.push(id);
+                let r = e.step_suffix_anchor(&history, 64)?;
+                output.extend_from_slice(&r.tokens[..r.count as usize]);
+                for &t in &r.tokens[..r.count as usize-1] { history.push(t); }
+            } else {
+                let (tokens, forwards) = e.step_many(id, (limit-output.len()).max(16))?;
+                output.extend_from_slice(&tokens);
+                steps += forwards-1;
+            }
+            id = output[output.len()-1];
+            steps += 1;
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        if trial <= 1 && !edit {
+            let logits = e.logits_host()?;
+            if logits != e.logits_host()? ||
+               !logits.iter().all(|v| v.is_finite() && *v <= logits[id as usize]) {
+                return Err(-12);
+            }
+        }
+        output.truncate(limit);
+        if trial == 0 {
+            println!("greedy={output:?}");
+            reference = output;
+        } else {
+            let matches = output.iter().zip(&reference).filter(|(a,b)| a == b).count();
+            println!("trial={trial} p={} prefill_ns={prefill} decode_ns={ns} steps={steps} matches={matches}",prompt.len());
+            if output != reference {
+                parity = false;
+                println!("speculative={output:?}");
+            }
+        }
+    }
+    if parity { Ok(()) } else { Err(-19) }
+}
+
+// Prefill exactly once. A noncommitting tail fits in the local ring.
+// Compare each replay with an ordinary committing decode at the end.
+fn populated_decode(e: &mut cuda_ptx::Engine, prompt: &[u32]) -> Status<()> {
+    let start = Instant::now();
+    let mut first = 0;
+    for chunk in prompt.chunks(8192) {
+        first = e.prefill_tokens(chunk)?;
+        println!("populated={} elapsed_ns={}", e.committed(), start.elapsed().as_nanos() as u64);
+    }
+    if e.committed() != prompt.len() { return Err(-11); }
+    let mut expected = [0u32; 64];
+    for trial in 0..4 {
+        let mut output = [0u32; 64];
+        let start = Instant::now();
+        let steps = e.preview_decode(first, &mut output)?;
+        let ns = start.elapsed().as_nanos() as u64;
+        if trial == 0 {
+            expected = output;
+            println!("anchor={first} greedy={output:?}");
+        }
+        let matches = output.iter().zip(&expected).filter(|(a,b)| a == b).count();
+        println!("trial={trial} p={} decode_ns={ns} steps={steps} matches={matches}",e.committed());
+        if output != expected || e.committed() != prompt.len() { return Err(-19); }
+    }
+    let mut id = first;
+    for token in expected {
+        id = e.prefill(id)?;
+        if id != token { return Err(-19); }
+    }
+    println!("committed={} parity=64",e.committed());
+    Ok(())
+}
+
+// Each sample starts with a fresh prefill and checks every generated token.
+fn target_only(e: &mut cuda_ptx::Engine, prompt: &[u32], limit: usize) -> Status<()> {
+    let mut reference = Vec::new();
+    for trial in 0..4 {
+        e.reset();
+        let start = Instant::now();
+        let mut id = e.prefill_tokens(prompt)?;
+        let prefill = start.elapsed().as_nanos() as u64;
+        if e.committed() != prompt.len() { return Err(-11); }
+        println!("populated={} trial={trial} prefill_ns={prefill}", e.committed());
+        let mut output = vec![id];
+        let start = Instant::now();
+        while output.len() < limit {
+            let (tokens, forwards) = e.step_many(id, limit-output.len())?;
+            if forwards != tokens.len() || tokens.is_empty() { return Err(-14); }
+            output.extend_from_slice(&tokens);
+            id = output[output.len()-1];
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        if e.committed() != prompt.len()+limit-1 { return Err(-11); }
+        if trial == 0 {
+            println!("greedy={output:?}");
+            reference = output.clone();
+            let logits = e.logits_host()?;
+            if logits != e.logits_host()? ||
+               !logits.iter().all(|v| v.is_finite() && *v <= logits[id as usize]) {
+                return Err(-12);
+            }
+        }
+        let matches = output.iter().zip(&reference).filter(|(a,b)| a == b).count();
+        println!("trial={trial} p={} prefill_ns={prefill} decode_ns={ns} steps={} matches={matches}",prompt.len(),limit-1);
+        if output != reference { return Err(-19); }
+    }
+    Ok(())
+}
+
+// Force the winning child off the diagonal, including bit 63. Compare
+// both the terminal logits and the first decode after KV compaction.
+fn check_tree(e: &mut cuda_ptx::Engine, prompt: &[u32], dense: bool) -> Status<()> {
+    e.reset();
+    let anchor = e.prefill_tokens(prompt)?;
+    let a = e.prefill(anchor)?;
+    let b = e.prefill(a)?;
+    let scores = e.logits_host()?;
+    let next = e.prefill(b)?;
+    let after = e.logits_host()?;
+    if dense {
+        if e.truncate(e.committed()+1).is_ok() { return Err(-18); }
+        e.truncate(prompt.len())?;
+        if e.logits_host().is_ok() || e.prefill(anchor)? != a { return Err(-18); }
+        println!("truncate_ok=1");
+    }
+    for n in [16usize,32,64] {
+        e.reset();
+        if e.prefill_tokens(prompt)? != anchor { return Err(-18); }
+        let mut ids = vec![if a == 0 { 1 } else { 0 }; n];
+        ids[0] = anchor;
+        ids[n-1] = a;
+        let reply = e.step_tree_inputs(&[0;64], &ids)?;
+        let same = scores == e.logits_host()?;
+        let replay = e.prefill(b)? == next && after == e.logits_host()?;
+        println!("fork={n} count={} terminal_equal={same} replay_equal={replay}",reply.count);
+        if reply.count != 2 || reply.tokens[..2] != [a,b] || !same || !replay { return Err(-18); }
+    }
+    if !dense && prompt.len() >= 5 {
+        // Force an ambiguous six-token suffix, outside the local echo
+        // window. This verifies candidate fusion separately from timing.
+        let mut h = SuffixAnchor::default();
+        for &x in &prompt[prompt.len()-5..] { h.push(x); }
+        h.push(anchor);
+        h.push(if a == 0 { 1 } else { 0 });
+        for i in 0..144 { h.push(i); }
+        for &x in &prompt[prompt.len()-5..] { h.push(x); }
+        h.push(anchor);
+        e.reset();
+        if e.prefill_tokens(prompt)? != anchor { return Err(-18); }
+        let mixed = e.step_spec_tree(&h,32)?;
+        if !mixed.mixed || mixed.nodes == 0 || mixed.count == 0 { return Err(-18); }
+        e.reset();
+        let mut prev = e.prefill_tokens(prompt)?;
+        for &chosen in &mixed.tokens[..mixed.count as usize] {
+            if e.prefill(prev)? != chosen { return Err(-18); }
+            prev = chosen;
+        }
+        println!("fused_nodes={} fused_matches={}",mixed.nodes,mixed.count);
+    }
+    Ok(())
+}
+
+// Trial zero is the single-row reference. Each mode then warms up once.
+// Count only the requested successors, including the cost of a final full tile.
+fn suite(e: &mut cuda_ptx::Engine, prompt: &[u32], edit: bool) -> Status<()> {
+    let limit = if edit { 512 } else { 128 };
+    let mut reference = Vec::new();
+    let mut exact = true;
+    for mode in ["ar","dflash","w32","w64","tree"] {
+        if !edit && (mode == "w32" || mode == "w64") { continue; }
+        for trial in 0..4 {
+            if mode == "ar" && trial != 0 { break; }
+            e.reset();
+            let mut history = SuffixAnchor::default();
+            for &t in prompt { history.push(t); }
+            let start = Instant::now();
+            let mut id = e.prefill_tokens(prompt)?;
+            let prefill = start.elapsed().as_nanos() as u64;
+            let mut ids = vec![id];
+            let mut steps = 0;
+            let mut panels = [0usize; 4];
+            let mut mixed = 0;
+            let start = Instant::now();
+            while ids.len() < limit {
+                let left = limit-ids.len();
+                if mode == "ar" {
+                    ids.push(e.prefill(id)?);
+                } else if mode == "dflash" {
+                    let (tail,_) = e.step_many(id,left.max(16))?;
+                    ids.extend_from_slice(&tail);
+                } else {
+                    history.push(id);
+                    let r = if mode == "tree" { e.step_spec_tree(&history,left.max(16))? }
+                            else { e.step_suffix_anchor(&history, left.max(16).min(if mode == "w32" { 32 } else { 64 }))? };
+                    let count = r.count as usize;
+                    let width = match r.nodes { 0 => 0, 1..=16 => 1, 17..=32 => 2, _ => 3 };
+                    panels[width] += 1;
+                    if r.mixed { mixed += 1; }
+                    ids.extend_from_slice(&r.tokens[..count]);
+                    for &t in &r.tokens[..count-1] { history.push(t); }
+                }
+                steps += 1;
+                id = ids[ids.len()-1];
+            }
+            let ns = start.elapsed().as_nanos() as u64;
+            ids.truncate(limit);
+            if mode == "ar" {
+                println!("greedy={ids:?}");
+                reference = ids.clone();
+            }
+            let matches = ids.iter().zip(&reference).filter(|(a,b)| a == b).count();
+            println!("mode={mode} trial={trial} p={} prefill_ns={prefill} decode_ns={ns} calls={steps} mixed={mixed} w16={} w32={} w64={} matches={matches}",prompt.len(),panels[1],panels[2],panels[3]);
+            if ids != reference {
+                if trial == 0 { println!("mismatch={ids:?}"); }
+                exact = false;
+            }
+        }
+    }
+    if exact { Ok(()) } else { Err(-19) }
+}
+
+fn run() -> Status<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let tree_suite = args.len() == 5 && args[4] == "tree-suite";
+    let quality = args.len() == 5 && matches!(args[4].as_str(), "quality-fp16" | "quality-q4" | "quality-serial");
+    let with_draft = args.len() == 5 && args[4] == "q4-dflash";
+    let reuse = with_draft || (args.len() == 5 && args[4] == "q4-reuse");
+    let populated = reuse || (args.len() == 5 && args[4] == "q4");
+    let greedy = quality || populated || (args.len() == 5 && args[4] == "greedy");
+    if args.len() < 2 || args.len() > 5 ||
+       (args.len() == 5 && !tree_suite && !greedy && args[4] != "measure" && args[4] != "decode" && args[4] != "edit_w64") { return Err(-10); }
+    let imma = read("ptx/sm86_w4a8_imma.ptx")?;
+    let dense = read("ptx/sm86_dense_gqa.ptx")?;
+    let fused = read("ptx/sm86_glimmer_fused.ptx")?;
+    let draft = read("ptx/sm86_dflash2.ptx")?;
+    // stream=SIZE consumes the draft first, then one copy of the target.
+    let stream = if let Some(n) = args[1].strip_prefix("stream=") {
+        if args.len() != 5 || (!tree_suite && !greedy && args[4] != "measure") { return Err(-10); }
+        n.parse::<u64>().map_err(|_| -10)?
+    } else { 0 };
+    let mut stdin = std::io::stdin();
+    let streamed = if stream != 0 { read(&args[2])? } else { Vec::new() };
+    let bytes = if stream != 0 { cuda_ptx::read_header(&mut stdin)? } else { read(&args[1])? };
+    let images = || Images { imma: &imma, dense: &dense, fused: &fused, draft: &draft };
+    let target = || Package { bytes: &bytes };
+    let mut prompt_ids = Vec::new();
+    let mut comparison = Vec::new();
+    let mut cases = Vec::new();
+    if quality {
+        // Little-endian teacher IDs. Save 16 consecutive full logit rows at each checkpoint.
+        let raw = read(&args[3])?;
+        if raw.len() != (32768+15)*4 || stream == 0 { return Err(-10); }
+        for b in raw.chunks_exact(4) { prompt_ids.push(u32::from_le_bytes([b[0],b[1],b[2],b[3]])); }
+    } else if tree_suite {
+        for seq in args[3].split('/') {
+            let mut ids = Vec::new();
+            for part in seq.split(',') { ids.push(part.parse::<u32>().map_err(|_| -10)?); }
+            cases.push(ids);
+        }
+    } else if args.len() >= 4 {
+        for (index,seq) in args[3].split('/').enumerate() {
+            let dst = if index == 0 { &mut prompt_ids } else { &mut comparison };
+            for part in seq.split(',') { dst.push(part.parse::<u32>().map_err(|_| -10)?); }
+        }
+    }
+    if args.len() == 2 || args[2] == "-" {
+        let gdn = read("ptx/sm86_hybrid_gdn.ptx")?;
+        let mut e = unsafe { qwen_hybrid_gpu::open(0,images(),&gdn,target(),4096)? };
+        if !prompt_ids.is_empty() {
+            let mut reference = Vec::new();
+            for trial in 1..=4 {
+                e.reset()?;
+                let mut id = 0;
+                for &t in &prompt_ids { id = e.step(t)?; }
+                let mut output = vec![id];
+                let start = Instant::now();
+                for _ in 1..128 { id = e.step(id)?; output.push(id); }
+                let ns = start.elapsed().as_nanos() as u64;
+                println!("trial={trial} decode_ns={ns} tokens={output:?}");
+                if trial > 1 && output != reference { return Err(-19); }
+                reference = output;
+            }
+        }
+        e.reset()?;
+        for i in 1..6 { e.step(i)?; }
+        e.snapshot()?;
+        let first = e.step(42)?;
+        let second = e.step(first)?;
+        e.step(123)?;
+        e.rollback()?;
+        if e.committed() != 5 || e.step(42)? != first || e.step(first)? != second { return Err(-11); }
+        println!("rollback replay passed {first} {second}");
+        return e.close();
+    }
+    let mut d = if stream != 0 { streamed } else { read(&args[2])? };
+    if greedy {
+        if !bytes.starts_with(b"GLIM4001") || prompt_ids.is_empty() { return Err(-10); }
+        let header = cuda_ptx::read_header(&mut &d[..])?;
+        if !with_draft { d[header.len()..].fill(0); }
+        let mut capacity = 4096;
+        let mut codec = KvQuant::Fp16;
+        if quality {
+            capacity = 32768+64;
+            if args[4] != "quality-fp16" { codec = KvQuant::Q4_1; }
+        }
+        if populated {
+            let n = prompt_ids[0];
+            if n == 0 || n > 1048512 { return Err(-10); }
+            capacity = if reuse && prompt_ids.len() == 2 { prompt_ids[1] } else { n+64 };
+            if capacity < n+64 || capacity > 1048576 { return Err(-10); }
+            prompt_ids = (1..=n).map(|i| i%100000).collect();
+            codec = KvQuant::Q4_1;
+        }
+        let draft = Package { bytes: &d };
+        let mut e = unsafe {
+            if quality && args[4] == "quality-serial" {
+                hybrid_gpu::open_stream_serial_q4(0,images(),target(),&mut stdin,stream,draft,capacity)?
+            } else if stream != 0 { hybrid_gpu::open_stream_with_kv(0,images(),target(),&mut stdin,stream,draft,capacity,codec)? }
+            else { hybrid_gpu::open_with_kv(0,images(),target(),draft,capacity,codec)? }
+        };
+        println!("SM {} capacity {capacity} group bytes {}", e.compute_capability(), codec.group_bytes());
+        if quality {
+            for p in [4096usize, 32768] {
+                let mut bytes = Vec::new();
+                e.prefill_tokens(&prompt_ids[e.committed()..p])?;
+                for i in 0..16 {
+                    if i != 0 { e.prefill(prompt_ids[p+i-1])?; }
+                    let scores = e.logits_host()?;
+                    if scores.len() != 202048 || !scores.iter().all(|x| x.is_finite()) { return Err(-12); }
+                    for x in scores { bytes.extend_from_slice(&x.to_le_bytes()); }
+                }
+                std::fs::write(format!("{}-{p}.f32",args[4]),bytes).map_err(|_| -10)?;
+                println!("quality p={p} rows=16");
+            }
+        } else if reuse { populated_decode(&mut e, &prompt_ids)?; }
+        else { target_only(&mut e, &prompt_ids, if populated { 64 } else { 128 })?; }
+        return e.close();
+    }
+    if bytes.starts_with(b"GLIM4003") {
+        if prompt_ids.is_empty() { return Err(-10); }
+        let gdn = read("ptx/sm86_hybrid_gdn.ptx")?;
+        let draft = Package { bytes: &d };
+        let mut e = unsafe {
+            if stream != 0 { qwen_hybrid_gpu::open_stream(0,images(),&gdn,target(),&mut stdin,stream,Some(draft),4096)? }
+            else { qwen_hybrid_gpu::open_with_draft(0,images(),&gdn,target(),draft,4096)? }
+        };
+        let mut reference = Vec::new();
+        let mut id = 0;
+        for &t in &prompt_ids { id = e.step(t)?; }
+        reference.push(id);
+        for _ in 1..128 { id = e.step(id)?; reference.push(id); }
+        println!("greedy={reference:?}");
+        let mut parity = true;
+        for trial in 1..=4 {
+            e.reset()?;
+            let mut id = 0;
+            let start = Instant::now();
+            for &t in &prompt_ids { id = e.step(t)?; }
+            let prefill = start.elapsed().as_nanos() as u64;
+            let mut output = vec![id];
+            let mut steps = 0;
+            let start = Instant::now();
+            while output.len() < 128 {
+                let r = e.step_dflash(id, 16)?;
+                output.extend_from_slice(&r.tokens[..r.count as usize]);
+                id = output[output.len()-1];
+                steps += 1;
+            }
+            let ns = start.elapsed().as_nanos() as u64;
+            output.truncate(128);
+            let matches = output.iter().zip(&reference).filter(|(a,b)| a == b).count();
+            println!("trial={trial} p={} prefill_ns={prefill} decode_ns={ns} steps={steps} matches={matches}",prompt_ids.len());
+            if output != reference { parity = false; println!("speculative={output:?}"); }
+        }
+        e.reset()?;
+        for &t in &prompt_ids { e.step(t)?; }
+        e.snapshot()?;
+        let first = e.step_dflash(reference[0], 16)?;
+        let second = e.step(first.tokens[first.count as usize-1])?;
+        e.rollback()?;
+        let again = e.step_dflash(reference[0], 16)?;
+        if first.count != again.count || first.tokens != again.tokens ||
+           second != e.step(again.tokens[again.count as usize-1])? { return Err(-11); }
+        println!("rollback replay passed");
+        e.close()?;
+        return if parity { Ok(()) } else { Err(-19) };
+    }
+    let muse = bytes.starts_with(b"GLIM4001");
+    let prompt: Vec<u32> = (1..=512).collect();
+    for quant in [KvQuant::Fp16, KvQuant::Q8, KvQuant::Q4_1] {
+        let capacity = if muse && quant != KvQuant::Fp16 { 131072 } else { 4096 };
+        let draft = Package { bytes: &d };
+        let mut e = unsafe {
+            if stream != 0 && !muse { dense_gpu::open_stream(0,images(),target(),&mut stdin,stream,draft,capacity)? }
+            else if stream != 0 { hybrid_gpu::open_stream(0,images(),target(),&mut stdin,stream,draft,capacity)? }
+            else if muse { hybrid_gpu::open_with_kv(0,images(),target(),draft,capacity,quant)? }
+            else { dense_gpu::open_with_kv(0,images(),target(),draft,capacity,quant)? }
+        };
+        println!("SM {} capacity {capacity} group bytes {}", e.compute_capability(), quant.group_bytes());
+        if tree_suite {
+            let mut exact = true;
+            for (i,ids) in cases.iter().enumerate() {
+                println!("case={i}");
+                if let Err(code) = suite(&mut e, ids, muse && ids.len() >= 400) {
+                    if code != -19 { return Err(code); }
+                    exact = false;
+                }
+            }
+            for (i,ids) in cases.iter().enumerate() {
+                println!("audit={i}");
+                check_tree(&mut e,ids,!muse)?;
+            }
+            e.close()?;
+            return if exact { Ok(()) } else { Err(-19) };
+        }
+        if !prompt_ids.is_empty() && quant == KvQuant::Fp16 {
+            benchmark(&mut e, &prompt_ids, args.len() == 5 && args[4] == "edit_w64")?;
+            if args.len() == 5 && args[4] == "edit_w64" { return e.close(); }
+            if args.len() == 5 && args[4] == "measure" {
+                if !comparison.is_empty() {
+                    println!("comparison");
+                    benchmark(&mut e, &comparison, false)?;
+                }
+                for n in [19,512] {
+                    for trial in 0..4 {
+                        e.reset();
+                        let start = Instant::now();
+                        let top = e.prefill_tokens(&prompt[..n])?;
+                        println!("prefill={n} trial={trial} ns={} top={top}", start.elapsed().as_nanos() as u64);
+                    }
+                }
+                return e.close();
+            }
+        }
+        for n in [2, 16, 19, 63, 64, 65, 128, 512] {
+            if quant != KvQuant::Fp16 && n != 19 { continue; }
+            e.reset();
+            let id = e.prefill_tokens(&prompt[..n])?;
+            let scores = e.logits_host()?;
+            if !scores.iter().all(|v| v.is_finite() && *v <= scores[id as usize]) ||
+               e.committed() != n { return Err(-12); }
+            if n == 512 {
+                // Check that explicit chunk boundaries preserve every score.
+                e.reset();
+                let mut last = 0;
+                for block in prompt.chunks(128) { last = e.prefill_tokens(block)?; }
+                if last != id || e.logits_host()? != scores { return Err(-16); }
+                println!("prefix logits match four independent tiles");
+            }
+            let rows = e.verify_draft_logits(&[id, 17, 29])?;
+            if e.committed() != n || rows.len() != 3*scores.len() ||
+               !rows.iter().all(|v| v.is_finite()) { return Err(-13); }
+            // Check the uncommitted rows against another run at the same
+            // position with a different (masked) continuation.
+            let one = e.verify_draft_logits(&[id])?;
+            if one != rows[..scores.len()] { return Err(-17); }
+            let mut h = SuffixAnchor::default();
+            for _ in 0..3 { for i in 0..64 { h.push(i); } h.push(id); }
+            if h.edit_w64().len() != 64 { return Err(-18); }
+            let r = e.step_suffix_anchor(&h, 64)?;
+            if e.committed() != n+r.count as usize || r.tokens[0] as usize >= scores.len() { return Err(-14); }
+            println!("p={n} top={id} next={} count={}",r.tokens[0],r.count);
+            if quant == KvQuant::Fp16 && (n == 19 || n == 512) {
+                for _ in 0..3 {
+                    e.reset();
+                    let start = Instant::now();
+                    if e.prefill_tokens(&prompt[..n])? != id { return Err(-15); }
+                    println!("p={n} elapsed_ns={}",start.elapsed().as_nanos() as u64);
+                }
+            }
+        }
+        e.close()?;
+    }
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(code) => { eprintln!("smoke failed {code}"); std::process::ExitCode::FAILURE }
+    }
+}

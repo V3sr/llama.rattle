@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.hf_fetch.crate.given use sanitize-every_byte_safe-given
+from Rattle.hf_fetch.specs use safe_byte
+from RattleGenerated.Prelude use Some, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+-- Every byte before i is safe.
+abbrev pub sanitize-every_byte_safe {𝓁} : sanitize-every_byte_safe-given {𝓁, _}
+sanitize-every_byte_safe = record {
+    scan = λ now. (now.i ≤ length now.seg.now)
+        × ((j b : ℕ) → j < now.i → get_elem? now.seg.now j ≡ Some b → safe_byte b ≡ true);
+    scan-measure = λ now. length now.seg - now.i;
+}

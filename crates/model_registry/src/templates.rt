@@ -1,0 +1,525 @@
+//! Chat templates: finds which one a GGUF file's Jinja text is, and writes a
+//! conversation in that format.
+//!
+//! The Jinja text isn't run. One that isn't recognized gives `None`, so that a
+//! model never gets a prompt in a format that is only a guess. The text has no
+//! start-of-sequence token, which the tokenizer adds, and no tool calls.
+#![dialect(Rust)]
+
+use crate::arch::ModelFamily;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Message<'a> {
+    pub role: Role,
+    pub content: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderOptions<'a> {
+    /// Ends the text where the assistant's next message starts.
+    pub add_generation_prompt: bool,
+    /// As `2026-12-22`. Harmony and Muse Glimmer show it, and leave the line out without it.
+    pub current_date: Option<&'a str>,
+    /// For Harmony, Muse Glimmer, Inkling 2 and NemoChonk. `None` is the model's own default.
+    pub effort: Option<Effort>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateKind {
+    /// Also Qwen's and Nemotron's.
+    ChatMl,
+    Llama2,
+    Llama2Sys,
+    Llama2SysBos,
+    Llama2SysStrip,
+    Llama3,
+    MistralV1,
+    MistralV3,
+    MistralV3Tekken,
+    MistralV7,
+    MistralV7Tekken,
+    NemoChonk,
+    /// Gemma 1 to 3.
+    Gemma,
+    Gemma4,
+    Phi3,
+    Phi4,
+    Glm4,
+    DeepSeek2,
+    /// DeepSeek V3 and R1, as llama.cpp writes them: R1's own template has no
+    /// empty lines after the system text.
+    DeepSeek3,
+    /// DeepSeek V3.1, with thinking off.
+    DeepSeek31,
+    /// DeepSeek V3.2, with thinking off.
+    DeepSeek32,
+    /// DeepSeek V4, with thinking off.
+    DeepSeek4,
+    MuseGlimmer,
+    Inkling2,
+    /// gpt-oss.
+    Harmony,
+}
+
+/// Finds the format that a `tokenizer.chat_template` writes, from the marks
+/// that only it has. The order matters: later marks occur in earlier formats too.
+pub fn detect_template(jinja: &str) -> Option<TemplateKind> {
+    use TemplateKind::*;
+    let has = |mark: &str| jinja.contains(mark);
+    if has("<|im_start|>") {
+        return if has("<|im_sep|>") {
+            Some(Phi4)
+        } else if has("<end_of_utterance>") {
+            None
+        } else {
+            Some(ChatMl)
+        };
+    }
+    if has("<|turn>") {
+        return Some(Gemma4);
+    }
+    if has("<|message_user|>") && has("<|content_model_end_sampling|>") {
+        // The first Inkling has the same marks, but other efforts and another ending.
+        return has("\"xhigh\"").then_some(Inkling2);
+    }
+    if has("# Valid recipients: ") {
+        // Muse Spark and Muse Glimmer 1.5 escape the text and map the effort.
+        return (has("Reasoning strength: ") && !has("reasoning_effort_map")).then_some(MuseGlimmer);
+    }
+    if has("[INST]") {
+        return Some(detect_mistral(jinja));
+    }
+    if has("<|assistant|>") && has("<|end|>") {
+        // Apriel has the same marks around other parts.
+        return (!has("<|content|>")).then_some(Phi3);
+    }
+    if has("[gMASK]<sop>") {
+        return Some(Glm4);
+    }
+    if has("<start_of_turn>") {
+        return Some(Gemma);
+    }
+    if has("<|start_header_id|>") && has("<|end_header_id|>") {
+        return Some(Llama3);
+    }
+    if has("'Assistant: ' + message['content'] + eos_token") {
+        return Some(DeepSeek2);
+    }
+    if has("<｜Assistant｜>") && has("<｜User｜>") && has("<｜end▁of▁sentence｜>") {
+        return Some(if has("drop_thinking") {
+            DeepSeek4
+        } else if has("｜DSML｜") {
+            DeepSeek32
+        } else if has("'<think></think>'") {
+            DeepSeek31
+        } else {
+            DeepSeek3
+        });
+    }
+    (has("<|start|>") && has("<|channel|>")).then_some(Harmony)
+}
+
+fn detect_mistral(jinja: &str) -> TemplateKind {
+    use TemplateKind::*;
+    let has = |mark: &str| jinja.contains(mark);
+    if has("[MODEL_SETTINGS]") {
+        NemoChonk
+    } else if has("[SYSTEM_PROMPT]") {
+        // llama.cpp takes all of these for V7, but Devstral, Mistral Small 3.2
+        // and Ministral 3 write no spaces.
+        if has("[INST] ") { MistralV7 } else { MistralV7Tekken }
+    } else if has("' [INST] ' + system_message") || has("[AVAILABLE_TOOLS]") {
+        if has(" [INST]") {
+            MistralV1
+        } else if has("\"[INST]\"") {
+            MistralV3Tekken
+        } else {
+            MistralV3
+        }
+    } else if has("content.strip()") {
+        Llama2SysStrip
+    } else if has("bos_token + '[INST]") {
+        Llama2SysBos
+    } else if has("<<SYS>>") {
+        Llama2Sys
+    } else {
+        Llama2
+    }
+}
+
+/// The format of a family's own chat models, for files without a template.
+pub fn family_template(family: ModelFamily) -> TemplateKind {
+    use ModelFamily as F;
+    match family {
+        F::Llama => TemplateKind::Llama3,
+        F::Qwen2 | F::Qwen3 | F::Qwen3Next | F::Qwen35 | F::Qwen38 | F::Qwen4 | F::Qwen3Moe | F::Qwen35Moe | F::Qwen4Moe => {
+            TemplateKind::ChatMl
+        }
+        F::NemotronH | F::NemotronHMoe | F::Cascade => TemplateKind::ChatMl,
+        F::Mistral => TemplateKind::MistralV7Tekken,
+        F::Mixtral => TemplateKind::MistralV1,
+        F::NemoChonk => TemplateKind::NemoChonk,
+        F::Gemma2 | F::Gemma3 => TemplateKind::Gemma,
+        F::Gemma4 => TemplateKind::Gemma4,
+        F::Phi3 => TemplateKind::Phi3,
+        F::Phi4 => TemplateKind::Phi4,
+        F::MuseGlimmer => TemplateKind::MuseGlimmer,
+        F::DeepSeek2 => TemplateKind::DeepSeek2,
+        F::DeepSeek3 => TemplateKind::DeepSeek3,
+        F::DeepSeek4 => TemplateKind::DeepSeek4,
+        F::GptOss => TemplateKind::Harmony,
+        F::Glm4Moe => TemplateKind::Glm4,
+    }
+}
+
+/// The file's own template if it has one, or else the family's. It is `None`
+/// if the file has one that isn't recognized.
+pub fn choose_template(jinja: Option<&str>, family: ModelFamily) -> Option<TemplateKind> {
+    match jinja {
+        Some(jinja) => detect_template(jinja),
+        None => Some(family_template(family)),
+    }
+}
+
+/// Writes the conversation as the model was trained to read it.
+pub fn render(kind: TemplateKind, messages: &[Message], options: &RenderOptions) -> String {
+    let mut out = String::new();
+    match kind {
+        TemplateKind::ChatMl => turns(&mut out, messages, options, ["<|im_start|>", "\n", "<|im_end|>\n"]),
+        TemplateKind::Phi3 => turns(&mut out, messages, options, ["<|", "|>\n", "<|end|>\n"]),
+        TemplateKind::Phi4 => turns(&mut out, messages, options, ["<|im_start|>", "<|im_sep|>", "<|im_end|>"]),
+        TemplateKind::Glm4 => {
+            out.push_str("[gMASK]<sop>");
+            turns(&mut out, messages, options, ["<|", "|>\n", ""]);
+        }
+        TemplateKind::Llama3 => {
+            let marks = ["<|start_header_id|>", "<|end_header_id|>\n\n", "<|eot_id|>"];
+            let trimmed: Vec<Message> =
+                messages.iter().map(|message| Message { content: message.content.trim(), ..*message }).collect();
+            turns(&mut out, &trimmed, options, marks);
+        }
+        TemplateKind::Gemma => gemma(&mut out, messages, options),
+        TemplateKind::Gemma4 => gemma4(&mut out, messages, options),
+        TemplateKind::Llama2 => llama2(&mut out, messages, ["", "\n"], false, "[INST] "),
+        TemplateKind::Llama2Sys => llama2(&mut out, messages, LLAMA2_SYSTEM, false, "[INST] "),
+        TemplateKind::Llama2SysBos => llama2(&mut out, messages, LLAMA2_SYSTEM, false, "<s>[INST] "),
+        TemplateKind::Llama2SysStrip => llama2(&mut out, messages, LLAMA2_SYSTEM, true, "[INST] "),
+        TemplateKind::MistralV1 => mistral(&mut out, messages, [" [INST] ", " [/INST]", " "], false),
+        TemplateKind::MistralV3 => mistral(&mut out, messages, ["[INST] ", "[/INST]", " "], true),
+        TemplateKind::MistralV3Tekken => mistral(&mut out, messages, ["[INST]", "[/INST]", ""], false),
+        TemplateKind::MistralV7 => mistral_v7(&mut out, messages, " "),
+        TemplateKind::MistralV7Tekken => mistral_v7(&mut out, messages, ""),
+        TemplateKind::NemoChonk => nemochonk(&mut out, messages, options),
+        TemplateKind::DeepSeek2 => deepseek2(&mut out, messages, options),
+        TemplateKind::DeepSeek3 => deepseek3(&mut out, messages, options, "\n\n", ["", ""]),
+        TemplateKind::DeepSeek31 => deepseek3(&mut out, messages, options, "", ["<think></think>", "<think></think>"]),
+        TemplateKind::DeepSeek32 => deepseek3(&mut out, messages, options, "", ["</think>", "<think></think>"]),
+        TemplateKind::DeepSeek4 => deepseek3(&mut out, messages, options, "", ["</think>", "</think>"]),
+        TemplateKind::MuseGlimmer => muse_glimmer(&mut out, messages, options),
+        TemplateKind::Inkling2 => inkling2(&mut out, messages, options),
+        TemplateKind::Harmony => harmony(&mut out, messages, options),
+    }
+    out
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+fn push(out: &mut String, parts: &[&str]) {
+    for part in parts {
+        out.push_str(part);
+    }
+}
+
+/// The formats where every message is `open role middle content close`.
+fn turns(out: &mut String, messages: &[Message], options: &RenderOptions, marks: [&str; 3]) {
+    let [open, middle, close] = marks;
+    for message in messages {
+        push(out, &[open, role_name(message.role), middle, message.content, close]);
+    }
+    if options.add_generation_prompt {
+        push(out, &[open, "assistant", middle]);
+    }
+}
+
+fn gemma(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    // Gemma has no system role: the text goes in front of the next message.
+    let mut system = String::new();
+    for message in messages {
+        let content = message.content.trim();
+        match message.role {
+            Role::System => system = String::from(content),
+            Role::User | Role::Assistant => {
+                let is_user = message.role == Role::User;
+                push(out, &["<start_of_turn>", if is_user { "user" } else { "model" }, "\n"]);
+                if is_user && !system.is_empty() {
+                    push(out, &[&system, "\n\n"]);
+                    system.clear();
+                }
+                push(out, &[content, "<end_of_turn>\n"]);
+            }
+        }
+    }
+    if options.add_generation_prompt {
+        out.push_str("<start_of_turn>model\n");
+    }
+}
+
+fn gemma4(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    let mut previous = None;
+    for message in messages {
+        let role = message.role;
+        if role != Role::Assistant {
+            push(out, &["<|turn>", role_name(role), "\n", message.content.trim()]);
+        } else {
+            // Messages in a row are one turn, and old thoughts are left out.
+            if previous != Some(Role::Assistant) {
+                out.push_str("<|turn>model\n");
+            }
+            let mut kept = String::new();
+            for part in message.content.split("<channel|>") {
+                kept.push_str(part.split("<|channel>").next().unwrap_or(""));
+            }
+            out.push_str(kept.trim());
+        }
+        out.push_str("<turn|>\n");
+        previous = Some(role);
+    }
+    if options.add_generation_prompt {
+        // An empty thought, which is how thinking is turned off.
+        out.push_str("<|turn>model\n<|channel>thought\n<channel|>");
+    }
+}
+
+const LLAMA2_SYSTEM: [&str; 2] = ["<<SYS>>\n", "\n<</SYS>>\n\n"];
+
+fn llama2(out: &mut String, messages: &[Message], system: [&str; 2], strip: bool, next_turn: &str) {
+    // The system text is inside the first user turn.
+    let mut is_inside = true;
+    out.push_str("[INST] ");
+    for message in messages {
+        let content = if strip { message.content.trim() } else { message.content };
+        if !is_inside {
+            is_inside = true;
+            out.push_str(next_turn);
+        }
+        match message.role {
+            Role::System => push(out, &[system[0], content, system[1]]),
+            Role::User => push(out, &[content, " [/INST]"]),
+            Role::Assistant => {
+                push(out, &[content, "</s>"]);
+                is_inside = false;
+            }
+        }
+    }
+}
+
+fn mistral(out: &mut String, messages: &[Message], marks: [&str; 3], trims_answer: bool) {
+    let [open, close, before_answer] = marks;
+    let mut is_inside = false;
+    for message in messages {
+        if message.role == Role::Assistant {
+            let content = if trims_answer { message.content.trim() } else { message.content };
+            push(out, &[before_answer, content, "</s>"]);
+            is_inside = false;
+            continue;
+        }
+        if !is_inside {
+            out.push_str(open);
+            is_inside = true;
+        }
+        if message.role == Role::System {
+            push(out, &[message.content, "\n\n"]);
+        } else {
+            push(out, &[message.content, close]);
+            is_inside = false;
+        }
+    }
+}
+
+fn mistral_v7(out: &mut String, messages: &[Message], space: &str) {
+    for message in messages {
+        match message.role {
+            Role::System => push(out, &["[SYSTEM_PROMPT]", space, message.content, "[/SYSTEM_PROMPT]"]),
+            Role::User => push(out, &["[INST]", space, message.content, "[/INST]"]),
+            Role::Assistant => push(out, &[space, message.content, "</s>"]),
+        }
+    }
+}
+
+fn nemochonk(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    let effort = match options.effort {
+        Some(Effort::None | Effort::Minimal | Effort::Low) => "low",
+        Some(Effort::Medium | Effort::High) | None => "high",
+        Some(Effort::Max) => "max",
+    };
+    let mut has_settings = false;
+    let mut rest = messages;
+    while let Some(first) = rest.first() {
+        // Messages in a row from one side are one message.
+        let same = rest.iter().take_while(|message| message.role == first.role).count();
+        let run = if first.role == Role::System { 1 } else { same };
+        if first.role != Role::System && !has_settings {
+            push(out, &["[MODEL_SETTINGS]{\"reasoning_effort\": \"", effort, "\"}[/MODEL_SETTINGS]"]);
+            has_settings = true;
+        }
+        let contents: Vec<&str> = rest[..run].iter().map(|message| message.content).collect();
+        mistral_v7(out, &[Message { role: first.role, content: &contents.join("\n\n") }], "");
+        rest = &rest[run..];
+    }
+}
+
+fn deepseek2(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    for message in messages {
+        match message.role {
+            Role::System => push(out, &[message.content, "\n\n"]),
+            Role::User => push(out, &["User: ", message.content, "\n\n"]),
+            Role::Assistant => push(out, &["Assistant: ", message.content, "<｜end▁of▁sentence｜>"]),
+        }
+    }
+    if options.add_generation_prompt {
+        out.push_str("Assistant:");
+    }
+}
+
+/// `thoughts` are the empty ones in front of an old answer and of the next one.
+fn deepseek3(out: &mut String, messages: &[Message], options: &RenderOptions, after_system: &str, thoughts: [&str; 2]) {
+    for message in messages {
+        match message.role {
+            Role::System => push(out, &[message.content, after_system]),
+            Role::User => push(out, &["<｜User｜>", message.content]),
+            Role::Assistant => push(out, &["<｜Assistant｜>", thoughts[0], message.content, "<｜end▁of▁sentence｜>"]),
+        }
+    }
+    if options.add_generation_prompt {
+        push(out, &["<｜Assistant｜>", thoughts[1]]);
+    }
+}
+
+fn muse_glimmer(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    let strength = match options.effort {
+        Some(Effort::None | Effort::Minimal) => "minimal",
+        Some(Effort::Low) => "low",
+        Some(Effort::Medium) => "medium",
+        Some(Effort::Max) => "xhigh",
+        Some(Effort::High) | None => "high",
+    };
+    let mut system = |out: &mut String, content: &str| {
+        // The model knows the setting by one name only.
+        let content = content
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH");
+        push(out, &["<|start|>system<|message|>", &content]);
+        if !content.to_lowercase().contains("reasoning strength") {
+            push(out, &["\n\nReasoning strength: ", strength, "."]);
+        }
+        out.push_str("\n\n# Valid recipients: \"self\", \"user\".<|eot|>");
+    };
+    if !messages.iter().any(|message| message.role == Role::System) {
+        let mut content = String::from("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.");
+        if let Some(date) = options.current_date {
+            push(&mut content, &["\nCurrent date: ", date, "."]);
+        }
+        system(out, &content);
+    }
+    for message in messages {
+        match message.role {
+            Role::System => system(out, message.content),
+            Role::User => push(out, &["<|start|>user<|message|>", message.content, "<|eot|>"]),
+            Role::Assistant => push(out, &["<|start|>assistant to=user<|message|>", message.content, "<|eot|>"]),
+        }
+    }
+    if options.add_generation_prompt {
+        out.push_str("<|start|>assistant");
+    }
+}
+
+/// The model starts its own turn, so this has no generation prompt to add.
+fn inkling2(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    let level = match options.effort {
+        Some(Effort::None) => "0",
+        Some(Effort::Minimal) => "0.1",
+        Some(Effort::Low) => "0.2",
+        Some(Effort::Medium) => "0.7",
+        Some(Effort::High) | None => "0.9",
+        Some(Effort::Max) => "0.99",
+    };
+    let effort = ["<|message_system|><|content_text|>Thinking effort level: ", level, "<|end_message|>"];
+    let mut has_effort = false;
+    for message in messages {
+        if message.role != Role::System && !has_effort {
+            push(out, &effort);
+            has_effort = true;
+        }
+        let open = match message.role {
+            Role::System => "<|message_system|>",
+            Role::User => "<|message_user|>",
+            Role::Assistant => "<|message_model|>",
+        };
+        push(out, &[open, "<|content_text|>", message.content, "<|end_message|>"]);
+        if message.role == Role::Assistant {
+            out.push_str("<|content_model_end_sampling|>");
+        }
+    }
+    if !has_effort {
+        push(out, &effort);
+    }
+}
+
+fn harmony(out: &mut String, messages: &[Message], options: &RenderOptions) {
+    let effort = match options.effort {
+        Some(Effort::None | Effort::Minimal | Effort::Low) => "low",
+        Some(Effort::Medium) | None => "medium",
+        Some(Effort::High | Effort::Max) => "high",
+    };
+    out.push_str("<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n");
+    out.push_str("Knowledge cutoff: 2024-06\n");
+    if let Some(date) = options.current_date {
+        push(out, &["Current date: ", date, "\n"]);
+    }
+    push(out, &["\nReasoning: ", effort, "\n\n# Valid channels: analysis, commentary, final. "]);
+    out.push_str("Channel must be included for every message.<|end|>");
+    for (index, message) in messages.iter().enumerate() {
+        let content = message.content;
+        match message.role {
+            // The model has one developer message, and it is the first.
+            Role::System if index == 0 && !content.is_empty() => {
+                push(out, &["<|start|>developer<|message|># Instructions\n\n", content, "\n\n<|end|>"]);
+            }
+            Role::System => {}
+            Role::User => push(out, &["<|start|>user<|message|>", content, "<|end|>"]),
+            Role::Assistant => {
+                let is_last = index + 1 == messages.len() && !options.add_generation_prompt;
+                let close = if is_last { "<|return|>" } else { "<|end|>" };
+                push(out, &["<|start|>assistant<|channel|>final<|message|>", content, close]);
+            }
+        }
+    }
+    if options.add_generation_prompt {
+        out.push_str("<|start|>assistant");
+    }
+}

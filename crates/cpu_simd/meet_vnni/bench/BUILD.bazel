@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("//crates/cpu_simd:processor.bzl", "PROCESSOR")
+
+# Times the machine code of `meet_vnni` and `meet`. It needs a processor with AVX-512 VNNI.
+rattle_binary(
+    name = "bench",
+    fallback = False,
+    processor = PROCESSOR,
+    deps = [
+        "//crates/cpu_simd/meet",
+        "//crates/cpu_simd/meet_vnni",
+        "@rattle//library/std",
+    ],
+)

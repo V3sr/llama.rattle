@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same
+from RattleGenerated.Prelude use List, Some, [], inl, inr, refl, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, lengths
+
+-- What a list has after a push was there before, or is the new item.
+pub at_push :
+  (list : List ℕ) (item : ℕ) (i x : ℕ) →
+  get_elem? (list ++ [ item ]) i ≡ Some x →
+  (get_elem? list i ≡ Some x) ⊎ (x ≡ item)
+at_push [] item zero x is = grind (is)
+at_push [] item (suc i) x is = grind (is)
+at_push (first ∷ rest) item zero x is = inl is
+at_push (first ∷ rest) item (suc i) x is = at_push rest item i x is
+
+pub ruleset default_tactic = (auto, with_lists, lengths, at_bound, at_push, at_set, at_set_same, at_set_other)

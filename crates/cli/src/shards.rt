@@ -1,0 +1,449 @@
+//! One model in one or more GGUF files.
+//!
+//! llama.cpp splits a large model into `NAME-00001-of-0000N.gguf` and so on. The first file has the metadata, and each
+//! has a table of its own tensors. This joins them: a tensor's offset counts from the start of the first file, as if
+//! the files were one after another, and `GgufShardSet::read_at` finds the file that has it. A model in one file is a
+//! set of one, whose offsets are those of the file.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::thread;
+
+use format::parse_gguf_header;
+
+use crate::gguf::{Gguf, Tensor};
+
+/// The start of a file that is read first. A vocabulary takes most of it, and only the first file has one.
+const FIRST_READ: usize = 16 << 20;
+const NEXT_READ: usize = 1 << 20;
+const LONGEST_HEAD: usize = 512 << 20;
+const PIECE: usize = 2 << 20;
+const READERS: usize = 8;
+/// llama.cpp numbers its files with five digits.
+const DIGITS: usize = 5;
+/// More files than this are a mistake in the name.
+const MOST_SHARDS: usize = 4096;
+
+const COUNT_KEY: &str = "split.count";
+const NUMBER_KEY: &str = "split.no";
+const TENSORS_KEY: &str = "split.tensors.count";
+
+/// What a split file's name says.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ShardName {
+    /// The path up to `-00001-of-0000N.gguf`.
+    pub prefix: String,
+    /// From 1 to `count`.
+    pub number: usize,
+    pub count: usize,
+}
+
+impl ShardName {
+    /// Reads `PREFIX-00001-of-00003.gguf`. Any other name is `None`, and so is a number past the count.
+    pub fn parse(path: &str) -> Option<ShardName> {
+        let digits = |text: &str| {
+            let is_number = text.len() == DIGITS && text.bytes().all(|it| it.is_ascii_digit());
+            if is_number { text.parse::<usize>().ok() } else { None }
+        };
+        let (rest, count) = path.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+        let (prefix, number) = rest.rsplit_once('-')?;
+        let (number, count) = (digits(number)?, digits(count)?);
+        let is_named = !prefix.is_empty() && !prefix.ends_with('/');
+        let is_inside = number > 0 && number <= count && count <= MOST_SHARDS;
+        if is_named && is_inside { Some(ShardName { prefix: String::from(prefix), number, count }) } else { None }
+    }
+
+    /// The path of another file of the same model.
+    pub fn sibling(&self, number: usize) -> String {
+        format!("{}-{number:05}-of-{:05}.gguf", self.prefix, self.count)
+    }
+}
+
+/// One file of a model.
+pub struct Shard {
+    pub path: String,
+    pub size: usize,
+    /// The bytes of the files before it.
+    pub start: usize,
+    /// Where its header and tables end, counted from its own start.
+    pub data_offset: usize,
+    pub tensors: usize,
+    /// What the file system says about this state of the file, from before anything was read: its size, its number, and
+    /// when its content and its entry last changed.
+    pub identity: [u64; 6],
+}
+
+/// A model whose headers are in memory and whose tensors are not.
+pub struct GgufShardSet {
+    pub shards: Vec<Shard>,
+    /// The start of the first file, which `gguf`'s texts are in.
+    pub head: Vec<u8>,
+    /// The first file's metadata, and the tensors of all files with their joined offsets.
+    pub gguf: Gguf,
+}
+
+fn unreadable<T: std::fmt::Display>(path: &str, error: T) -> String {
+    format!("can't read `{path}`: {error}")
+}
+
+fn read_file_at(path: &str, offset: usize, out: &mut [u8]) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|error| unreadable(path, error))?;
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|error| unreadable(path, error))?;
+    file.read_exact(out).map_err(|error| unreadable(path, error))
+}
+
+/// Reads a range in pieces at the same time. A drive that is mounted from another system answers each request slowly
+/// but several at once.
+fn read_pieces(path: &str, offset: usize, out: &mut [u8]) -> Result<(), String> {
+    if out.len() <= PIECE {
+        return read_file_at(path, offset, out);
+    }
+    let piece = out.len().div_ceil(READERS).max(PIECE);
+    thread::scope(|scope| {
+        let readers: Vec<_> = out
+            .chunks_mut(piece)
+            .enumerate()
+            .map(|(index, part)| scope.spawn(move || read_file_at(path, offset + index * piece, part)))
+            .collect();
+        for reader in readers {
+            reader.join().map_err(|_| unreadable(path, "a thread stopped"))??;
+        }
+        Ok(())
+    })
+}
+
+struct Opened {
+    size: usize,
+    identity: [u64; 6],
+    head: Vec<u8>,
+    gguf: Gguf,
+}
+
+fn open_file(path: &str, first_read: usize) -> Result<Opened, String> {
+    let file = File::open(path).map_err(|error| unreadable(path, error))?;
+    // This comes before any read, so a file that changes later has another identity the next time.
+    let status = file.metadata().map_err(|error| unreadable(path, error))?;
+    let size = status.len() as usize;
+    let identity = [
+        size as u64,
+        status.ino(),
+        status.mtime() as u64,
+        status.mtime_nsec() as u64,
+        // A copy can keep the time of its content, but not this one.
+        status.ctime() as u64,
+        status.ctime_nsec() as u64,
+    ];
+    let mut wanted = first_read;
+    loop {
+        let mut head = vec![0; size.min(wanted)];
+        read_pieces(path, 0, &mut head)?;
+        // A table that is cut off looks like a malformed one, so try again with more of the file.
+        match Gguf::parse_head(&head, size as u64) {
+            Ok(gguf) => return Ok(Opened { size, identity, head, gguf }),
+            Err(error) if head.len() == size || wanted >= LONGEST_HEAD || parse_gguf_header(&head).is_none() => {
+                return Err(format!("`{path}`: {error}"));
+            }
+            Err(_) => wanted *= 2,
+        }
+    }
+}
+
+/// Checks what a file says about its place in the set against its name. Its `split.*` keys can be missing.
+fn check_place(path: &str, gguf: &Gguf, number: usize, count: usize) -> Result<(), String> {
+    if let Some(it) = gguf.integer(COUNT_KEY).filter(|&it| it != count && (it > 0 || count > 1)) {
+        return Err(format!("`{path}` says that its model has {it} files, and its name says {count}"));
+    }
+    match gguf.integer(NUMBER_KEY) {
+        Some(it) if it + 1 != number => {
+            Err(format!("`{path}` says that it's file {} of {count}, and its name says {number}", it.saturating_add(1)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// All files of the model that one of its files belongs to, in order.
+fn paths_of(path: &str) -> Result<Vec<String>, String> {
+    let Some(name) = ShardName::parse(path) else {
+        return Ok(vec![String::from(path)]);
+    };
+    let paths: Vec<String> = (1..name.count + 1).map(|it| name.sibling(it)).collect();
+    let missing: Vec<&str> = paths.iter().filter(|it| !std::path::Path::new(it).is_file()).map(|it| it.as_str()).collect();
+    match missing.as_slice() {
+        [] => Ok(paths),
+        [first, ..] => Err(format!(
+            "the model is split into {} files, and {} missing: `{}`",
+            name.count,
+            if missing.len() == 1 { String::from("one is") } else { format!("{} are", missing.len()) },
+            if missing.len() > 4 { format!("{first}` to `{}", missing[missing.len() - 1]) } else { missing.join("`, `") },
+        )),
+    }
+}
+
+impl GgufShardSet {
+    /// Opens the model that a file belongs to. For a split model, that can be any of its files.
+    pub fn open(path: &str) -> Result<GgufShardSet, String> {
+        let paths = paths_of(path)?;
+        let first = open_file(&paths[0], FIRST_READ)?;
+        if let (None, Some(count)) = (ShardName::parse(path), first.gguf.integer(COUNT_KEY).filter(|&it| it > 1)) {
+            let number = first.gguf.integer(NUMBER_KEY).unwrap_or(0).saturating_add(1);
+            return Err(format!(
+                "`{path}` is file {number} of {count}, and the others can't be found by its name. \
+                 Name them as llama.cpp does: `NAME-{number:05}-of-{count:05}.gguf`",
+            ));
+        }
+        check_place(&paths[0], &first.gguf, 1, paths.len())?;
+
+        let Opened { size, identity, head, mut gguf } = first;
+        let expected = gguf.integer(TENSORS_KEY);
+        let (data_offset, tensors) = (gguf.data_offset, gguf.tensors.len());
+        let mut shards = vec![Shard { path: paths[0].clone(), size, start: 0, data_offset, tensors, identity }];
+        let mut end = size;
+        for (index, path) in paths.iter().enumerate().skip(1) {
+            let next = open_file(path, NEXT_READ)?;
+            check_place(path, &next.gguf, index + 1, paths.len())?;
+            shards.push(Shard {
+                path: path.clone(),
+                size: next.size,
+                start: end,
+                data_offset: next.gguf.data_offset,
+                tensors: next.gguf.tensors.len(),
+                identity: next.identity,
+            });
+            gguf.append(next.gguf, end).map_err(|error| format!("`{path}`: {error}"))?;
+            end = end.checked_add(next.size).ok_or_else(|| format!("`{path}`: the model is larger than 2^64 bytes"))?;
+        }
+        if let Some(count) = expected.filter(|&it| it != gguf.tensors.len()) {
+            return Err(format!("`{}` promises {count} tensors, and the files have {}", paths[0], gguf.tensors.len()));
+        }
+        Ok(GgufShardSet { shards, head, gguf })
+    }
+
+    /// The path of the first file.
+    pub fn path(&self) -> &str {
+        &self.shards[0].path
+    }
+
+    /// The bytes of all files.
+    pub fn size(&self) -> usize {
+        self.shards.iter().map(|it| it.size).sum()
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.gguf.text(&self.head, key)
+    }
+
+    /// Reads a range that can go on in the next files.
+    pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), String> {
+        let (mut at, mut rest) = (offset, out);
+        while !rest.is_empty() {
+            let Some(shard) = self.shards.iter().find(|it| at >= it.start && at - it.start < it.size) else {
+                return Err(format!("`{}` has no byte {at}", self.path()));
+            };
+            let inside = at - shard.start;
+            let size = rest.len().min(shard.size - inside);
+            let (part, next) = rest.split_at_mut(size);
+            read_pieces(&shard.path, inside, part)?;
+            rest = next;
+            at += size;
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, tensor: &Tensor) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; tensor.size];
+        self.read_at(tensor.offset, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Opens each file of a set once, for a thread that reads many small ranges.
+pub struct ShardReader<'a> {
+    set: &'a GgufShardSet,
+    files: Vec<Option<File>>,
+}
+
+impl<'a> ShardReader<'a> {
+    pub fn new(set: &'a GgufShardSet) -> ShardReader<'a> {
+        ShardReader { set, files: set.shards.iter().map(|_| None).collect() }
+    }
+
+    /// As `GgufShardSet::read_at`.
+    pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<(), String> {
+        let (mut at, mut rest) = (offset, out);
+        while !rest.is_empty() {
+            let shards = &self.set.shards;
+            let Some(index) = shards.iter().position(|it| at >= it.start && at - it.start < it.size) else {
+                return Err(format!("`{}` has no byte {at}", self.set.path()));
+            };
+            let shard = &shards[index];
+            let mut file = match self.files[index].take() {
+                Some(file) => file,
+                None => File::open(&shard.path).map_err(|error| unreadable(&shard.path, error))?,
+            };
+            let inside = at - shard.start;
+            let size = rest.len().min(shard.size - inside);
+            let (part, next) = rest.split_at_mut(size);
+            file.seek(SeekFrom::Start(inside as u64)).map_err(|error| unreadable(&shard.path, error))?;
+            file.read_exact(part).map_err(|error| unreadable(&shard.path, error))?;
+            self.files[index] = Some(file);
+            rest = next;
+            at += size;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    /// A file whose tensors are F32 vectors, each filled with one byte.
+    fn file(keys: &[(&str, u16)], tensors: &[(&str, usize, u8)]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        for (key, value) in keys {
+            name(&mut out, key);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut data = Vec::new();
+        for (key, count, fill) in tensors {
+            name(&mut out, key);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(*count as u64).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            data.resize(data.len() + count * 4, *fill);
+            data.resize(data.len().next_multiple_of(32), 0);
+        }
+        out.resize(out.len().next_multiple_of(32), 0);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    struct Folder(String);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let path = format!("{}/shards-{name}-{}", std::env::temp_dir().display(), std::process::id());
+            std::fs::create_dir_all(&path).unwrap();
+            Folder(path)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> String {
+            let path = format!("{}/{name}", self.0);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn refusal(path: &str) -> String {
+        GgufShardSet::open(path).err().unwrap()
+    }
+
+    #[test]
+    fn reads_split_names() {
+        let name = ShardName::parse("/a/b-of-c-00002-of-00012.gguf").unwrap();
+        assert!(name == ShardName { prefix: String::from("/a/b-of-c"), number: 2, count: 12 });
+        assert!(name.sibling(11) == "/a/b-of-c-00011-of-00012.gguf");
+        for other in [
+            "a.gguf", "a-00001-of-00002.bin", "a-1-of-2.gguf", "a-00000-of-00002.gguf", "a-00003-of-00002.gguf",
+            "-00001-of-00002.gguf", "b/-00001-of-00002.gguf", "a-00001-of-99999.gguf", "a-0000x-of-00002.gguf",
+        ] {
+            assert!(ShardName::parse(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn joins_two_files() {
+        let folder = Folder::new("two");
+        // As llama.cpp writes them, with the metadata alone in the first file.
+        let keys = |number: u16| [("split.no", number), ("split.count", 2), ("split.tensors.count", 2)];
+        let first = file(&[("split.no", 0), ("split.count", 2), ("split.tensors.count", 2), ("x.layers", 7)], &[]);
+        folder.write("m-00001-of-00002.gguf", &first);
+        let second = folder.write("m-00002-of-00002.gguf", &file(&keys(1), &[("a", 3, 1), ("b", 9, 2)]));
+
+        // Any of the files names the model.
+        let set = GgufShardSet::open(&second).unwrap();
+        assert!(set.path().ends_with("m-00001-of-00002.gguf") && set.shards.len() == 2);
+        assert!(set.gguf.integer("x.layers") == Some(7) && set.gguf.tensors.len() == 2);
+        assert!(set.size() == set.shards[0].size + set.shards[1].size);
+        let b = set.gguf.tensor("b").unwrap();
+        assert!(b.offset > first.len() && set.read(b).unwrap() == [2; 36]);
+        assert!(set.read(set.gguf.tensor("a").unwrap()).unwrap() == [1; 12]);
+    }
+
+    #[test]
+    fn joins_three_files() {
+        let folder = Folder::new("three");
+        // Without the keys, the names are enough.
+        let parts = [file(&[], &[("a", 8, 1)]), file(&[], &[("b", 8, 2), ("c", 1, 3)]), file(&[], &[("d", 5, 4)])];
+        let paths: Vec<String> = parts
+            .iter()
+            .enumerate()
+            .map(|(index, it)| folder.write(&format!("m-0000{}-of-00003.gguf", index + 1), it))
+            .collect();
+        let set = GgufShardSet::open(&paths[0]).unwrap();
+        let mut reader = ShardReader::new(&set);
+        for (name, fill, size) in [("d", 4, 20), ("a", 1, 32), ("c", 3, 4), ("b", 2, 32)] {
+            let tensor = set.gguf.tensor(name).unwrap();
+            let mut bytes = vec![0; tensor.size];
+            reader.read_at(tensor.offset, &mut bytes).unwrap();
+            assert!(bytes == vec![fill; size] && set.read(tensor).unwrap() == bytes);
+        }
+        // The whole set reads as its files one after another, and has no more bytes than that.
+        let mut all = vec![0; set.size()];
+        reader.read_at(0, &mut all).unwrap();
+        assert!(all == parts.concat());
+        assert!(set.read_at(1, &mut all).is_err() && reader.read_at(1, &mut all).is_err());
+    }
+
+    #[test]
+    fn names_what_is_wrong_with_a_set() {
+        let folder = Folder::new("wrong");
+        let place = |number: u16, count: u16| [("split.no", number), ("split.count", count)];
+        let first = folder.write("m-00001-of-00003.gguf", &file(&place(0, 3), &[("a", 8, 1)]));
+        let error = refusal(&first);
+        assert!(error.contains("split into 3 files, and 2 are missing"), "{error}");
+        assert!(error.contains("m-00002-of-00003.gguf`, `") && error.ends_with("m-00003-of-00003.gguf`"), "{error}");
+
+        let third = folder.write("m-00003-of-00003.gguf", &file(&place(2, 3), &[("c", 8, 1)]));
+        let error = refusal(&third);
+        assert!(error.contains("one is missing") && error.ends_with("m-00002-of-00003.gguf`"), "{error}");
+
+        // A file of another place, of another split, with a tensor that is already there, and one that is right.
+        for (bytes, reason) in [
+            (file(&place(2, 3), &[("b", 8, 1)]), "says that it's file 3 of 3, and its name says 2"),
+            (file(&place(1, 4), &[("b", 8, 1)]), "says that its model has 4 files, and its name says 3"),
+            (file(&place(1, 3), &[("a", 8, 1)]), "the tensor `a` is repeated"),
+            (b"GGUF".to_vec(), "this isn't a GGUF version 3 file"),
+        ] {
+            folder.write("m-00002-of-00003.gguf", &bytes);
+            let error = refusal(&first);
+            assert!(error.contains(reason) && error.contains("m-00002-of-00003.gguf"), "{error}");
+        }
+        folder.write("m-00002-of-00003.gguf", &file(&place(1, 3), &[("b", 8, 1)]));
+        assert!(GgufShardSet::open(&first).unwrap().gguf.tensors.len() == 3);
+
+        // A file that was renamed, and a set that is short of a tensor.
+        let renamed = folder.write("renamed.gguf", &file(&place(1, 3), &[]));
+        assert!(refusal(&renamed).contains("is file 2 of 3"));
+        let keys = [("split.no", 0), ("split.count", 1), ("split.tensors.count", 2)];
+        let short = folder.write("short.gguf", &file(&keys, &[("a", 8, 1)]));
+        assert!(refusal(&short).contains("promises 2 tensors, and the files have 1"));
+    }
+}

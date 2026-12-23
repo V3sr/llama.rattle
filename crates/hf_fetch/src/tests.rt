@@ -1,0 +1,395 @@
+use std::fs;
+
+use crate::download::{CurlRequest, Transport, cached_files, cached_path, fetch, file_request, listing_request, root_from};
+use crate::sanitize::{is_safe_path_segment, is_safe_segment_byte, shard_index_valid};
+use crate::select::{RepoFile, is_safe_relative_path, parse_listing, select_files};
+use crate::spec::HfSpec;
+
+// ---- Names
+
+#[test]
+fn allows_only_the_listed_bytes() {
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    for byte in 0..=255u8 {
+        assert!(is_safe_segment_byte(byte) == allowed.contains(&byte));
+    }
+}
+
+#[test]
+fn refuses_traversal() {
+    let refused: [&[u8]; 14] = [
+        b"", b".", b"..", b"../etc/passwd", b"a/b", b"/", b"a\\b", b"\0", b"a\0.gguf", b"a b", b"a\n", b"%2e%2e%2f",
+        b"\xc0\xaf", b"~",
+    ];
+    for seg in refused {
+        assert!(!is_safe_path_segment(seg));
+    }
+    // These have dots, but name a file.
+    let accepted: [&[u8]; 5] = [b"...", b"..a", b".a", b"a", b"Qwen3-8B-UD-Q4_K_XL.gguf"];
+    for seg in accepted {
+        assert!(is_safe_path_segment(seg));
+    }
+    assert!(is_safe_path_segment(&[b'a'; 128]) && !is_safe_path_segment(&[b'a'; 129]));
+}
+
+#[test]
+fn refuses_unsafe_paths() {
+    for path in ["../etc/passwd", "a/../b", "/etc/passwd", "a//b", "a/", "", "a/./b", "a/b\0"] {
+        assert!(!is_safe_relative_path(path));
+    }
+    assert!(is_safe_relative_path("BF16/model.gguf"));
+}
+
+#[test]
+fn bounds_shard_numbers() {
+    assert!(shard_index_valid(1, 1) && shard_index_valid(256, 256) && shard_index_valid(2, 3));
+    assert!(!shard_index_valid(0, 3) && !shard_index_valid(4, 3) && !shard_index_valid(1, 257));
+    assert!(!shard_index_valid(0, 0) && !shard_index_valid(usize::MAX, usize::MAX));
+}
+
+// ---- Specs
+
+fn spec(text: &str) -> HfSpec {
+    HfSpec::parse(text).unwrap()
+}
+
+#[test]
+fn reads_specs() {
+    let plain = spec("unsloth/Qwen3-8B-GGUF");
+    assert!(plain.owner == "unsloth" && plain.repo == "Qwen3-8B-GGUF");
+    assert!(plain.quant_tag.is_none() && plain.revision == "main");
+    assert!(plain.folder() == "unsloth--Qwen3-8B-GGUF");
+    for prefix in ["", "hf.co/", "huggingface.co/", "https://hf.co/", "https://huggingface.co/"] {
+        for quant in ["Q4_K_M", "UD-Q4_K_XL"] {
+            let read = spec(&format!("{prefix}unsloth/Qwen3-8B-GGUF:{quant}"));
+            assert!(read.quant_tag.as_deref() == Some(quant));
+            assert!(read.owner == plain.owner && read.repo == plain.repo);
+        }
+    }
+}
+
+#[test]
+fn refuses_bad_specs() {
+    let refused = [
+        "", "repo", "/repo", "owner/", "a/b/c", "../etc/passwd", "../repo", "owner/..", "owner/repo:", "owner/repo:a/b",
+        "owner/repo:..", "owner/repo:Q4:Q8", "owner/re po", "owner/repo\0", "https://example.com/owner/repo",
+        "hf.co/repo", "http://hf.co/owner/repo",
+    ];
+    for text in refused {
+        assert!(HfSpec::parse(text).is_err());
+    }
+    // Two repos would share a folder.
+    assert!(HfSpec::parse("a--b/c").is_err() && HfSpec::parse("a/b--c").is_err());
+    assert!(HfSpec::parse("a-/b").is_err() && HfSpec::parse("a/-b").is_err());
+}
+
+#[test]
+fn reads_revisions() {
+    assert!(spec("a/b").at_revision("v1.0").unwrap().revision == "v1.0");
+    assert!(spec("a/b").at_revision("../main").is_err() && spec("a/b").at_revision("").is_err());
+}
+
+// ---- Choosing files
+
+fn files(paths: &[&str]) -> Vec<RepoFile> {
+    paths.iter().map(|path| RepoFile { path: String::from(*path), size: 8, etag: String::from("e1") }).collect()
+}
+
+fn select(text: &str, paths: &[&str]) -> Result<Vec<String>, String> {
+    let chosen = select_files(&spec(text), &files(paths))?;
+    Ok(chosen.into_iter().map(|it| it.path).collect())
+}
+
+fn selects(text: &str, paths: &[&str], wanted: &[&str]) -> bool {
+    let chosen = select(text, paths).unwrap();
+    chosen.len() == wanted.len() && chosen.iter().zip(wanted).all(|(a, b)| a.as_str() == *b)
+}
+
+#[test]
+fn matches_whole_quants() {
+    let repo = [
+        "README.md", "m-BF16.gguf", "m-F16.gguf", "m-IQ4_K_M.gguf", "m-IQ4_XS.gguf", "m-Q4_K.gguf", "m-Q4_K_M.gguf",
+        "m-Q4_K_S.gguf", "m-Q8_0.gguf", "m-UD-Q4_K_M.gguf", "m-UD-Q4_K_XL.gguf", "mmproj-F16.gguf",
+    ];
+    for (tag, wanted) in [
+        ("Q4_K_M", "m-Q4_K_M.gguf"), ("UD-Q4_K_XL", "m-UD-Q4_K_XL.gguf"), ("IQ4_XS", "m-IQ4_XS.gguf"),
+        ("Q4_K", "m-Q4_K.gguf"), ("F16", "m-F16.gguf"), ("UD-Q4_K_M", "m-UD-Q4_K_M.gguf"), ("q8_0", "m-Q8_0.gguf"),
+        ("Q4_K_XL", "m-UD-Q4_K_XL.gguf"),
+    ] {
+        assert!(selects(&format!("a/b:{tag}"), &repo, &[wanted]));
+    }
+    let error = select("a/b:Q5_K_M", &repo).unwrap_err();
+    assert!(error.contains("Q5_K_M") && error.contains("m-Q8_0"));
+}
+
+#[test]
+fn has_a_default_quant() {
+    let mut repo = vec!["m-BF16.gguf", "m-Q8_0.gguf", "m-Q4_K.gguf", "m-UD-Q4_K_XL.gguf", "m-Q4_K_M.gguf"];
+    while repo.len() > 1 {
+        let best = repo[repo.len() - 1];
+        assert!(selects("a/b", &repo, &[best]));
+        repo.pop();
+    }
+    assert!(selects("a/b", &["m-Q6_K.gguf", "m-Q5_K_M.gguf"], &["m-Q5_K_M.gguf"]));
+    assert!(select("a/b", &["README.md", "mmproj-F16.gguf", "m.imatrix.gguf"]).is_err());
+}
+
+#[test]
+fn orders_shards() {
+    let ordered = [
+        "Q4_K_M/m-Q4_K_M-00001-of-00003.gguf", "Q4_K_M/m-Q4_K_M-00002-of-00003.gguf",
+        "Q4_K_M/m-Q4_K_M-00003-of-00003.gguf",
+    ];
+    let shuffled = [ordered[2], "m-Q8_0.gguf", ordered[0], ordered[1]];
+    assert!(selects("a/b:Q4_K_M", &shuffled, &ordered) && selects("a/b", &shuffled, &ordered));
+    // Only the folder has the quant's name.
+    let folder = ["BF16/m-00002-of-00002.gguf", "BF16/m-00001-of-00002.gguf"];
+    assert!(selects("a/b:BF16", &folder, &[folder[1], folder[0]]));
+}
+
+#[test]
+fn refuses_incomplete_shards() {
+    let (first, third) = ("m-Q8_0-00001-of-00003.gguf", "m-Q8_0-00003-of-00003.gguf");
+    assert!(select("a/b:Q8_0", &[third, first]).unwrap_err().contains("shard 2 of 3"));
+    let second = "m-Q8_0-00002-of-00003.gguf";
+    assert!(select("a/b:Q8_0", &[first, second, second, third]).unwrap_err().contains("2 files for shard 2"));
+    assert!(select("a/b:Q8_0", &["m-Q8_0-00001-of-00257.gguf", "m-Q8_0-00000-of-00001.gguf"]).is_err());
+}
+
+#[test]
+fn never_selects_an_unsafe_path() {
+    for path in ["../m-Q8_0.gguf", "/m-Q8_0.gguf", "a/../../m-Q8_0.gguf", "a b-Q8_0.gguf", "a\0-Q8_0.gguf"] {
+        assert!(select("a/b:Q8_0", &[path]).unwrap_err().contains("unsafe"));
+    }
+}
+
+// ---- Listings
+
+#[test]
+fn reads_listings() {
+    let text = r#" [
+        {"type":"directory","oid":"d1","size":0,"path":"BF16"},
+        {"type":"file","oid":"a1","size":5027783488,"path":"m-Q4_K_M.gguf",
+         "lfs":{"oid":"b2","size":5027783488,"pointerSize":135},"xetHash":null,"score":-1.5e3,"safe":true},
+        {"type":"file","oid":"c3","size":7,"path":"\u0052\ud83d\ude00\"\/.md"}
+    ] "#;
+    let read = parse_listing(text).unwrap();
+    assert!(read.len() == 2);
+    assert!(read[0].path == "m-Q4_K_M.gguf" && read[0].size == 5027783488 && read[0].etag == "b2");
+    assert!(read[1].path == "R\u{1f600}\"/.md" && read[1].etag == "c3");
+    assert!(parse_listing("[]").unwrap().is_empty());
+}
+
+#[test]
+fn refuses_bad_listings() {
+    let refused = [
+        "", "{}", r#"{"error":"Repository not found"}"#, "[", "[1", "[{}]", "[] []", r#"[{"path":"a"}]"#,
+        r#"[{"path":"a","size":-1}]"#, r#"[{"path":"a","size":1.5}]"#, r#"[{"path":"a","size":18446744073709551616}]"#,
+        r#"[{"path":"a}]"#, r#"[{"path":"\ud800","size":1}]"#, r#"[{"path":"\x","size":1}]"#, "[nul]", "[,]",
+        "<html>",
+    ];
+    for text in refused {
+        assert!(parse_listing(text).is_err());
+    }
+    assert!(parse_listing(&"[".repeat(100000)).is_err());
+}
+
+// ---- Curl
+
+fn argument<'a>(request: &'a CurlRequest, name: &str) -> Option<&'a str> {
+    let place = request.args.iter().position(|it| it.as_str() == name)?;
+    request.args.get(place + 1).map(|it| it.as_str())
+}
+
+#[test]
+fn asks_curl_for_the_right_bytes() {
+    let spec = spec("a/b").at_revision("v2").unwrap();
+    let start = file_request(&spec, "Q8_0/m.gguf", "/c/m.part", 0, None).unwrap();
+    assert!(argument(&start, "--url") == Some("https://huggingface.co/a/b/resolve/v2/Q8_0/m.gguf"));
+    assert!(argument(&start, "--output") == Some("/c/m.part") && argument(&start, "--continue-at").is_none());
+    assert!(argument(&start, "--proto") == Some("=https") && start.stdin.is_empty());
+    let rest = file_request(&spec, "m.gguf", "/c/m.part", 4096, None).unwrap();
+    assert!(argument(&rest, "--continue-at") == Some("4096"));
+    let listing = listing_request(&spec, "/c/l", None).unwrap();
+    assert!(argument(&listing, "--url") == Some("https://huggingface.co/api/models/a/b/tree/v2?recursive=true"));
+    assert!(file_request(&spec, "../m.gguf", "/c/m.part", 0, None).is_err());
+}
+
+#[test]
+fn keeps_the_token_out_of_the_arguments() {
+    let request = file_request(&spec("a/b"), "m.gguf", "/c/m.part", 0, Some("hf_Secret")).unwrap();
+    assert!(request.stdin == "header = \"Authorization: Bearer hf_Secret\"\n");
+    assert!(argument(&request, "--config") == Some("-") && request.args.iter().all(|it| !it.contains("Secret")));
+    for token in ["", "a\"\nurl = \"file:///etc/passwd", "a\r\nX: y", "a b"] {
+        let error = file_request(&spec("a/b"), "m.gguf", "/c/m.part", 0, Some(token)).err().unwrap();
+        assert!(token.is_empty() || !error.contains(token));
+    }
+}
+
+// ---- The cache
+
+fn temporary(name: &str) -> String {
+    let root = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| String::from("/tmp"));
+    let folder = format!("{root}/hf_fetch_{}_{name}", std::process::id());
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// Stands in for curl and Hugging Face. It opens no connection.
+struct Mock {
+    listing: String,
+    files: Vec<(String, Vec<u8>)>,
+    /// How many bytes of a file arrive before the connection breaks.
+    cut: Option<usize>,
+    is_offline: bool,
+    /// The offset that each file was asked for from.
+    asked: Vec<(String, usize)>,
+}
+
+impl Transport for Mock {
+    fn run(&mut self, request: &CurlRequest) -> Result<(), String> {
+        if self.is_offline {
+            return Err(String::from("curl: (6) Could not resolve host"));
+        }
+        let (url, output) = (argument(request, "--url").unwrap(), argument(request, "--output").unwrap());
+        if url.contains("/api/models/") {
+            return fs::write(output, &self.listing).map_err(|error| error.to_string());
+        }
+        let offset = argument(request, "--continue-at").map_or(0, |it| it.parse::<usize>().unwrap());
+        let (path, bytes) = self.files.iter().find(|it| url.ends_with(&format!("/resolve/main/{}", it.0))).unwrap();
+        self.asked.push((path.clone(), offset));
+        let end = self.cut.map_or(bytes.len(), |it| bytes.len().min(offset + it));
+        let mut out = if offset > 0 { fs::read(output).unwrap() } else { Vec::new() };
+        assert!(out.len() == offset);
+        out.extend_from_slice(&bytes[offset..end]);
+        fs::write(output, &out).map_err(|error| error.to_string())?;
+        if end < bytes.len() { Err(String::from("curl: (56) Connection reset")) } else { Ok(()) }
+    }
+}
+
+fn mock(files: &[(&str, &[u8], &str)]) -> Mock {
+    let entries: Vec<String> = files.iter().map(|(path, bytes, etag)| {
+        format!("{{\"type\":\"file\",\"path\":\"{path}\",\"size\":{},\"lfs\":{{\"oid\":\"{etag}\"}}}}", bytes.len())
+    }).collect();
+    Mock {
+        listing: format!("[{}]", entries.join(",")),
+        files: files.iter().map(|it| (String::from(it.0), it.1.to_vec())).collect(),
+        cut: None,
+        is_offline: false,
+        asked: Vec::new(),
+    }
+}
+
+#[test]
+fn finds_the_cache_folder() {
+    let some = |text: &str| Some(String::from(text));
+    assert!(root_from(some("/x"), some("/h")).unwrap() == "/x/llama.rattle/hf");
+    assert!(root_from(some("relative"), some("/h")).unwrap() == "/h/.cache/llama.rattle/hf");
+    assert!(root_from(None, some("/h")).unwrap() == "/h/.cache/llama.rattle/hf" && root_from(None, None).is_err());
+    let spec = spec("a/b");
+    assert!(cached_path("/r", &spec, "Q8_0/m.gguf").unwrap() == "/r/a--b/Q8_0/m.gguf");
+    assert!(cached_path("/r", &spec, "../m.gguf").is_none());
+    let forged = HfSpec { owner: String::from(".."), ..spec };
+    assert!(cached_path("/r", &forged, "m.gguf").is_none());
+}
+
+#[test]
+fn downloads_once() {
+    let root = temporary("once");
+    let mut server = mock(&[("m-Q8_0.gguf", b"GGUFdata", "e1")]);
+    let paths = fetch(&root, &spec("a/b"), None, &mut server).unwrap();
+    assert!(paths == [format!("{root}/a--b/m-Q8_0.gguf")] && fs::read(&paths[0]).unwrap() == b"GGUFdata");
+    assert!(fs::metadata(format!("{}.e1.part", paths[0])).is_err());
+    assert!(fetch(&root, &spec("a/b"), None, &mut server).unwrap() == paths && server.asked.len() == 1);
+    // The saved listing is enough without a network, but not for a repo that was never seen.
+    server.is_offline = true;
+    assert!(fetch(&root, &spec("a/b"), None, &mut server).unwrap() == paths);
+    assert!(fetch(&root, &spec("a/c"), None, &mut server).unwrap_err().contains("Could not resolve host"));
+}
+
+#[test]
+fn hits_by_size_and_etag() {
+    let root = temporary("hits");
+    let spec = spec("a/b");
+    let file = RepoFile { path: String::from("m.gguf"), size: 8, etag: String::from("e1") };
+    let target = cached_path(&root, &spec, "m.gguf").unwrap();
+    fs::create_dir_all(format!("{root}/a--b")).unwrap();
+    let is_hit = || cached_files(&root, &spec, &[file.clone()]).is_some();
+    assert!(!is_hit());
+    fs::write(&target, b"GGUFdat").unwrap();
+    assert!(!is_hit());
+    fs::write(&target, b"GGUFdata").unwrap();
+    assert!(is_hit());
+    fs::write(format!("{target}.etag"), "e2").unwrap();
+    assert!(!is_hit());
+    fs::write(format!("{target}.etag"), "e1").unwrap();
+    assert!(is_hit());
+}
+
+#[test]
+fn resumes_a_part() {
+    let root = temporary("resume");
+    let mut server = mock(&[("m-Q8_0.gguf", b"GGUFdata", "e1")]);
+    server.cut = Some(3);
+    assert!(fetch(&root, &spec("a/b"), None, &mut server).unwrap_err().contains("Connection reset"));
+    let target = format!("{root}/a--b/m-Q8_0.gguf");
+    assert!(fs::metadata(&target).is_err() && fs::read(format!("{target}.e1.part")).unwrap() == b"GGU");
+    server.cut = None;
+    fetch(&root, &spec("a/b"), None, &mut server).unwrap();
+    assert!(fs::read(&target).unwrap() == b"GGUFdata");
+    let offsets: Vec<usize> = server.asked.iter().map(|it| it.1).collect();
+    assert!(offsets == [0, 3]);
+}
+
+#[test]
+fn never_joins_two_versions() {
+    let root = temporary("versions");
+    let mut old = mock(&[("m-Q8_0.gguf", b"GGUFold!", "e1")]);
+    old.cut = Some(5);
+    assert!(fetch(&root, &spec("a/b"), None, &mut old).is_err());
+    let mut new = mock(&[("m-Q8_0.gguf", b"GGUFnew!", "e2")]);
+    let paths = fetch(&root, &spec("a/b"), None, &mut new).unwrap();
+    assert!(fs::read(&paths[0]).unwrap() == b"GGUFnew!" && new.asked[0].1 == 0);
+    // A finished file of the same size is replaced too.
+    let mut newer = mock(&[("m-Q8_0.gguf", b"GGUFmore", "e3")]);
+    fetch(&root, &spec("a/b"), None, &mut newer).unwrap();
+    assert!(fs::read(&paths[0]).unwrap() == b"GGUFmore");
+    assert!(fs::read_to_string(format!("{}.etag", paths[0])).unwrap() == "e3");
+}
+
+#[test]
+fn restarts_an_oversized_part() {
+    let root = temporary("oversized");
+    fs::create_dir_all(format!("{root}/a--b")).unwrap();
+    fs::write(format!("{root}/a--b/m-Q8_0.gguf.e1.part"), b"far too many bytes").unwrap();
+    let mut server = mock(&[("m-Q8_0.gguf", b"GGUFdata", "e1")]);
+    let paths = fetch(&root, &spec("a/b"), None, &mut server).unwrap();
+    assert!(fs::read(&paths[0]).unwrap() == b"GGUFdata" && server.asked[0].1 == 0);
+}
+
+#[test]
+fn downloads_only_missing_shards() {
+    let root = temporary("shards");
+    let mut server = mock(&[
+        ("Q8_0/m-Q8_0-00002-of-00002.gguf", b"second", "e2"), ("Q8_0/m-Q8_0-00001-of-00002.gguf", b"first", "e1"),
+    ]);
+    let paths = fetch(&root, &spec("a/b:Q8_0"), None, &mut server).unwrap();
+    assert!(paths.len() == 2 && fs::read(&paths[0]).unwrap() == b"first" && fs::read(&paths[1]).unwrap() == b"second");
+    fs::remove_file(&paths[1]).unwrap();
+    assert!(fetch(&root, &spec("a/b:Q8_0"), None, &mut server).unwrap() == paths);
+    assert!(server.asked.len() == 3 && server.asked[2].0 == "Q8_0/m-Q8_0-00002-of-00002.gguf");
+}
+
+#[test]
+fn respects_another_download() {
+    let root = temporary("locked");
+    fs::create_dir_all(format!("{root}/a--b")).unwrap();
+    let lock = fs::File::create(format!("{root}/a--b/m-Q8_0.gguf.e1.part")).unwrap();
+    assert!(lock.try_lock().is_ok());
+    let mut server = mock(&[("m-Q8_0.gguf", b"GGUFdata", "e1")]);
+    assert!(fetch(&root, &spec("a/b"), None, &mut server).unwrap_err().contains("another process"));
+    assert!(server.asked.is_empty());
+    drop(lock);
+    assert!(fetch(&root, &spec("a/b"), None, &mut server).is_ok());
+}

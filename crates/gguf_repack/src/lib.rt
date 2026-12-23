@@ -1,0 +1,23 @@
+//! GGUF models for the CUDA engine.
+//!
+//! The engine reads W4A8 containers. This crate reads a GGUF file's tensors a few rows at a time, packs them into the
+//! container that the same model would have, and keeps that in a cache folder, so a model is packed only once.
+//!
+//! This is safe code in the Rust dialect, with zero FFI and zero `unsafe`, so a bad index or an overflow aborts and is
+//! never undefined. The arithmetic on places in a packed matrix is in `index`, in plain Rattle and with contracts.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod cache;
+mod dequant;
+mod index;
+mod map;
+mod pack;
+mod plan;
+#[cfg(test)]
+mod tests;
+
+pub use cache::{Model, load_or_repack_cached};
+pub use map::Container;
+pub use plan::placeholder_draft;

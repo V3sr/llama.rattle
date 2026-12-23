@@ -1,0 +1,321 @@
+//! The slots of `-np`, each of which has its own part of the context and serves one task.
+//!
+//! Plain Rattle, and every function is total. A slot's type says that its tokens fit its context,
+//! so no order of calls can take a slot past the end of its cache.
+
+ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.repl_server.types use slots-SlotState as SlotStates };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    Idle,
+    Prefilling,
+    Decoding,
+}
+
+impl SlotState {
+    #[total]
+    pub fn is_prefilling(self) -> bool {
+        match self {
+            SlotState::Prefilling => true,
+            SlotState::Idle | SlotState::Decoding => false,
+        }
+    }
+
+    #[total]
+    pub fn is_decoding(self) -> bool {
+        match self {
+            SlotState::Decoding => true,
+            SlotState::Idle | SlotState::Prefilling => false,
+        }
+    }
+}
+
+/// One slot. What an idle slot has left is that of its last task.
+#[derive(Clone, Copy)]
+pub struct Slot {
+    state: SlotState,
+    task: Option<u64>,
+    n_ctx: usize,
+    prompt: usize,
+    cached: usize,
+    // Tokens of the prompt that are in the cache, which includes the cached ones.
+    filled: usize,
+    decoded: usize,
+    // How many tokens the task may still decode. None if only the context limits it.
+    limit: Option<usize>,
+    ghost ordered: { cached ≤ filled × filled ≤ prompt },
+    ghost fits: { prompt + decoded ≤ n_ctx },
+}
+
+impl Slot {
+    #[total]
+    fn new(n_ctx: usize) -> Slot
+        ensures { (result.state ≡ SlotStates.Idle) × (result.n_ctx ≡ n_ctx) }
+    {
+        Slot { state: SlotState::Idle, task: None, n_ctx, prompt: 0, cached: 0, filled: 0, decoded: 0, limit: None }
+    }
+
+    #[total]
+    pub fn state(&self) -> SlotState
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+
+    #[total]
+    pub fn is_processing(&self) -> bool
+        ensures { result ≡ false → self.now.state ≡ SlotStates.Idle }
+    {
+        match self.state {
+            SlotState::Idle => false,
+            SlotState::Prefilling | SlotState::Decoding => true,
+        }
+    }
+
+    #[total]
+    pub fn task(&self) -> Option<u64> {
+        self.task
+    }
+
+    #[total]
+    pub fn n_ctx(&self) -> usize
+        ensures { result ≡ self.now.n_ctx }
+    {
+        self.n_ctx
+    }
+
+    #[total]
+    pub fn prompt_tokens(&self) -> usize
+        ensures { (result ≡ self.now.prompt) × (result ≤ self.now.n_ctx) }
+    {
+        self.prompt
+    }
+
+    #[total]
+    pub fn cached_tokens(&self) -> usize {
+        self.cached
+    }
+
+    /// Tokens of the prompt that this task had to process itself.
+    #[total]
+    pub fn processed_tokens(&self) -> usize
+        ensures { result + self.now.cached ≡ self.now.filled }
+    {
+        self.filled - self.cached
+    }
+
+    #[total]
+    pub fn decoded_tokens(&self) -> usize {
+        self.decoded
+    }
+
+    /// Tokens in the cache, which are at most the context.
+    #[total]
+    pub fn used(&self) -> usize
+        ensures { (result ≡ self.now.filled + self.now.decoded) × (result ≤ self.now.n_ctx) }
+    {
+        self.filled + self.decoded
+    }
+
+    /// How many more tokens the task may decode. None if only the context limits it.
+    #[total]
+    pub fn remaining(&self) -> Option<usize> {
+        match self.limit {
+            Some(limit) => Some(limit.saturating_sub(self.decoded)),
+            None => None,
+        }
+    }
+
+    /// Whether another token may be decoded.
+    #[total]
+    pub fn has_room(&self) -> bool
+        ensures { result ≡ true → self.now.prompt + self.now.decoded < self.now.n_ctx }
+    {
+        let left = match self.limit {
+            Some(limit) => self.decoded < limit,
+            None => true,
+        };
+        left && self.prompt + self.decoded < self.n_ctx
+    }
+}
+
+/// Why a slot didn't do what was asked. Nothing has changed then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotError {
+    /// Every slot has a task.
+    Busy,
+    /// The prompt leaves no room in the context.
+    TooLong,
+    /// There is no such slot, or it isn't in the right state.
+    WrongState,
+    /// The slot has reached the end of its context or its task's limit.
+    Full,
+}
+
+/// Whose turn it is: the first slot after `last` that waits, going round. So no slot has a second turn while another
+/// one waits. None if nobody does.
+#[total]
+pub fn next_turn(waits: &[bool], last: usize) -> Option<usize>
+    ensures waiting {
+        (id : ℕ) → result ≡ Some id → (id < length waits.now) × (item_at waits.now id ≡ Some true)
+    }
+{
+    // The first of all that wait, or the number of slots.
+    let mut first = waits.len();
+    let mut i = 0usize;
+    while i < waits.len() {
+        if waits[i] {
+            if i > last {
+                return Some(i);
+            }
+            if first == waits.len() {
+                first = i;
+            }
+        }
+        i += 1;
+    }
+    if first < waits.len() { Some(first) } else { None }
+}
+
+#[derive(Drop)]
+pub struct SlotManager {
+    slots: Vec<Slot>,
+}
+
+impl SlotManager {
+    /// `count` slots of `n_ctx` tokens each.
+    #[total]
+    pub fn new(count: usize, n_ctx: usize) -> SlotManager
+        ensures { length result.slots ≡ count }
+    {
+        SlotManager { slots: vec![Slot::new(n_ctx); count] }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.slots }
+    {
+        self.slots.len()
+    }
+
+    #[total]
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    #[total]
+    pub fn get(&self, id: usize) -> Option<Slot>
+        ensures {
+            (slot : _) → result ≡ Some slot → (id < length self.now.slots) × (item_at self.now.slots id ≡ Some slot)
+        }
+    {
+        if id < self.slots.len() { Some(self.slots[id]) } else { None }
+    }
+
+    /// The first idle slot.
+    #[total]
+    pub fn first_idle(&self) -> Option<usize>
+        ensures hit {
+            (id : ℕ) → result ≡ Some id →
+              (id < length self.now.slots)
+              × ((slot : _) → item_at self.now.slots id ≡ Some slot → slot.state ≡ SlotStates.Idle)
+        }
+    {
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            if !self.slots[i].is_processing() {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[total]
+    pub fn idle_count(&self) -> usize
+        ensures { result ≤ length self.now.slots }
+    {
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            if !self.slots[i].is_processing() {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Gives an idle slot a task, whose prompt has `cached` tokens in the slot's cache already.
+    /// At least one token of the prompt is processed again, since its logits are needed.
+    #[total]
+    pub fn begin(&mut self, task: u64, prompt: usize, cached: usize, limit: Option<usize>) -> Result<usize, SlotError>
+        ensures count { length self.new.slots ≡ length self.old.slots }
+        ensures slot { (id : ℕ) → result ≡ Ok id → id < length self.old.slots }
+        ensures refused { (error : _) → result ≡ Err error → self.new.slots ≡ self.old.slots }
+    {
+        let Some(id) = self.first_idle() else {
+            return Err(SlotError::Busy);
+        };
+        let n_ctx = self.slots[id].n_ctx;
+        if prompt == 0 || prompt >= n_ctx {
+            return Err(SlotError::TooLong);
+        }
+        let cached = if cached < prompt { cached } else { prompt - 1 };
+        self.slots[id] = Slot {
+            state: SlotState::Prefilling, task: Some(task), n_ctx, prompt, cached, filled: cached, decoded: 0, limit,
+        };
+        Ok(id)
+    }
+
+    /// Records that up to `tokens` more of the prompt are in the cache. The slot starts to decode
+    /// with the last one. The result is how many it took.
+    #[total]
+    pub fn prefilled(&mut self, id: usize, tokens: usize) -> Result<usize, SlotError>
+        ensures count { length self.new.slots ≡ length self.old.slots }
+        ensures refused { (error : _) → result ≡ Err error → self.new.slots ≡ self.old.slots }
+        ensures taken { (n : ℕ) → result ≡ Ok n → n ≤ tokens }
+    {
+        if id >= self.slots.len() || !self.slots[id].state.is_prefilling() {
+            return Err(SlotError::WrongState);
+        }
+        let old = self.slots[id];
+        let left = old.prompt - old.filled;
+        let taken = if tokens < left { tokens } else { left };
+        let state = if taken == left { SlotState::Decoding } else { SlotState::Prefilling };
+        self.slots[id] = Slot { state, filled: old.filled + taken, ..old };
+        Ok(taken)
+    }
+
+    /// Records one decoded token. The result is how many the task has decoded.
+    #[total]
+    pub fn decoded(&mut self, id: usize) -> Result<usize, SlotError>
+        ensures count { length self.new.slots ≡ length self.old.slots }
+        ensures refused { (error : _) → result ≡ Err error → self.new.slots ≡ self.old.slots }
+    {
+        if id >= self.slots.len() || !self.slots[id].state.is_decoding() {
+            return Err(SlotError::WrongState);
+        }
+        let old = self.slots[id];
+        if !old.has_room() {
+            return Err(SlotError::Full);
+        }
+        self.slots[id] = Slot { decoded: old.decoded + 1, ..old };
+        Ok(old.decoded + 1)
+    }
+
+    /// Ends a slot's task, whatever it was doing. False if there is no such slot.
+    #[total]
+    pub fn release(&mut self, id: usize) -> bool
+        ensures count { length self.new.slots ≡ length self.old.slots }
+        ensures inside { result ≡ true → id < length self.old.slots }
+    {
+        if id >= self.slots.len() {
+            return false;
+        }
+        let old = self.slots[id];
+        self.slots[id] = Slot { state: SlotState::Idle, ..old };
+        true
+    }
+}

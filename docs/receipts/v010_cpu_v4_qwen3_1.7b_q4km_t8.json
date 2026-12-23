@@ -1,0 +1,167 @@
+{
+  "schema": "llama-rattle-receipt/1",
+  "engine": "llama.rattle",
+  "version": "0.1.0",
+  "binary_sha256": "3c9296a41c30d1d0d0a3843fb760ade6712d2a9c5c5d7ecda365f3d77ef4734b",
+  "command": "bench",
+  "backend": "cpu",
+  "model": "Qwen3-1.7B-Q4_K_M.gguf",
+  "threads": 8,
+  "sampling": "greedy",
+  "speculative": false,
+  "protocol": "interleaved_3way_5rounds",
+  "rounds": 5,
+  "samples": [
+    {
+      "prompt_tokens": 128,
+      "generated_tokens": 129,
+      "prefill_ns": 182938659,
+      "decode_ns": 3549247684,
+      "prefill_tokens_per_second": 699.6880850646227,
+      "decode_tokens_per_second": 36.063980706960436,
+      "drafted_tokens": 0,
+      "accepted_tokens": 0
+    },
+    {
+      "prompt_tokens": 128,
+      "generated_tokens": 129,
+      "prefill_ns": 178169684,
+      "decode_ns": 2920411522,
+      "prefill_tokens_per_second": 718.4162710868366,
+      "decode_tokens_per_second": 43.82943945938863,
+      "drafted_tokens": 0,
+      "accepted_tokens": 0
+    },
+    {
+      "prompt_tokens": 128,
+      "generated_tokens": 129,
+      "prefill_ns": 180164985,
+      "decode_ns": 2925400229,
+      "prefill_tokens_per_second": 710.4599153936599,
+      "decode_tokens_per_second": 43.75469678682383,
+      "drafted_tokens": 0,
+      "accepted_tokens": 0
+    },
+    {
+      "prompt_tokens": 128,
+      "generated_tokens": 129,
+      "prefill_ns": 168573206,
+      "decode_ns": 3007478040,
+      "prefill_tokens_per_second": 759.3140276397187,
+      "decode_tokens_per_second": 42.56057676816819,
+      "drafted_tokens": 0,
+      "accepted_tokens": 0
+    },
+    {
+      "prompt_tokens": 128,
+      "generated_tokens": 129,
+      "prefill_ns": 177944790,
+      "decode_ns": 3165738312,
+      "prefill_tokens_per_second": 719.3242353428836,
+      "decode_tokens_per_second": 40.4329061296081,
+      "drafted_tokens": 0,
+      "accepted_tokens": 0
+    }
+  ],
+  "median": {
+    "prefill_tokens_per_second": 718.4162710868366,
+    "decode_tokens_per_second": 42.56057676816819
+  },
+  "round_telemetry": [
+    {
+      "round": 1,
+      "order": [
+        "v4",
+        "llamacpp",
+        "v3"
+      ],
+      "utc": "2026-12-23T21:20:11Z",
+      "wsl_loadavg_1m": 11.37,
+      "wsl_loadavg_5m": 13.49,
+      "wsl_loadavg_15m": 9.19,
+      "wsl_cpu_busy_pct": 0.0,
+      "v4_pre": 699.69,
+      "v4_dec": 36.06,
+      "cpp_pre": 521.5,
+      "cpp_dec": 37.1,
+      "v3_pre": 570.06,
+      "v3_dec": 40.09
+    },
+    {
+      "round": 2,
+      "order": [
+        "llamacpp",
+        "v3",
+        "v4"
+      ],
+      "utc": "2026-12-23T21:20:31Z",
+      "wsl_loadavg_1m": 10.23,
+      "wsl_loadavg_5m": 13.09,
+      "wsl_loadavg_15m": 9.15,
+      "wsl_cpu_busy_pct": 0.0,
+      "cpp_pre": 584.47,
+      "cpp_dec": 42.4,
+      "v3_pre": 613.44,
+      "v3_dec": 46.29,
+      "v4_pre": 718.42,
+      "v4_dec": 43.83
+    },
+    {
+      "round": 3,
+      "order": [
+        "v3",
+        "v4",
+        "llamacpp"
+      ],
+      "utc": "2026-12-23T21:20:46Z",
+      "wsl_loadavg_1m": 9.59,
+      "wsl_loadavg_5m": 12.76,
+      "wsl_loadavg_15m": 9.13,
+      "wsl_cpu_busy_pct": 0.0,
+      "v3_pre": 579.76,
+      "v3_dec": 42.47,
+      "v4_pre": 710.46,
+      "v4_dec": 43.75,
+      "cpp_pre": 531.04,
+      "cpp_dec": 43.58
+    },
+    {
+      "round": 4,
+      "order": [
+        "v4",
+        "llamacpp",
+        "v3"
+      ],
+      "utc": "2026-12-23T21:21:04Z",
+      "wsl_loadavg_1m": 9.24,
+      "wsl_loadavg_5m": 12.52,
+      "wsl_loadavg_15m": 9.11,
+      "wsl_cpu_busy_pct": 0.15,
+      "v4_pre": 759.31,
+      "v4_dec": 42.56,
+      "cpp_pre": 559.55,
+      "cpp_dec": 42.48,
+      "v3_pre": 601.89,
+      "v3_dec": 41.97
+    },
+    {
+      "round": 5,
+      "order": [
+        "llamacpp",
+        "v3",
+        "v4"
+      ],
+      "utc": "2026-12-23T21:21:20Z",
+      "wsl_loadavg_1m": 8.89,
+      "wsl_loadavg_5m": 12.23,
+      "wsl_loadavg_15m": 9.08,
+      "wsl_cpu_busy_pct": 0.0,
+      "cpp_pre": 522.75,
+      "cpp_dec": 39.51,
+      "v3_pre": 570.8,
+      "v3_dec": 40.9,
+      "v4_pre": 719.32,
+      "v4_dec": 40.43
+    }
+  ]
+}

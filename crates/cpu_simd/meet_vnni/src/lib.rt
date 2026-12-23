@@ -1,0 +1,121 @@
+//! `meet` and `meet_six` in AVX-512 VNNI: eight rows of weights times two tokens in each vector.
+//!
+//! They take the same `w` and `x` and add the same numbers to `out`, bit for bit. Only `s` differs: each
+//! row has a factor once, in 32 bits.
+
+/// Two neighbouring products. A weight is at most 15.
+#[inline(always)]
+#[total]
+fn pair(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 1 < 256 × k + 1 < 512 }
+    ensures { result ≡ specs.pair w.now x.now i k × result ≤ 7650 }
+{
+    let a = if w[i] < 15 { w[i] } else { 15 };
+    let b = if w[i + 1] < 15 { w[i + 1] } else { 15 };
+    (a as u32).wrapping_mul(x[k] as u32).wrapping_add((b as u32).wrapping_mul(x[k + 1] as u32))
+}
+
+/// Four pairs.
+#[inline(always)]
+#[total]
+fn half(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 97 < 256 × k + 13 < 512 }
+    ensures { result ≡ specs.half w.now x.now i k × result ≤ 30600 }
+{
+    pair(w, x, i, k)
+        .wrapping_add(pair(w, x, i + 32, k + 4))
+        .wrapping_add(pair(w, x, i + 64, k + 8))
+        .wrapping_add(pair(w, x, i + 96, k + 12))
+}
+
+/// What one row and one token add up to.
+#[inline(always)]
+#[total]
+fn cell(w: &[u8; 256], x: &[u8; 512], s: &[i32; 8], r: usize, t: usize) -> u32
+    requires { r < 8 × t < 16 }
+    ensures { result ≡ specs.cell w.now x.now (specs.dup s.now) r t % 2 ^ 32 }
+{
+    let (i, k) = (4 * r, 32 * t);
+    half(w, x, i, k)
+        .wrapping_add(half(w, x, i + 2, k + 2))
+        .wrapping_add(half(w, x, i + 128, k + 16))
+        .wrapping_add(half(w, x, i + 130, k + 18))
+        .wrapping_mul(s[r].cast_unsigned())
+}
+
+/// Adds the products of 32 weights in each of eight rows with each of sixteen tokens.
+///
+/// `w` has four neighbouring weights of each row in turn, and `x` has 32 activations of each token
+/// in turn. `s` has each row's factor.
+#[total]
+pub asm fn meet_vnni8(w: &[u8; 256], x: &[u8; 512], s: &[i32; 8], out: &mut [u32; 128])
+    ensures { specs.IsMet w.now x.now (specs.dup s.now) out.old out.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { specs.in_vnni }
+{
+    let mut i = 0usize;
+    while i < 128 {
+        out[i] = out[i].wrapping_add(cell(w, x, s, i % 8, i / 8));
+        i += 1;
+    }
+}
+
+/// Two neighbouring products. A weight is at most 63.
+#[inline(always)]
+#[total]
+fn two(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 1 < 256 × k + 1 < 512 }
+    ensures { result ≡ specs.two w.now x.now i k × result ≤ 32130 }
+{
+    let a = if w[i] < 63 { w[i] } else { 63 };
+    let b = if w[i + 1] < 63 { w[i + 1] } else { 63 };
+    (a as u32).wrapping_mul(x[k] as u32).wrapping_add((b as u32).wrapping_mul(x[k + 1] as u32))
+}
+
+/// Four products of a weight less 32.
+#[inline(always)]
+#[total]
+fn quad(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 33 < 256 × k + 5 < 512 }
+    ensures { result ≡ specs.quad w.now x.now i k }
+{
+    let sum = (x[k] as u32)
+        .wrapping_add(x[k + 1] as u32)
+        .wrapping_add(x[k + 4] as u32)
+        .wrapping_add(x[k + 5] as u32);
+    two(w, x, i, k).wrapping_add(two(w, x, i + 32, k + 4)).wrapping_sub(sum.wrapping_mul(32))
+}
+
+/// Sixteen products of a row and a token, by the factor at `f`.
+#[inline(always)]
+#[total]
+fn part(w: &[u8; 256], x: &[u8; 512], s: &[i32; 16], i: usize, k: usize, f: usize) -> u32
+    requires { i + 99 < 256 × k + 15 < 512 × f < 16 }
+    ensures { result ≡ specs.part w.now x.now (specs.dup_six s.now) i k (2 * f) % 2 ^ 32 }
+{
+    quad(w, x, i, k)
+        .wrapping_add(quad(w, x, i + 2, k + 2))
+        .wrapping_add(quad(w, x, i + 64, k + 8))
+        .wrapping_add(quad(w, x, i + 66, k + 10))
+        .wrapping_mul(s[f].cast_unsigned())
+}
+
+/// `meet_vnni8` for weights of six bits, which count from -32.
+///
+/// `s` has each row's factor for the first 16 weights, and then those for the others.
+#[total]
+pub asm fn meet_six_vnni8(w: &[u8; 256], x: &[u8; 512], s: &[i32; 16], out: &mut [u32; 128])
+    ensures { specs.IsSixMet w.now x.now (specs.dup_six s.now) out.old out.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { specs.six_in_vnni }
+{
+    let mut i = 0usize;
+    while i < 128 {
+        let (r, t) = (i % 8, i / 8);
+        out[i] = out[i]
+            .wrapping_add(part(w, x, s, 4 * r, 32 * t, r))
+            .wrapping_add(part(w, x, s, 4 * r + 128, 32 * t + 16, r + 8));
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests;

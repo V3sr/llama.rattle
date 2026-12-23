@@ -1,0 +1,8 @@
+filegroup(
+    name = "moe",
+    srcs = [
+        "moe_manifest.json",
+        "sm86_moe_w4a8.ptx",
+    ],
+    visibility = ["//visibility:public"],
+)

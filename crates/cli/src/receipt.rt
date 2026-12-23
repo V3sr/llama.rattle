@@ -1,0 +1,130 @@
+//! Receipts and token traces, which the scripts turn into charts and videos.
+//!
+//! A receipt has each sample and not only a median, so that a reader can recompute every number.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+use crate::commands::VERSION;
+use crate::engine::{Engine, Timing};
+use crate::json::{Json, count, object, text};
+use crate::sampler::Sampling;
+
+pub const RECEIPT_SCHEMA: &str = "llama-rattle-receipt/1";
+pub const TRACE_SCHEMA: &str = "llama-rattle-trace/1";
+
+/// The middle value, or the mean of the middle two.
+pub fn median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let middle = sorted.len() / 2;
+    if sorted.len() % 2 == 1 { sorted[middle] } else { (sorted[middle - 1] + sorted[middle]) / 2.0 }
+}
+
+pub fn timing_json(timing: &Timing) -> Json {
+    object(vec![
+        ("prompt_tokens", count(timing.prompt_tokens)),
+        ("generated_tokens", count(timing.generated)),
+        ("prefill_ns", count(timing.prefill_ns as usize)),
+        ("decode_ns", count(timing.decode_ns as usize)),
+        ("prefill_tokens_per_second", Json::Number(timing.prefill_rate())),
+        ("decode_tokens_per_second", Json::Number(timing.decode_rate())),
+        ("drafted_tokens", count(timing.drafted)),
+        ("accepted_tokens", count(timing.accepted)),
+    ])
+}
+
+fn summary(samples: &[Timing]) -> Json {
+    let prefill: Vec<f64> = samples.iter().map(|it| it.prefill_rate()).collect();
+    let decode: Vec<f64> = samples.iter().map(|it| it.decode_rate()).collect();
+    object(vec![
+        ("prefill_tokens_per_second", Json::Number(median(&prefill))),
+        ("decode_tokens_per_second", Json::Number(median(&decode))),
+    ])
+}
+
+/// The receipt of a command, for warm samples only.
+pub fn receipt<E: Engine>(
+    command: &str,
+    model: &str,
+    threads: usize,
+    engine: &E,
+    sampling: &Sampling,
+    samples: &[Timing],
+) -> Json {
+    object(vec![
+        ("schema", text(RECEIPT_SCHEMA)),
+        ("engine", text("llama.rattle")),
+        ("version", text(VERSION)),
+        ("command", text(command)),
+        ("backend", text(engine.backend())),
+        ("model", text(model)),
+        ("threads", count(threads)),
+        ("sampling", text(&sampling.describe())),
+        ("speculative", Json::Bool(engine.is_speculative())),
+        ("samples", Json::List(samples.iter().map(|it| timing_json(it)).collect())),
+        ("median", summary(samples)),
+    ])
+}
+
+/// Writes one JSON object per line: first a header, then each token, then the timing.
+pub struct Trace {
+    file: BufWriter<File>,
+    index: usize,
+}
+
+impl Trace {
+    pub fn create(path: &str, backend: &str, model: &str, prompt_tokens: usize) -> Result<Trace, String> {
+        let file = File::create(path).map_err(|error| format!("can't create `{path}`: {error}"))?;
+        let mut trace = Trace { file: BufWriter::new(file), index: 0 };
+        trace.line(&object(vec![
+            ("schema", text(TRACE_SCHEMA)),
+            ("engine", text("llama.rattle")),
+            ("backend", text(backend)),
+            ("model", text(model)),
+            ("clock", text("engine")),
+            ("prompt_tokens", count(prompt_tokens)),
+        ]))?;
+        Ok(trace)
+    }
+
+    /// `at_ns` counts from the start of the prompt.
+    pub fn token(&mut self, at_ns: u64, id: u32, piece: &str) -> Result<(), String> {
+        let line = object(vec![
+            ("i", count(self.index)),
+            ("t_ns", count(at_ns as usize)),
+            ("id", count(id as usize)),
+            ("text", text(piece)),
+        ]);
+        self.index += 1;
+        self.line(&line)
+    }
+
+    pub fn finish(mut self, timing: &Timing) -> Result<(), String> {
+        self.line(&object(vec![("end", timing_json(timing))]))?;
+        self.file.flush().map_err(|error| format!("can't write the trace: {error}"))
+    }
+
+    fn line(&mut self, value: &Json) -> Result<(), String> {
+        writeln!(self.file, "{}", value.to_text()).map_err(|error| format!("can't write the trace: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_medians() {
+        assert!(median(&[3.0, 1.0, 2.0]) == 2.0 && median(&[4.0, 1.0]) == 2.5 && median(&[]) == 0.0);
+    }
+
+    #[test]
+    fn counts_steps_and_not_tokens() {
+        let timing = Timing { prompt_tokens: 10, generated: 5, prefill_ns: 1_000_000_000, decode_ns: 2_000_000_000, ..Timing::default() };
+        assert!(timing.prefill_rate() == 10.0 && timing.decode_rate() == 2.0);
+    }
+}

@@ -1,0 +1,45 @@
+from Prim.Native.Nat use log2, min, suc, zero, ℕ, ◌%◌, ◌-◌, ◌^◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from native.List use get_or
+from std.List use List
+
+abbrev pub prefix : List ℤ → List ℤ → ℕ → ℤ
+prefix a b zero = pos 0
+prefix a b (suc i) = prefix a b i +ℤ (get_or a i (pos 0) *ℤ get_or b i (pos 0))
+
+abbrev pub fits_sum : ℕ → ℤ → Type 0
+fits_sum i s = ((pos 0 -ℤ pos (i * 16384)) ≤ℤ s) × (s ≤ℤ pos (i * 16384))
+
+-- Width is measured in bytes for packed rows and in floats for a KV row.
+abbrev pub inside : ℕ → ℕ → ℕ → Type 0
+inside size width index = (index * width + width) ≤ size
+
+-- The rows left after the last full tile of four start inside the matrix.
+abbrev pub tail_fits : ℕ → ℕ → ℕ → Type 0
+tail_fits rows stride size = (rows / 4 * 4 * stride) ≤ size
+
+abbrev pub kv_end : ℕ → ℕ → ℕ
+kv_end pos_index width = pos_index * width + width
+
+abbrev pub k_byte : ℕ → ℕ → ℕ
+k_byte group lane = 16 + group / 2 * 32 + lane
+
+-- The binary32 encoding, including the sign of zero and all NaN payload bits.
+abbrev pub widen : ℕ → ℕ
+widen bits =
+    let sign = bits / 32768 * 2147483648 in
+    let e = bits / 1024 % 32 in
+    let f = bits % 1024 in
+    let k = min 9 (log2 f) in
+    cond (eqb e 0)
+        (cond (eqb f 0) sign
+            (sign + (103 + k) * 8388608 + (f * 2 ^ (23 - k) % 4294967296) % 8388608))
+        (sign + cond (eqb e 31) 255 (e + 112) * 8388608 + f * 8192)
+
+abbrev pub signed_byte : ℤ → Type 0
+signed_byte x = (pos 0 -ℤ pos 128 ≤ℤ x) × (x ≤ℤ pos 127)
+
+abbrev pub pick : Bool → ℕ → ℕ → ℕ
+pick better old candidate = cond better candidate old

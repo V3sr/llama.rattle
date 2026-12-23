@@ -1,0 +1,18 @@
+//! The tile of `super_blocks`, eight rows times sixteen vectors, in AVX2.
+//!
+//! `v4/tile.rt` stands in for this in a program for AVX-512 VNNI, and adds the same numbers.
+
+#![dialect(Rust)]
+
+use meet::{meet, meet_six};
+
+/// Adds the products of a block of 256 columns to `out`, which has each vector's eight rows in turn.
+/// Q4_K has its factors in `s`, and Q6_K in `halves`.
+#[inline(always)]
+pub fn add<const SIX: bool>(
+    w: &[[u8; 256]; 8], s: &[[u8; 16]; 8], halves: &[[u16; 32]; 8], x: &[[u8; 512]], out: &mut [u32; 128],
+) {
+    for (((w, x), s), halves) in w.iter().zip(x).zip(s).zip(halves) {
+        if SIX { meet_six(w, x, halves, out) } else { meet(w, x, s, out) }
+    }
+}

@@ -1,0 +1,997 @@
+//! Small models with random weights, against a slow `f64` decoder that shares no code with the engines.
+//!
+//! The decoder follows llama.cpp's graphs, and works on the weights as the files have them.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::sync::RwLock;
+
+use cli_core::commands;
+use cli_core::engine::Engine;
+use cli_core::lanes::Lanes;
+use cli_core::options::Options;
+use cli_core::sampler::Sampling;
+use cli_core::shards::GgufShardSet;
+use cpu_kernels::quant;
+use ggml_quants::{QuantKind, dequantize_row, quant_kind_of_id, quant_row_bytes, quant_type_id};
+use model_registry::{RopeConfig, RopeLayout, RopeMode};
+
+use crate::cpu_load::{Loaded, body, half_bits, load, read, split_pairs};
+use crate::cpu_dense::Dense;
+use crate::cpu_lanes::DenseLanes;
+use crate::{CpuEngine, DRAFTING, DenseSteps, FastSteps, Runner, Steps, drafting, with_split};
+
+const HIDDEN: usize = 64;
+const HEADS: usize = 4;
+const KV_HEADS: usize = 2;
+const HEAD: usize = 16;
+const FF: usize = 96;
+const VOCAB: usize = 40;
+const LAYERS: usize = 2;
+const EPSILON: f64 = 1e-5;
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// From -1 to 1.
+    fn float(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / 8388608.0 - 1.0
+    }
+}
+
+enum Key {
+    Number(u32),
+    Float(f32),
+    Text(&'static str),
+}
+
+struct Weight {
+    name: String,
+    /// The first dimension is the one whose elements are next to each other.
+    shape: Vec<usize>,
+    kind: u32,
+    bytes: Vec<u8>,
+}
+
+struct File {
+    keys: Vec<(String, Key)>,
+    weights: Vec<Weight>,
+    random: Random,
+}
+
+fn text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn gguf(keys: &[(&str, &Key)], split: Option<(u16, u16)>, weights: &[Weight]) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(weights.len() as u64).to_le_bytes());
+    let extra = if split.is_some() { 2 } else { 0 };
+    out.extend_from_slice(&(keys.len() as u64 + extra).to_le_bytes());
+    for (name, key) in keys {
+        text(&mut out, name);
+        match key {
+            Key::Number(it) => {
+                out.extend_from_slice(&4u32.to_le_bytes());
+                out.extend_from_slice(&it.to_le_bytes());
+            }
+            Key::Float(it) => {
+                out.extend_from_slice(&6u32.to_le_bytes());
+                out.extend_from_slice(&it.to_le_bytes());
+            }
+            Key::Text(it) => {
+                out.extend_from_slice(&8u32.to_le_bytes());
+                text(&mut out, it);
+            }
+        }
+    }
+    if let Some((number, count)) = split {
+        for (name, value) in [("split.no", number), ("split.count", count)] {
+            text(&mut out, name);
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let mut data = Vec::new();
+    for weight in weights {
+        text(&mut out, &weight.name);
+        out.extend_from_slice(&(weight.shape.len() as u32).to_le_bytes());
+        for &size in &weight.shape {
+            out.extend_from_slice(&(size as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&weight.kind.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        data.extend_from_slice(&weight.bytes);
+        data.resize(data.len().next_multiple_of(32), 0);
+    }
+    out.resize(out.len().next_multiple_of(32), 0);
+    out.extend_from_slice(&data);
+    out
+}
+
+struct Folder(String);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let path = format!("{}/cpu-{name}-{}", std::env::temp_dir().display(), std::process::id());
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl File {
+    fn new(arch: &'static str) -> File {
+        let mut file = File { keys: Vec::new(), weights: Vec::new(), random: Random(0x9e3779b97f4a7c15) };
+        file.keys.push((String::from("general.architecture"), Key::Text(arch)));
+        for (name, value) in [
+            ("block_count", LAYERS),
+            ("context_length", 128),
+            ("embedding_length", HIDDEN),
+            ("feed_forward_length", FF),
+            ("attention.head_count", HEADS),
+            ("attention.head_count_kv", KV_HEADS),
+            ("attention.key_length", HEAD),
+            ("attention.value_length", HEAD),
+        ] {
+            file.key(name, Key::Number(value as u32));
+        }
+        file.key("attention.layer_norm_rms_epsilon", Key::Float(EPSILON as f32));
+        file
+    }
+
+    fn arch(&self) -> &'static str {
+        match self.keys[0].1 {
+            Key::Text(it) => it,
+            _ => panic!("the first key is the architecture"),
+        }
+    }
+
+    fn key(&mut self, name: &str, value: Key) {
+        let name = format!("{}.{name}", self.arch());
+        self.keys.retain(|it| it.0 != name);
+        self.keys.push((name, value));
+    }
+
+    /// Adds an F32 tensor with values from `middle - spread` to `middle + spread`.
+    fn add(&mut self, name: &str, shape: &[usize], middle: f32, spread: f32) {
+        let count: usize = shape.iter().product();
+        let bytes = (0..count).flat_map(|_| (middle + spread * self.random.float()).to_le_bytes()).collect();
+        self.weights.push(Weight { name: String::from(name), shape: shape.to_vec(), kind: 0, bytes });
+    }
+
+    fn matrix(&mut self, name: &str, rows: usize, columns: usize) {
+        self.add(name, &[columns, rows], 0.0, 0.3);
+    }
+
+    fn norm(&mut self, name: &str, size: usize) {
+        self.add(name, &[size], 1.0, 0.5);
+    }
+
+    /// The tensors that most families have.
+    fn usual(arch: &'static str) -> File {
+        let mut file = File::new(arch);
+        file.matrix("token_embd.weight", VOCAB, HIDDEN);
+        file.norm("output_norm.weight", HIDDEN);
+        for layer in 0..LAYERS {
+            file.norm(&format!("blk.{layer}.attn_norm.weight"), HIDDEN);
+            file.norm(&format!("blk.{layer}.ffn_norm.weight"), HIDDEN);
+            for (name, rows, columns) in [
+                ("attn_q", HEADS * HEAD, HIDDEN),
+                ("attn_k", KV_HEADS * HEAD, HIDDEN),
+                ("attn_v", KV_HEADS * HEAD, HIDDEN),
+                ("attn_output", HIDDEN, HEADS * HEAD),
+                ("ffn_gate", FF, HIDDEN),
+                ("ffn_up", FF, HIDDEN),
+                ("ffn_down", HIDDEN, FF),
+            ] {
+                file.matrix(&format!("blk.{layer}.{name}.weight"), rows, columns);
+            }
+        }
+        file
+    }
+
+    fn norms(&mut self, names: &[&str], size: usize) {
+        for layer in 0..LAYERS {
+            for name in names {
+                self.norm(&format!("blk.{layer}.{name}.weight"), size);
+            }
+        }
+    }
+
+    fn keys(&self) -> Vec<(&str, &Key)> {
+        self.keys.iter().map(|(name, key)| (name.as_str(), key)).collect()
+    }
+
+    fn open(&self, folder: &Folder) -> GgufShardSet {
+        let path = format!("{}/model.gguf", folder.0);
+        std::fs::write(&path, gguf(&self.keys(), None, &self.weights)).unwrap();
+        GgufShardSet::open(&path).unwrap()
+    }
+
+    /// The tensor's values, or `None` if the file doesn't have it.
+    fn values(&self) -> HashMap<&str, Vec<f64>> {
+        let decode = |it: &Weight| {
+            let mut row = vec![0.0; it.shape[0]];
+            let kind = quant_kind_of_id(it.kind).unwrap();
+            let stride = quant_row_bytes(kind, row.len()).unwrap();
+            let mut out = Vec::new();
+            for bytes in it.bytes.chunks_exact(stride) {
+                dequantize_row(kind, bytes, &mut row).unwrap();
+                out.extend(row.iter().map(|&value| value as f64));
+            }
+            out
+        };
+        self.weights.iter().map(|it| (it.name.as_str(), decode(it))).collect()
+    }
+}
+
+/// What the graph of a family does.
+struct Rules {
+    hidden: usize,
+    head: usize,
+    is_neighbours: bool,
+    /// For each layer.
+    frequencies: [Vec<f64>; LAYERS],
+    windows: [usize; LAYERS],
+    magnitude: f64,
+    embedding_scale: f64,
+    is_gelu: bool,
+    score_cap: Option<f64>,
+    logit_cap: Option<f64>,
+    /// How the kernels round what goes into a matrix, and the weights.
+    rounding: Rounding,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rounding {
+    None,
+    /// The input to 8 bits, with one scale for so many values.
+    Input(usize),
+    /// Both to Q8_0.
+    InputAndWeights,
+}
+
+/// Rounds each block to whole steps, of which its largest value is 127.
+fn rounded(values: &[f64], block: usize, step: fn(f64) -> f64) -> Vec<f64> {
+    let round = |block: &[f64]| -> Vec<f64> {
+        let step = step(block.iter().fold(0.0f64, |peak, it| peak.max(it.abs())) / 127.0);
+        block.iter().map(|it| if step == 0.0 { 0.0 } else { (it / step).round() * step }).collect()
+    };
+    values.chunks(block).flat_map(round).collect()
+}
+
+/// The smallest half that isn't below a number from 0 to 65504.
+fn half_above(value: f64) -> f64 {
+    let nearest = half_bits(value as f32);
+    let is_below = (quant::f16_to_f32(nearest) as f64) < value;
+    quant::f16_to_f32(nearest + is_below as u16) as f64
+}
+
+fn frequencies(base: f64, rotated: usize) -> Vec<f64> {
+    (0..rotated / 2).map(|pair| 1.0 / base.powf(2.0 * pair as f64 / rotated as f64)).collect()
+}
+
+fn rules(base: f64) -> Rules {
+    Rules {
+        hidden: HIDDEN,
+        head: HEAD,
+        is_neighbours: false,
+        frequencies: [frequencies(base, HEAD), frequencies(base, HEAD)],
+        windows: [usize::MAX; LAYERS],
+        magnitude: 1.0,
+        embedding_scale: 1.0,
+        is_gelu: false,
+        score_cap: None,
+        logit_cap: None,
+        rounding: Rounding::None,
+    }
+}
+
+fn rms(x: &[f64], weights: &[f64]) -> Vec<f64> {
+    let mean = x.iter().map(|it| it * it).sum::<f64>() / x.len() as f64;
+    x.iter().zip(weights).map(|(x, w)| x / (mean + EPSILON as f32 as f64).sqrt() * w).collect()
+}
+
+fn capped(value: f64, cap: Option<f64>) -> f64 {
+    cap.map_or(value, |cap| cap * (value / cap).tanh())
+}
+
+/// The logits of the last token.
+fn expect(file: &File, rules: &Rules, tokens: &[u32]) -> Vec<f64> {
+    let mut values = file.values();
+    let Rules { hidden, head, .. } = *rules;
+    if rules.rounding == Rounding::InputAndWeights {
+        for (name, values) in &mut values {
+            if !name.contains("norm") {
+                *values = rounded(values, 32, half_above);
+            }
+        }
+    }
+    let multiply = |name: &str, x: &[f64]| -> Vec<f64> {
+        let x = &match rules.rounding {
+            Rounding::None => x.to_vec(),
+            Rounding::Input(block) => rounded(x, block, |it| it),
+            Rounding::InputAndWeights => rounded(x, 32, |it| it),
+        };
+        let weights = &values[format!("{name}.weight").as_str()];
+        let mut out: Vec<f64> =
+            weights.chunks_exact(x.len()).map(|row| row.iter().zip(x).map(|(w, x)| w * x).sum()).collect();
+        if let Some(bias) = values.get(format!("{name}.bias").as_str()) {
+            out.iter_mut().zip(bias).for_each(|(y, b)| *y += b);
+        }
+        out
+    };
+    let norm_if = |name: String, x: Vec<f64>| values.get(name.as_str()).map_or(x.clone(), |it| rms(&x, it));
+
+    let embedding = &values["token_embd.weight"];
+    let mut xs: Vec<Vec<f64>> = tokens
+        .iter()
+        .map(|&it| &embedding[it as usize * hidden..(it as usize + 1) * hidden])
+        .map(|row| row.iter().map(|it| it * rules.embedding_scale).collect())
+        .collect();
+    for layer in 0..LAYERS {
+        let name = |part: &str| format!("blk.{layer}.{part}");
+        let turn = |x: &mut [f64], position: usize| {
+            let pairs = rules.frequencies[layer].len();
+            for (pair, frequency) in rules.frequencies[layer].iter().enumerate() {
+                let (a, b) = if rules.is_neighbours { (2 * pair, 2 * pair + 1) } else { (pair, pair + pairs) };
+                let angle = position as f64 * frequency;
+                let (cos, sin) = (angle.cos() * rules.magnitude, angle.sin() * rules.magnitude);
+                (x[a], x[b]) = (x[a] * cos - x[b] * sin, x[a] * sin + x[b] * cos);
+            }
+        };
+        // Each token's queries, keys and values, head by head.
+        let mut projected: Vec<[Vec<Vec<f64>>; 3]> = Vec::new();
+        for (position, x) in xs.iter().enumerate() {
+            let x = rms(x, &values[name("attn_norm.weight").as_str()]);
+            let [q, k, v] = if values.contains_key(name("attn_qkv.weight").as_str()) {
+                let mut q = multiply(&name("attn_qkv"), &x);
+                let mut k = q.split_off(HEADS * head);
+                let v = k.split_off(KV_HEADS * head);
+                [q, k, v]
+            } else {
+                ["attn_q", "attn_k", "attn_v"].map(|it| multiply(&name(it), &x))
+            };
+            let heads = |x: Vec<f64>, norm: &str| -> Vec<Vec<f64>> {
+                x.chunks_exact(head)
+                    .map(|it| {
+                        let mut it = norm_if(name(norm), it.to_vec());
+                        turn(&mut it, position);
+                        it
+                    })
+                    .collect()
+            };
+            let v = v.chunks_exact(head).map(|it| it.to_vec()).collect();
+            projected.push([heads(q, "attn_q_norm.weight"), heads(k, "attn_k_norm.weight"), v]);
+        }
+        for (position, x) in xs.iter_mut().enumerate() {
+            let mut mixed = Vec::new();
+            for index in 0..HEADS {
+                let kv = index / (HEADS / KV_HEADS);
+                let seen = (0..=position).filter(|it| position - it < rules.windows[layer]);
+                let scores: Vec<(usize, f64)> = seen
+                    .map(|it| {
+                        let pairs = projected[position][0][index].iter().zip(&projected[it][1][kv]);
+                        let score = pairs.map(|(a, b)| a * b).sum::<f64>() / (head as f64).sqrt();
+                        (it, capped(score, rules.score_cap))
+                    })
+                    .collect();
+                let peak = scores.iter().fold(f64::NEG_INFINITY, |peak, it| peak.max(it.1));
+                let total: f64 = scores.iter().map(|it| (it.1 - peak).exp()).sum();
+                let mut sum = vec![0.0; head];
+                for (it, score) in scores {
+                    let share = (score - peak).exp() / total;
+                    sum.iter_mut().zip(&projected[it][2][kv]).for_each(|(y, v)| *y += share * v);
+                }
+                mixed.extend(sum);
+            }
+            let delta = norm_if(name("post_attention_norm.weight"), multiply(&name("attn_output"), &mixed));
+            x.iter_mut().zip(&delta).for_each(|(x, d)| *x += d);
+
+            let input = rms(x, &values[name("ffn_norm.weight").as_str()]);
+            let mut up = multiply(&name("ffn_up"), &input);
+            let gate = if values.contains_key(name("ffn_gate.weight").as_str()) {
+                multiply(&name("ffn_gate"), &input)
+            } else {
+                let other = up.split_off(up.len() / 2);
+                std::mem::replace(&mut up, other)
+            };
+            let product = gate.iter().zip(&up).map(|(&g, u)| {
+                let bent = if rules.is_gelu {
+                    0.5 * g * (1.0 + ((2.0 / PI).sqrt() * (g + 0.044715 * g * g * g)).tanh())
+                } else {
+                    g / (1.0 + (-g).exp())
+                };
+                bent * u
+            });
+            let product: Vec<f64> = product.collect();
+            let delta = norm_if(name("post_ffw_norm.weight"), multiply(&name("ffn_down"), &product));
+            x.iter_mut().zip(&delta).for_each(|(x, d)| *x += d);
+        }
+    }
+    let last = rms(&xs[xs.len() - 1], &values["output_norm.weight"]);
+    let output = if values.contains_key("output.weight") { "output" } else { "token_embd" };
+    multiply(output, &last).into_iter().map(|it| capped(it, rules.logit_cap)).collect()
+}
+
+/// More tokens than go through the layers together.
+fn tokens() -> Vec<u32> {
+    let mut random = Random(77);
+    (0..43).map(|_| (random.next() % VOCAB as u64) as u32).collect()
+}
+
+/// The logits after a prompt of 40 tokens, and after each of the rest.
+fn run(loaded: Loaded, tokens: &[u32], threads: usize) -> Vec<Vec<f32>> {
+    fn steps(steps: &mut dyn Steps, tokens: &[u32]) -> Vec<Vec<f32>> {
+        steps.prompt(&tokens[..40]).unwrap();
+        let mut out = vec![steps.logits().to_vec()];
+        for (position, &token) in tokens.iter().enumerate().skip(40) {
+            steps.next(token as usize, position, true).unwrap();
+            out.push(steps.logits().to_vec());
+        }
+        out
+    }
+    match CpuEngine::new(loaded, threads).runner {
+        Runner::Fast(mut model) => steps(&mut FastSteps(&mut model), tokens),
+        Runner::General { model, state, lut, threads } => {
+            model.with_session(&state, &lut, threads, |session| {
+                steps(&mut DenseSteps { session, logits: Vec::new() }, tokens)
+            })
+        }
+        Runner::Split { model, states, at, mut gpu, lut, threads } => {
+            with_split(&model, &states, at, &mut gpu, &lut, threads, |it| Ok(steps(it, tokens))).unwrap()
+        }
+    }
+}
+
+/// A small model for the general engine.
+fn dense(folder: &Folder) -> Dense {
+    let mut file = File::usual("qwen3");
+    file.norms(&["attn_q_norm", "attn_k_norm"], HEAD);
+    read(&file.open(folder), Some(128)).unwrap().0
+}
+
+/// The logits after a prompt, and then after each of the likeliest tokens, in one part or in two.
+fn greedy(model: Dense, at: Option<usize>, threads: usize, prompt: &[u32], limit: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+    fn steps(steps: &mut dyn Steps, prompt: &[u32], limit: usize) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let mut said = vec![steps.prompt(prompt).unwrap() as u32];
+        let mut logits = vec![steps.logits().to_vec()];
+        for position in prompt.len()..prompt.len() + limit {
+            said.push(steps.next(said[said.len() - 1] as usize, position, true).unwrap() as u32);
+            logits.push(steps.logits().to_vec());
+        }
+        (said, logits)
+    }
+    let layers = model.layers.len();
+    let engine = match at {
+        None => CpuEngine::new(Loaded::General(model), threads),
+        Some(at) => CpuEngine::split(model, at, None, threads),
+    };
+    match engine.runner {
+        Runner::General { model, state, lut, threads } => model.with_session(&state, &lut, threads, |session| {
+            steps(&mut DenseSteps { session, logits: Vec::new() }, prompt, limit)
+        }),
+        Runner::Split { model, states, at, mut gpu, lut, threads } => {
+            // Each part only has the contexts of its own layers.
+            assert!(states[0].read().unwrap().layers_held() == at);
+            assert!(states[1].read().unwrap().layers_held() == layers - at);
+            with_split(&model, &states, at, &mut gpu, &lut, threads, |it| Ok(steps(it, prompt, limit))).unwrap()
+        }
+        Runner::Fast(_) => panic!("not the general engine"),
+    }
+}
+
+/// Wherever the layers are split, the logits are the same to the last bit.
+#[test]
+fn split_layers_say_the_same() {
+    let folder = Folder::new("halves");
+    let expected = greedy(dense(&folder), None, 1, &tokens(), 20);
+    for (at, threads) in [(0, 1), (LAYERS / 2, 1), (LAYERS / 2, 3), (LAYERS, 1)] {
+        assert!(greedy(dense(&folder), Some(at), threads, &tokens(), 20) == expected, "{at}, {threads} threads");
+    }
+}
+
+/// The same with a real model, whose path is in `LLAMA_RATTLE_TEST_MODEL`: `bazel test --test_env=...`.
+#[test]
+fn split_layers_of_a_real_model_say_the_same() {
+    let Ok(path) = std::env::var("LLAMA_RATTLE_TEST_MODEL") else {
+        eprintln!("without LLAMA_RATTLE_TEST_MODEL, no real model is split");
+        return;
+    };
+    let set = GgufShardSet::open(&path).unwrap();
+    let open = || read(&set, Some(256)).unwrap().0;
+    let half = open().layers.len() / 2;
+    let prompt: Vec<u32> = (0..40).map(|it| 1000 + it * 37).collect();
+    let (said, logits) = greedy(open(), None, 4, &prompt, 24);
+    let (split_said, split_logits) = greedy(open(), Some(half), 4, &prompt, 24);
+    assert!(said == split_said && logits == split_logits);
+    eprintln!("split at layer {half}: {} tokens and their logits are the same: {said:?}", said.len());
+}
+
+/// Three texts of different lengths, step by step in turn, each say what they say alone.
+#[test]
+fn lanes_say_the_same_as_alone() {
+    let folder = Folder::new("lanes");
+    let model = dense(&folder);
+    let lut = quant::build_f16_lut();
+    let all = tokens();
+    let texts = [&all[..], &all[7..30], &all[20..41]];
+    for threads in [1, 3] {
+        let alone = texts.map(|text| {
+            let state = RwLock::new(model.new_state());
+            model.with_session(&state, &lut, threads, |session| {
+                let mut out = Vec::new();
+                for (position, token) in text.iter().enumerate() {
+                    session.feed(&[*token], position, true);
+                    let mut logits = Vec::new();
+                    session.logits_to(&mut logits);
+                    out.push(logits);
+                }
+                out
+            })
+        });
+        let state = RwLock::new(model.new_state());
+        model.with_session(&state, &lut, threads, |session| {
+            let others = (1..3).map(|_| model.new_state()).collect();
+            let mut lanes = DenseLanes::new(session, VOCAB, others);
+            // Twice, since a lane is used again for another text.
+            for round in 0..2 {
+                for position in 0..all.len() {
+                    for lane in 0..3 {
+                        let which = (lane + round) % 3;
+                        if let Some(&token) = texts[which].get(position) {
+                            lanes.feed(lane, &[token], position, true).unwrap();
+                            assert!(lanes.logits() == alone[which][position], "lane {lane}, position {position}");
+                        }
+                    }
+                }
+            }
+            assert!(lanes.feed(3, &[1], 0, true).is_err());
+        });
+    }
+}
+
+/// The largest error, as a part of the largest logit.
+fn error_of(ours: &[f32], expected: &[f64]) -> f64 {
+    assert_eq!(ours.len(), expected.len());
+    let peak = expected.iter().fold(0.0f64, |peak, it| peak.max(it.abs()));
+    assert!(peak > 0.01 && ours.iter().all(|it| it.is_finite()));
+    ours.iter().zip(expected).fold(0.0f64, |worst, (a, b)| worst.max((*a as f64 - b).abs())) / peak
+}
+
+/// Compares all engines that run the file with the slow decoder.
+fn check(name: &str, file: &File, rules: &Rules, context: usize, is_fast: bool) {
+    let folder = Folder::new(name);
+    let set = file.open(&folder);
+    let tokens = tokens();
+    let expected: Vec<Vec<f64>> = (40..=tokens.len()).map(|end| expect(file, rules, &tokens[..end])).collect();
+    for threads in [1, 3] {
+        let chosen = load(&set, Some(context), threads).unwrap();
+        assert_eq!(matches!(chosen, Loaded::Fast(..)), is_fast, "{name}");
+        let general = Loaded::General(read(&set, Some(context)).unwrap().0);
+        for (engine, loaded) in [("chosen", chosen), ("general", general)] {
+            for (step, (ours, expected)) in run(loaded, &tokens, threads).iter().zip(&expected).enumerate() {
+                let error = error_of(ours, expected);
+                assert!(error <= 1e-4, "{name}, {engine}, {threads} threads, step {step}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn runs_qwen2_with_biases() {
+    let mut file = File::usual("qwen2");
+    file.key("rope.freq_base", Key::Float(1e6));
+    file.matrix("output.weight", VOCAB, HIDDEN);
+    for layer in 0..LAYERS {
+        for (name, rows) in [("attn_q", HEADS * HEAD), ("attn_k", KV_HEADS * HEAD), ("attn_v", KV_HEADS * HEAD)] {
+            file.add(&format!("blk.{layer}.{name}.bias"), &[rows], 0.0, 1.0);
+        }
+    }
+    check("qwen2", &file, &rules(1e6), 128, false);
+}
+
+#[test]
+fn runs_llama_and_mistral_whose_pairs_are_neighbours() {
+    let rules = Rules { is_neighbours: true, ..rules(1e4) };
+    check("llama", &File::usual("llama"), &rules, 128, true);
+    check("mistral", &File::usual("mistral3"), &rules, 128, true);
+}
+
+#[test]
+fn runs_llama_with_the_files_own_factors() {
+    let factors = [1.0f32, 1.0, 1.5, 2.0, 4.0, 8.0, 8.0, 8.0];
+    let mut file = File::usual("llama");
+    let bytes = factors.iter().flat_map(|it| it.to_le_bytes()).collect();
+    file.weights.push(Weight { name: String::from("rope_freqs.weight"), shape: vec![8], kind: 0, bytes });
+    let mut rules = Rules { is_neighbours: true, ..rules(1e4) };
+    for layer in &mut rules.frequencies {
+        layer.iter_mut().zip(factors).for_each(|(it, factor)| *it /= factor as f64);
+    }
+    check("llama-factors", &file, &rules, 128, false);
+}
+
+#[test]
+fn runs_llama3_scaling() {
+    let mut file = File::usual("llama");
+    file.key("rope.scaling.type", Key::Text("llama3"));
+    file.key("rope.scaling.factor", Key::Float(8.0));
+    file.key("rope.scaling.original_context_length", Key::Number(64));
+    let mut rules = Rules { is_neighbours: true, ..rules(1e4) };
+    for it in rules.frequencies.iter_mut().flatten() {
+        // The bands of Llama 3.1: 1 and 4 turns over the original context.
+        let length = 2.0 * PI / *it;
+        if length > 64.0 {
+            *it /= 8.0;
+        } else if length > 16.0 {
+            let kept = (64.0 / length - 1.0) / 3.0;
+            *it = (1.0 - kept) * *it / 8.0 + kept * *it;
+        }
+    }
+    check("llama3", &file, &rules, 128, true);
+}
+
+#[test]
+fn runs_qwen3_with_each_scaling() {
+    let mut file = File::usual("qwen3");
+    file.norms(&["attn_q_norm", "attn_k_norm"], HEAD);
+    check("qwen3", &file, &rules(1e4), 128, true);
+
+    file.key("rope.scaling.type", Key::Text("linear"));
+    file.key("rope.scaling.factor", Key::Float(4.0));
+    let mut linear = rules(1e4);
+    linear.frequencies.iter_mut().flatten().for_each(|it| *it /= 4.0);
+    check("qwen3-linear", &file, &linear, 128, true);
+
+    file.key("rope.scaling.type", Key::Text("yarn"));
+    file.key("rope.scaling.original_context_length", Key::Number(32));
+    let mode = RopeMode::Yarn { factor: 4.0, original_context: 32, beta_fast: 32.0, beta_slow: 1.0, ext_factor: 1.0 };
+    let magnitude = 0.1 * 4.0f64.ln() + 1.0;
+    let layout = RopeLayout::Halves;
+    let rope = RopeConfig { mode, layout, head_dims: HEAD, rotated_dims: HEAD, freq_base: 1e4, magnitude };
+    let turns: Vec<f64> = rope.inverse_frequencies().unwrap().iter().map(|&it| it as f64).collect();
+    let yarn = Rules { frequencies: [turns.clone(), turns], magnitude, ..rules(1e4) };
+    check("qwen3-yarn", &file, &yarn, 128, false);
+}
+
+#[test]
+fn runs_phi3_with_joined_tensors_and_long_factors() {
+    let mut file = File::new("phi3");
+    file.matrix("token_embd.weight", VOCAB, HIDDEN);
+    file.norm("output_norm.weight", HIDDEN);
+    file.matrix("output.weight", VOCAB, HIDDEN);
+    file.norms(&["attn_norm", "ffn_norm"], HIDDEN);
+    for layer in 0..LAYERS {
+        file.matrix(&format!("blk.{layer}.attn_qkv.weight"), (HEADS + 2 * KV_HEADS) * HEAD, HIDDEN);
+        file.matrix(&format!("blk.{layer}.attn_output.weight"), HIDDEN, HEADS * HEAD);
+        file.matrix(&format!("blk.{layer}.ffn_up.weight"), 2 * FF, HIDDEN);
+        file.matrix(&format!("blk.{layer}.ffn_down.weight"), HIDDEN, FF);
+    }
+    // Three quarters of each head turn, as in Phi-4-mini.
+    file.key("rope.dimension_count", Key::Number(12));
+    file.key("rope.scaling.original_context_length", Key::Number(64));
+    file.key("rope.scaling.attn_factor", Key::Float(1.25));
+    let (short, long) = ([1.0f32, 1.0, 1.1, 1.2, 1.3, 1.4], [1.0f32, 2.0, 5.0, 9.0, 20.0, 40.0]);
+    for (name, factors) in [("rope_factors_short.weight", short), ("rope_factors_long.weight", long)] {
+        let bytes = factors.iter().flat_map(|it| it.to_le_bytes()).collect();
+        file.weights.push(Weight { name: String::from(name), shape: vec![6], kind: 0, bytes });
+    }
+    for (context, factors) in [(64, short), (65, long)] {
+        let turns: Vec<f64> = frequencies(1e4, 12).iter().zip(factors).map(|(it, by)| it / by as f64).collect();
+        let rules = Rules { frequencies: [turns.clone(), turns], magnitude: 1.25, ..rules(1e4) };
+        check(&format!("phi3-{context}"), &file, &rules, context, false);
+    }
+}
+
+#[test]
+fn runs_gemma2() {
+    let mut file = File::usual("gemma2");
+    file.norms(&["post_attention_norm", "post_ffw_norm"], HIDDEN);
+    file.key("attention.sliding_window", Key::Number(3));
+    // Small enough to matter for the scores and logits of random weights.
+    file.key("attn_logit_softcapping", Key::Float(2.0));
+    file.key("final_logit_softcapping", Key::Float(3.0));
+    let rules = Rules {
+        windows: [3, usize::MAX],
+        embedding_scale: 8.0,
+        is_gelu: true,
+        score_cap: Some(2.0),
+        logit_cap: Some(3.0),
+        ..rules(1e4)
+    };
+    check("gemma2", &file, &rules, 128, false);
+}
+
+#[test]
+fn runs_gemma3() {
+    let mut file = File::usual("gemma3");
+    file.norms(&["post_attention_norm", "post_ffw_norm"], HIDDEN);
+    file.norms(&["attn_q_norm", "attn_k_norm"], HEAD);
+    file.key("attention.sliding_window", Key::Number(3));
+    file.key("attention.sliding_window_pattern", Key::Number(2));
+    file.key("rope.freq_base", Key::Float(1e6));
+    file.key("rope.scaling.type", Key::Text("linear"));
+    file.key("rope.scaling.factor", Key::Float(8.0));
+    // Only the layers that see everything are scaled.
+    let slow = frequencies(1e6, HEAD).iter().map(|it| it / 8.0).collect();
+    let rules = Rules {
+        frequencies: [frequencies(1e4, HEAD), slow],
+        windows: [3, usize::MAX],
+        embedding_scale: 8.0,
+        is_gelu: true,
+        ..rules(1e4)
+    };
+    check("gemma3", &file, &rules, 128, false);
+}
+
+#[test]
+fn runs_a_model_in_two_files_as_in_one() {
+    let mut file = File::usual("qwen3");
+    file.norms(&["attn_q_norm", "attn_k_norm"], HEAD);
+    let folder = Folder::new("split");
+    let whole = file.open(&folder);
+    let (first, second) = file.weights.split_at(9);
+    let paths = [1, 2].map(|it| format!("{}/model-0000{it}-of-00002.gguf", folder.0));
+    std::fs::write(&paths[0], gguf(&file.keys(), Some((0, 2)), first)).unwrap();
+    std::fs::write(&paths[1], gguf(&[], Some((1, 2)), second)).unwrap();
+    let split = GgufShardSet::open(&paths[0]).unwrap();
+    let logits = |set: &GgufShardSet| run(load(set, Some(128), 1).unwrap(), &tokens(), 1);
+    assert!(logits(&whole) == logits(&split));
+}
+
+const KINDS: [QuantKind; 20] = [
+    QuantKind::F32,
+    QuantKind::F16,
+    QuantKind::Q4_0,
+    QuantKind::Q4_1,
+    QuantKind::Q5_0,
+    QuantKind::Q5_1,
+    QuantKind::Q8_0,
+    QuantKind::Q2_K,
+    QuantKind::Q3_K,
+    QuantKind::Q4_K,
+    QuantKind::Q5_K,
+    QuantKind::Q6_K,
+    QuantKind::IQ2_XXS,
+    QuantKind::IQ2_XS,
+    QuantKind::IQ3_XXS,
+    QuantKind::IQ4_NL,
+    QuantKind::IQ3_S,
+    QuantKind::IQ4_XS,
+    QuantKind::BF16,
+    QuantKind::MXFP4,
+];
+
+/// Rows of any bits that don't mean a number too large for a scale.
+fn random_rows(kind: QuantKind, rows: usize, columns: usize, random: &mut Random) -> Vec<u8> {
+    let count = rows * quant_row_bytes(kind, columns).unwrap();
+    // Without the top bit of an exponent, all kinds of floats are below 2.
+    let mut bytes: Vec<u8> = (0..count).map(|_| (random.next() >> 32) as u8 & 0xbb).collect();
+    if kind == QuantKind::MXFP4 {
+        // The exponent of a whole block. Most models have it near this.
+        bytes.chunks_exact_mut(17).for_each(|it| it[0] = 120 + it[0] % 8);
+    }
+    bytes
+}
+
+#[test]
+fn keeps_the_values_of_every_quant() {
+    let (rows, columns) = (5, 256);
+    let mut random = Random(5);
+    let lut = quant::build_f16_lut();
+    for kind in KINDS {
+        let bytes = random_rows(kind, rows, columns, &mut random);
+        let matrix = crate::cpu_dense::Matrix {
+            body: body(kind, bytes.clone(), columns).unwrap(),
+            rows,
+            columns,
+            bias: Vec::new(),
+        };
+        let (mut ours, mut expected) = (vec![0.0f32; columns], vec![0.0f32; columns]);
+        for (row, bytes) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
+            dequantize_row(kind, bytes, &mut expected).unwrap();
+            matrix.row(row, &lut, &mut ours);
+            for (ours, expected) in ours.chunks_exact(32).zip(expected.chunks_exact(32)) {
+                let peak = expected.iter().fold(0.0f32, |peak, it| peak.max(it.abs()));
+                // Half a step of Q8_0. Its scale can be up to one half-precision number too large.
+                let allowed = peak / 127.0 * 0.501 + 3.1e-8;
+                let is_near = ours.iter().zip(expected).all(|(a, b)| (a - b).abs() <= allowed);
+                assert!(is_near, "{kind:?}, row {row}: {ours:?} and not {expected:?}");
+            }
+        }
+    }
+}
+
+/// A model whose matrices are all of one kind, with any bits.
+fn file_of(kind: QuantKind, hidden: usize, head: usize, seed: u64) -> File {
+    let mut file = File::new("qwen2");
+    file.random = Random(seed);
+    for (name, value) in [
+        ("embedding_length", hidden),
+        ("feed_forward_length", hidden),
+        ("attention.key_length", head),
+        ("attention.value_length", head),
+    ] {
+        file.key(name, Key::Number(value as u32));
+    }
+    file.norm("output_norm.weight", hidden);
+    file.norms(&["attn_norm", "ffn_norm"], hidden);
+    let mut matrices = vec![(String::from("token_embd.weight"), VOCAB)];
+    for layer in 0..LAYERS {
+        for name in ["attn_q", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+            matrices.push((format!("blk.{layer}.{name}.weight"), hidden));
+        }
+        for name in ["attn_k", "attn_v"] {
+            matrices.push((format!("blk.{layer}.{name}.weight"), KV_HEADS * head));
+        }
+    }
+    for (name, rows) in matrices {
+        let bytes = random_rows(kind, rows, hidden, &mut file.random);
+        file.weights.push(Weight { name, shape: vec![hidden, rows], kind: quant_type_id(kind), bytes });
+    }
+    file
+}
+
+#[test]
+fn runs_models_of_every_quant() {
+    // The blocks of the K-quants have 256 values.
+    let (hidden, head) = (256, 64);
+    let tokens = tokens();
+    let folder = Folder::new("quants");
+    for kind in KINDS {
+        let gen_rounding = match kind {
+            QuantKind::F32 | QuantKind::F16 | QuantKind::BF16 | QuantKind::Q6_K => Rounding::None,
+            QuantKind::Q8_0 | QuantKind::Q4_0 => Rounding::Input(32),
+            QuantKind::Q4_K => Rounding::Input(256),
+            _ => Rounding::InputAndWeights,
+        };
+        let turns = frequencies(1e4, head);
+        let fast_rules = Rules { hidden, head, frequencies: [turns.clone(), turns.clone()], rounding: Rounding::None, ..rules(1e4) };
+        let gen_rules = Rules { hidden, head, frequencies: [turns.clone(), turns], rounding: gen_rounding, ..rules(1e4) };
+        let mut fast_errors = Vec::new();
+        let mut gen_errors = Vec::new();
+        for seed in 11..16 {
+            let file = file_of(kind, hidden, head, seed);
+            let exp_fast = expect(&file, &fast_rules, &tokens[..40]);
+            let exp_gen = expect(&file, &gen_rules, &tokens[..40]);
+            let set = file.open(&folder);
+            let fast = load(&set, Some(128), 2).unwrap();
+            let general = Loaded::General(read(&set, Some(128)).unwrap().0);
+            fast_errors.push(error_of(&run(fast, &tokens, 2)[0], &exp_fast));
+            gen_errors.push(error_of(&run(general, &tokens, 2)[0], &exp_gen));
+        }
+        fast_errors.sort_by(f64::total_cmp);
+        gen_errors.sort_by(f64::total_cmp);
+        let (f_med, f_max) = match kind {
+            QuantKind::F32 | QuantKind::F16 | QuantKind::BF16 => (1e-4, 0.02),
+            _ => (0.05, 0.30),
+        };
+        assert!(fast_errors[2] <= f_med && fast_errors[4] <= f_max, "{kind:?} fast: {fast_errors:?}");
+        assert!(gen_errors[2] <= 1e-4 && gen_errors[4] <= 0.02, "{kind:?} general: {gen_errors:?}");
+    }
+}
+
+#[test]
+fn explains_what_it_cannot_run() {
+    let folder = Folder::new("errors");
+    let error = |file: &File, context: usize| match load(&file.open(&folder), Some(context), 1) {
+        Ok(_) => panic!("it loaded"),
+        Err(error) => error,
+    };
+    assert!(error(&File::usual("starcoder2"), 128).contains("the architecture `starcoder2` isn't known"));
+    assert!(error(&File::usual("qwen3"), 129).contains("the model's context holds 1 to 128 tokens"));
+    // Qwen3 has norms that this file doesn't.
+    assert!(error(&File::usual("qwen3"), 128).contains("`blk.0.attn_q_norm.weight` is missing"));
+    let mut file = File::usual("qwen2");
+    file.matrix("blk.1.surprise.weight", HIDDEN, HIDDEN);
+    assert!(error(&file, 128).contains("nothing uses the tensor `blk.1.surprise.weight`"));
+}
+
+#[test]
+fn undoes_the_converter() {
+    assert_eq!(split_pairs(&[0, 2, 1, 3], 4, 4), [0, 1, 2, 3]);
+    assert_eq!(split_pairs(&[0, 4, 1, 5, 2, 6, 3, 7], 8, 8), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn rounds_to_the_nearest_half() {
+    for bits in 0..0x7c00u16 {
+        let value = quant::f16_to_f32(bits);
+        assert_eq!(half_bits(value), bits);
+        if bits < 0x7bff {
+            let next = quant::f16_to_f32(bits + 1);
+            let middle = (value + next) / 2.0;
+            assert_eq!(half_bits(middle), bits + (bits & 1), "the middle after {value}");
+            assert_eq!(half_bits(middle * 1.0001), bits + 1);
+            assert_eq!(half_bits(middle * 0.9999), bits);
+        }
+    }
+}
+
+/// The fast engine with a small model, whose context holds 128 tokens.
+fn fast(folder: &Folder, threads: usize, drafts: bool) -> CpuEngine {
+    let mut file = File::usual("qwen3");
+    file.norms(&["attn_q_norm", "attn_k_norm"], HEAD);
+    let mut engine = CpuEngine::new(load(&file.open(folder), Some(128), threads).unwrap(), threads);
+    engine.drafts = drafts;
+    assert_eq!(engine.is_speculative(), drafts);
+    engine
+}
+
+/// The tokens are the same with drafts, for every limit up to the end of the context and wherever the caller stops. The
+/// counts are of the tokens that it got.
+#[test]
+fn drafts_change_no_token_however_a_run_ends() {
+    let folder = Folder::new("drafts");
+    let (mut plain, mut drafting) = (fast(&folder, 1, false), fast(&folder, 3, true));
+    let run = |engine: &mut CpuEngine, prompt: &[u32], limit: usize, stop: usize| {
+        let mut said = Vec::new();
+        let timing = engine.generate(prompt, limit, &mut |token| {
+            said.push(token);
+            said.len() < stop
+        });
+        (said, timing.unwrap())
+    };
+    let text = tokens();
+    let mut accepted = 0;
+    for prompt in [&text[..1], &text[..40], &[&text[..20], &text[..20]].concat()] {
+        let most = 128 - prompt.len();
+        let (all, timing) = run(&mut plain, prompt, most, usize::MAX);
+        assert!(all.len() == most && timing.drafted == 0 && timing.accepted == 0);
+        for limit in (1..=20).chain([most - 1, most]) {
+            let (said, timing) = run(&mut drafting, prompt, limit, usize::MAX);
+            assert!(said == all[..limit] && timing.generated == limit);
+            assert!(timing.accepted <= timing.drafted && timing.accepted < limit);
+            accepted += timing.accepted;
+        }
+        for stop in 1..=20 {
+            let (said, timing) = run(&mut drafting, prompt, most, stop);
+            assert!(said == all[..stop] && timing.generated == stop && timing.accepted < stop);
+        }
+    }
+    // So the drafts were tested, and not only left out.
+    assert!(accepted > 100, "{accepted}");
+}
+
+/// Drafts are for the likeliest tokens. A run that samples or has a grammar goes on without.
+#[test]
+fn sampled_runs_have_no_drafts() {
+    let folder = Folder::new("sampled");
+    let sampling = Sampling { temperature: 0.8, ..Sampling::default() };
+    let run = |mut engine: CpuEngine| {
+        let mut said = Vec::new();
+        let timing = engine.generate_sampled(&tokens(), 40, &sampling, &mut |token| {
+            said.push(token);
+            true
+        });
+        (said, timing.unwrap().drafted)
+    };
+    let expected = run(fast(&folder, 1, false));
+    assert!(expected.0.len() == 40 && expected.1 == 0);
+    assert!(run(fast(&folder, 1, true)) == expected);
+}
+
+#[test]
+fn reads_the_draft_switches() {
+    let drafting = |line: &str| {
+        let words: Vec<String> = line.split(' ').map(|it| String::from(it)).collect();
+        drafting(&Options::parse(&words, &commands::NAMED, &[&commands::FLAGS[..], &DRAFTING[..]].concat()).unwrap())
+    };
+    assert!(drafting("-n 3") == Ok(None) && drafting("--spec -n 3") == Ok(Some(true)));
+    assert!(drafting("-n 3 --no-spec") == Ok(Some(false)) && drafting("--spec --no-spec").is_err());
+}

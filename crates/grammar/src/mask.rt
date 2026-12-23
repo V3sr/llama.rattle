@@ -1,0 +1,164 @@
+//! The parts of constrained decoding that touch the logits or could run away:
+//! which tokens stay, and how deep the parser may go. Plain Rattle, and every
+//! function is total, so no index, sum or loop here can fail for any input.
+
+ghost { from native.List use get_elem? as item_at };
+
+/// The logit of a token that may not be sampled, minus infinity.
+#[inline(always)]
+#[total]
+pub fn masked_logit() -> f32
+    ensures { result ≡ specs.masked }
+{
+    f32::from_bits(0xff80_0000)
+}
+
+/// Whether a token is in the vocabulary.
+#[inline(always)]
+#[total]
+pub fn is_valid_token_id(tok: usize, vocab_size: usize) -> bool
+    ensures { result ≡ ltb tok vocab_size }
+{
+    tok < vocab_size
+}
+
+/// Allows one token. False, with nothing changed, if there is no such token.
+#[total]
+pub fn allow_token(allowed: &mut [bool], tok: usize) -> bool
+    ensures valid { result ≡ ltb tok (length allowed.old) }
+    ensures set { result ≡ true → item_at allowed.new tok ≡ Some true }
+    ensures others { (i : ℕ) → i ≢ tok → item_at allowed.new i ≡ item_at allowed.old i }
+{
+    if !is_valid_token_id(tok, allowed.len()) {
+        return false;
+    }
+    allowed[tok] = true;
+    true
+}
+
+/// How many tokens a mask allows.
+#[total]
+pub fn mask_allowed_count(allowed: &[bool]) -> usize
+    ensures value { result ≡ specs.count_allowed allowed.now }
+    ensures bound { result ≤ length allowed.now }
+{
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < allowed.len() {
+        if allowed[i] {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// The first token that has a logit and is allowed, or the number of logits.
+#[total]
+fn first_allowed(allowed: &[bool], vocab_size: usize) -> usize
+    ensures bound { result ≤ vocab_size }
+    ensures hit { result < vocab_size → item_at allowed.now result ≡ Some true }
+    ensures miss { result ≡ vocab_size → (i : ℕ) → i < vocab_size → item_at allowed.now i ≢ Some true }
+{
+    let mut i = 0usize;
+    while i < vocab_size && i < allowed.len() {
+        if allowed[i] {
+            return i;
+        }
+        i += 1;
+    }
+    vocab_size
+}
+
+/// Masks every token that isn't allowed. A token past the end of `allowed` is
+/// not allowed, since models often have more logits than tokens.
+///
+/// The result is the first token that is still possible. None if there is no
+/// such token, and then the logits are left as they were, so a sampler never
+/// sees a vocabulary with nothing in it. The caller should end the text.
+#[total]
+pub fn apply_allowed_mask(logits: &mut [f32], allowed: &[bool]) -> Option<usize>
+    ensures fallback { result ≡ None → logits.new ≡ logits.old }
+    ensures refused { result ≡ None → (i : ℕ) → i < length logits.old → item_at allowed.now i ≢ Some true }
+    ensures survivor {
+        (first : ℕ) → result ≡ Some first →
+          (first < length logits.new) × (item_at allowed.now first ≡ Some true)
+          × (item_at logits.new first ≡ item_at logits.old first)
+    }
+    ensures kept {
+        (i : ℕ) → item_at allowed.now i ≡ Some true → item_at logits.new i ≡ item_at logits.old i
+    }
+    ensures masked {
+        (first i : ℕ) → result ≡ Some first → i < length logits.new → item_at allowed.now i ≢ Some true →
+          item_at logits.new i ≡ Some specs.masked
+    }
+{
+    let vocab_size = logits.len();
+    let first = first_allowed(allowed, vocab_size);
+    if first == vocab_size {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < logits.len() {
+        if i >= allowed.len() || !allowed[i] {
+            logits[i] = masked_logit();
+        }
+        i += 1;
+    }
+    Some(first)
+}
+
+/// Pushes a frame unless the stack already has `limit` of them. False, with
+/// nothing changed, if it does.
+#[total]
+pub fn stack_push_bounded(stack: &mut Vec<u32>, frame: u32, limit: usize) -> bool
+    ensures pushed { result ≡ true → (stack.new ≡ stack.old ++ [ frame ]) × (length stack.new ≤ limit) }
+    ensures refused { result ≡ false → (stack.new ≡ stack.old) × (limit ≤ length stack.old) }
+{
+    if stack.len() >= limit {
+        return false;
+    }
+    stack.push(frame);
+    true
+}
+
+/// What one step of a parser does with its stack of return addresses.
+#[derive(Copy, Clone)]
+pub enum StackStep {
+    /// Goes on at an address.
+    Jump(u32),
+    /// Enters a rule, and comes back to the second address.
+    Call(u32, u32),
+    /// Leaves a rule.
+    Return,
+}
+
+/// Takes one step, which costs one unit of fuel. The result is where to go on.
+/// None if there is no fuel, no room for a call or no rule to leave.
+///
+/// So a parser that only moves by this function stops, whatever its grammar
+/// says, and its stack never holds more than `limit` frames.
+#[total]
+pub fn advance_grammar_step(stack: &mut Vec<u32>, fuel: &mut usize, step: StackStep, limit: usize) -> Option<u32>
+    ensures bounded { length stack.old ≤ limit → length stack.new ≤ limit }
+    ensures one_frame { length stack.new ≤ length stack.old + 1 }
+    ensures spends { (next : ℕ) → result ≡ Some next → fuel.new + 1 ≡ fuel.old }
+    ensures never_gains { fuel.new ≤ fuel.old }
+    ensures refused { result ≡ None → stack.new ≡ stack.old }
+{
+    if *fuel == 0 {
+        return None;
+    }
+    *fuel -= 1;
+    match step {
+        StackStep::Jump(to) => Some(to),
+        StackStep::Call(to, back) => {
+            if stack_push_bounded(stack, back, limit) {
+                Some(to)
+            } else {
+                None
+            }
+        }
+        StackStep::Return => stack.pop(),
+    }
+}

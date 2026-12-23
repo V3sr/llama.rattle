@@ -1,0 +1,1051 @@
+//! Checks against llama.cpp: the frequencies as `f32` bits, and the prompts as
+//! its own formatter or the model's own template writes them.
+#![dialect(Rust)]
+
+use crate::arch::{
+    ArchConfig, ArchError, ExpertConfig, FamilyClass, HyperConnections, IndexerConfig, LayerConfig, MetaValue, Metadata,
+    Mixer, ModelFamily, SsmConfig, detect_family,
+};
+use crate::rope::{RopeConfig, RopeLayout, RopeMode, yarn_magnitude};
+use crate::split::plan_layer_split;
+use crate::templates::{
+    Effort, Message, RenderOptions, Role, TemplateKind, choose_template, detect_template, family_template, render,
+};
+
+// Metadata
+
+fn number(value: u64) -> MetaValue {
+    MetaValue::Unsigned(value)
+}
+
+fn real(value: f64) -> MetaValue {
+    MetaValue::Float(value)
+}
+
+fn text(value: &str) -> MetaValue {
+    MetaValue::Text(String::from(value))
+}
+
+fn list(values: &[i64]) -> MetaValue {
+    MetaValue::Integers(values.to_vec())
+}
+
+/// Sets keys, putting the architecture in front of those that belong to it.
+fn with(mut metadata: Metadata, pairs: &[(&str, MetaValue)]) -> Metadata {
+    let arch = String::from(metadata.text("general.architecture").unwrap());
+    for (key, value) in pairs {
+        if key.starts_with("general.") || key.starts_with("tokenizer.") {
+            metadata.set(key, value.clone());
+        } else {
+            metadata.set(&format!("{arch}.{key}"), value.clone());
+        }
+    }
+    metadata
+}
+
+/// `shape` is the blocks, the embedding, the heads, the KV heads, the
+/// feed-forward width and the context.
+fn model(arch: &str, shape: [u64; 6]) -> Metadata {
+    let mut metadata = Metadata::new();
+    metadata.set("general.architecture", text(arch));
+    with(
+        metadata,
+        &[
+            ("block_count", number(shape[0])),
+            ("embedding_length", number(shape[1])),
+            ("attention.head_count", number(shape[2])),
+            ("attention.head_count_kv", number(shape[3])),
+            ("feed_forward_length", number(shape[4])),
+            ("context_length", number(shape[5])),
+            ("attention.layer_norm_rms_epsilon", real(1e-6)),
+        ],
+    )
+}
+
+fn moe(metadata: Metadata, count: u64, used: u64, ff_length: u64) -> Metadata {
+    with(
+        metadata,
+        &[
+            ("expert_count", number(count)),
+            ("expert_used_count", number(used)),
+            ("expert_feed_forward_length", number(ff_length)),
+        ],
+    )
+}
+
+fn ssm(metadata: Metadata) -> Metadata {
+    with(
+        metadata,
+        &[
+            ("ssm.conv_kernel", number(4)),
+            ("ssm.inner_size", number(4096)),
+            ("ssm.state_size", number(128)),
+            ("ssm.time_step_rank", number(16)),
+            ("ssm.group_count", number(8)),
+        ],
+    )
+}
+
+fn read(metadata: &Metadata) -> ArchConfig {
+    ArchConfig::from_metadata(metadata).unwrap()
+}
+
+fn error(metadata: &Metadata) -> ArchError {
+    ArchConfig::from_metadata(metadata).unwrap_err()
+}
+
+fn mixers(config: &ArchConfig) -> Vec<Mixer> {
+    config.layers.iter().map(|layer| layer.mixer).collect()
+}
+
+fn missing(key: &str) -> ArchError {
+    ArchError::MissingKey(String::from(key))
+}
+
+fn bad(key: &str) -> ArchError {
+    ArchError::BadValue(String::from(key))
+}
+
+// Families
+
+#[test]
+fn every_architecture_name_gives_its_family() {
+    use FamilyClass::*;
+    use ModelFamily as F;
+    let cases = [
+        ("llama", "Llama 2 7B Chat", 0, F::Llama, Dense),
+        ("llama", "Meta Llama 3 8B Instruct", 0, F::Llama, Dense),
+        ("llama", "Llama 3.1 8B Instruct", 0, F::Llama, Dense),
+        ("llama", "Llama 3.2 1B Instruct", 0, F::Llama, Dense),
+        ("llama", "Llama 3.3 70B Instruct", 0, F::Llama, Dense),
+        ("llama", "Mistral 7B Instruct v0.3", 0, F::Mistral, Dense),
+        ("llama", "Devstral Small 2507", 0, F::Mistral, Dense),
+        ("mistral3", "Ministral 3 14B", 0, F::Mistral, Dense),
+        ("mistral", "", 0, F::Mistral, Dense),
+        ("llama", "Mixtral 8x7B Instruct v0.1", 8, F::Mixtral, Moe),
+        ("mixtral", "", 8, F::Mixtral, Moe),
+        ("qwen2", "Qwen2.5 7B Instruct", 0, F::Qwen2, Dense),
+        ("qwen3", "Qwen3 8B", 0, F::Qwen3, Dense),
+        ("qwen3moe", "Qwen3 30B A3B", 128, F::Qwen3Moe, Moe),
+        ("qwen3next", "Qwen3 Next 80B A3B", 512, F::Qwen3Next, Hybrid),
+        ("qwen35", "Qwen3.5 4B", 0, F::Qwen35, Hybrid),
+        ("qwen35moe", "Qwen3.5 35B A3B", 256, F::Qwen35Moe, Moe),
+        ("qwen4exp", "Qwen3.8 27B", 0, F::Qwen38, Hybrid),
+        ("qwen38", "", 0, F::Qwen38, Hybrid),
+        ("qwen4exp", "Qwen4 9B", 0, F::Qwen4, Hybrid),
+        ("qwen4", "", 0, F::Qwen4, Hybrid),
+        ("qwen4exp", "Qwen4 35B A3B", 256, F::Qwen4Moe, Moe),
+        ("qwen4moe", "", 256, F::Qwen4Moe, Moe),
+        ("gemma2", "", 0, F::Gemma2, Dense),
+        ("gemma3", "", 0, F::Gemma3, Dense),
+        ("gemma4", "", 0, F::Gemma4, Dense),
+        ("phi3", "Phi 3.5 Mini Instruct", 0, F::Phi3, Dense),
+        ("phi3", "Phi 4", 0, F::Phi4, Dense),
+        ("phi4", "", 0, F::Phi4, Dense),
+        ("muse-glimmer", "", 0, F::MuseGlimmer, Dense),
+        ("nemotron_h", "", 0, F::NemotronH, Hybrid),
+        ("nemotron_h_moe", "Nemotron 3 Nano 30B A3B", 128, F::NemotronHMoe, Moe),
+        ("nemochonk", "NemoChonk Nano 95B", 128, F::NemoChonk, Moe),
+        ("nemotron_h_moe", "Cascade 3 30B A3B", 128, F::Cascade, Moe),
+        ("cascade", "", 128, F::Cascade, Moe),
+        ("deepseek2", "DeepSeek V2 Lite Chat", 64, F::DeepSeek2, Moe),
+        ("deepseek2", "DeepSeek V3 0324", 256, F::DeepSeek3, Moe),
+        ("deepseek32", "", 256, F::DeepSeek3, Moe),
+        ("deepseek4", "", 256, F::DeepSeek4, Moe),
+        ("gpt-oss", "", 32, F::GptOss, Moe),
+        ("glm4moe", "GLM 4.6", 160, F::Glm4Moe, Moe),
+        ("glm-dsa", "GLM 5", 160, F::Glm4Moe, Moe),
+    ];
+    for (arch, name, experts, family, class) in cases {
+        let mut metadata = Metadata::new();
+        metadata.set("general.architecture", text(arch));
+        let metadata = with(metadata, &[("general.name", text(name)), ("expert_count", number(experts))]);
+        assert_eq!(detect_family(&metadata), Ok(family), "{arch} {name}");
+        assert_eq!(family.class(), class, "{arch} {name}");
+    }
+    // The tokenizer tells a Mistral model that has another name.
+    let tekken = with(model("llama", [40, 5120, 32, 8, 14336, 131072]), &[("tokenizer.ggml.pre", text("tekken"))]);
+    assert_eq!(detect_family(&tekken), Ok(ModelFamily::Mistral));
+}
+
+#[test]
+fn llama_scales_from_version_3_1() {
+    let llama2 = read(&model("llama", [32, 4096, 32, 32, 11008, 4096]));
+    let layer = llama2.layers[31];
+    assert_eq!((llama2.layers.len(), layer.mixer, layer.kv_heads, layer.key_length), (32, Mixer::Attention, 32, 128));
+    assert_eq!((layer.ff_length, layer.expert_ff_length), (11008, 0));
+    assert_eq!((layer.rope.mode, layer.rope.freq_base), (RopeMode::Standard, 10000.0));
+    assert_eq!(layer.rope.layout, RopeLayout::Neighbours);
+
+    let mode = |layers: u64, context: u64| {
+        let metadata = model("llama", [layers, 4096, 32, 8, 14336, context]);
+        read(&with(metadata, &[("rope.freq_base", real(500000.0))])).layers[0].rope.mode
+    };
+    let scaled = |factor: f64| RopeMode::Llama3Scaled {
+        factor,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        original_context: 8192,
+    };
+    assert_eq!(mode(32, 8192), RopeMode::Standard);
+    assert_eq!(mode(32, 131072), scaled(8.0));
+    assert_eq!(mode(80, 131072), scaled(8.0));
+    assert_eq!(mode(16, 131072), scaled(32.0));
+    assert_eq!(mode(28, 131072), scaled(32.0));
+
+    let partial = with(model("llama", [32, 4096, 32, 32, 11008, 4096]), &[("rope.dimension_count", number(64))]);
+    assert_eq!(error(&partial), bad("llama.rope.dimension_count"));
+}
+
+#[test]
+fn mistral_reads_yarn() {
+    let metadata = with(
+        model("mistral3", [40, 5120, 32, 8, 16384, 262144]),
+        &[
+            ("attention.key_length", number(128)),
+            ("rope.freq_base", real(1e9)),
+            ("rope.scaling.type", text("yarn")),
+            ("rope.scaling.factor", real(16.0)),
+            ("rope.scaling.original_context_length", number(16384)),
+            ("rope.scaling.yarn_log_multiplier", real(1.0)),
+        ],
+    );
+    let config = read(&metadata);
+    let rope = config.layers[0].rope;
+    let mode =
+        RopeMode::Yarn { factor: 16.0, original_context: 16384, beta_fast: 32.0, beta_slow: 1.0, ext_factor: 1.0 };
+    assert_eq!((config.family, rope.mode, rope.magnitude), (ModelFamily::Mistral, mode, 1.0));
+    assert_eq!(config.layers[0].key_length, 128);
+
+    let unknown = with(metadata, &[("rope.scaling.type", text("spiral"))]);
+    assert_eq!(error(&unknown), bad("mistral3.rope.scaling.type"));
+}
+
+#[test]
+fn qwen_2_and_3_are_plain() {
+    let qwen2 = read(&with(model("qwen2", [28, 3584, 28, 4, 18944, 32768]), &[("rope.freq_base", real(1e6))]));
+    assert_eq!((qwen2.family, qwen2.layers[0].key_length), (ModelFamily::Qwen2, 128));
+    assert_eq!((qwen2.layers[0].rope.layout, qwen2.layers[0].rope.freq_base), (RopeLayout::Halves, 1e6));
+    // Its heads are wider than the embedding's share.
+    let qwen3 = read(&with(model("qwen3", [28, 1024, 16, 8, 3072, 40960]), &[("attention.key_length", number(128))]));
+    assert_eq!((qwen3.layers[0].key_length, qwen3.layers[0].value_length), (128, 64));
+    assert_eq!(qwen3.layers[0].rope.rotated_dims, 128);
+}
+
+#[test]
+fn gemma_slides_between_global_layers() {
+    let slides = |config: &ArchConfig| -> Vec<bool> {
+        config.layers.iter().map(|layer| layer.mixer == Mixer::SlidingAttention).collect()
+    };
+    let gemma2 = read(&model("gemma2", [4, 2304, 8, 4, 9216, 8192]));
+    assert_eq!((gemma2.sliding_window, slides(&gemma2)), (4096, vec![true, false, true, false]));
+
+    let gemma3 = with(
+        model("gemma3", [7, 2560, 8, 4, 10240, 131072]),
+        &[
+            ("attention.key_length", number(256)),
+            ("attention.sliding_window", number(1024)),
+            ("rope.freq_base", real(1e6)),
+            ("rope.scaling.factor", real(8.0)),
+        ],
+    );
+    let config = read(&gemma3);
+    assert_eq!(slides(&config), [true, true, true, true, true, false, true]);
+    assert_eq!((config.layers[0].rope.mode, config.layers[0].rope.freq_base), (RopeMode::Standard, 10000.0));
+    assert_eq!((config.layers[5].rope.mode, config.layers[5].rope.freq_base), (RopeMode::Linear { factor: 8.0 }, 1e6));
+
+    let gemma4 = with(
+        model("gemma4", [3, 2560, 8, 2, 10240, 131072]),
+        &[
+            ("attention.key_length", number(512)),
+            ("attention.key_length_swa", number(256)),
+            ("rope.dimension_count_swa", number(256)),
+            ("attention.sliding_window", number(512)),
+        ],
+    );
+    assert_eq!(error(&gemma4), missing("gemma4.attention.sliding_window_pattern"));
+    let config = read(&with(gemma4, &[("attention.sliding_window_pattern", list(&[1, 1, 0]))]));
+    assert_eq!(slides(&config), [true, true, false]);
+    assert_eq!((config.layers[0].key_length, config.layers[0].rope.head_dims), (256, 256));
+    assert_eq!((config.layers[2].key_length, config.layers[2].rope.head_dims), (512, 512));
+}
+
+#[test]
+fn phi_turns_a_part_of_the_head() {
+    let phi3 = read(&with(model("phi3", [32, 3072, 32, 32, 8192, 4096]), &[("attention.sliding_window", number(2047))]));
+    // llama.cpp doesn't slide Phi's window either.
+    assert_eq!((phi3.family, phi3.sliding_window, phi3.layers[0].mixer), (ModelFamily::Phi3, 0, Mixer::Attention));
+
+    let mini = with(
+        model("phi3", [32, 3072, 24, 8, 8192, 131072]),
+        &[
+            ("general.name", text("Phi 4 Mini Instruct")),
+            ("rope.dimension_count", number(96)),
+            ("rope.scaling.type", text("longrope")),
+            ("rope.scaling.attn_factor", real(1.19)),
+        ],
+    );
+    let config = read(&mini);
+    let rope = config.layers[0].rope;
+    assert_eq!((config.family, rope.mode, rope.magnitude), (ModelFamily::Phi4, RopeMode::PartialRope, 1.19));
+    assert_eq!((rope.head_dims, rope.rotated_dims), (128, 96));
+}
+
+#[test]
+fn muse_glimmer_has_no_positions_in_global_layers() {
+    let metadata = model("muse-glimmer", [8, 4096, 32, 8, 14336, 131072]);
+    assert_eq!(error(&metadata), missing("muse-glimmer.attention.sliding_window"));
+    let config = read(&with(metadata, &[("attention.sliding_window", number(4096)), ("rope.freq_base", real(5e5))]));
+    for (index, layer) in config.layers.iter().enumerate() {
+        if index % 4 == 3 {
+            assert_eq!((layer.mixer, layer.rope), (Mixer::Attention, RopeConfig::nope(128)));
+        } else {
+            assert_eq!((layer.mixer, layer.rope.mode), (Mixer::SlidingAttention, RopeMode::Standard));
+            assert_eq!(layer.rope.freq_base, 5e5);
+        }
+    }
+}
+
+const HYBRID: [Mixer; 4] = [Mixer::GatedDeltaNet, Mixer::GatedDeltaNet, Mixer::GatedDeltaNet, Mixer::Attention];
+
+#[test]
+fn qwen_hybrids_attend_in_every_fourth_layer() {
+    let next = moe(ssm(model("qwen3next", [8, 2048, 16, 2, 5120, 262144])), 512, 10, 512);
+    let config = read(&next);
+    assert_eq!(mixers(&config), [HYBRID, HYBRID].concat());
+    assert_eq!((config.layers[0].rope.mode, config.layers[3].rope.mode), (RopeMode::NoPE, RopeMode::Standard));
+    assert_eq!((config.layers[0].ff_length, config.layers[0].expert_ff_length), (0, 512));
+    let shape = SsmConfig { conv_kernel: 4, inner_size: 4096, state_size: 128, time_step_rank: 16, group_count: 8 };
+    assert_eq!(config.ssm, Some(shape));
+
+    let qwen35 = ssm(model("qwen35", [5, 2560, 16, 4, 9216, 262144]));
+    assert_eq!(error(&qwen35), missing("qwen35.rope.dimension_sections"));
+    let sections = [("rope.dimension_sections", list(&[24, 20, 20, 0]))];
+    let config = read(&with(with(qwen35, &sections), &[("nextn_predict_layers", number(1))]));
+    assert_eq!((mixers(&config), config.mtp_layers), (HYBRID.to_vec(), 1));
+    assert_eq!(config.layers[3].rope.layout, RopeLayout::Sections { sections: [24, 20, 20, 0], interleaved: true });
+
+    // An array says which layers are recurrent, and the interval another period.
+    let qwen35moe = with(moe(ssm(model("qwen35moe", [3, 2048, 16, 2, 0, 262144])), 256, 8, 512), &sections);
+    let config = read(&with(qwen35moe.clone(), &[("attention.recurrent_layers", list(&[0, 1, 0]))]));
+    assert_eq!(mixers(&config), [Mixer::Attention, Mixer::GatedDeltaNet, Mixer::Attention]);
+    let config = read(&with(qwen35moe.clone(), &[("full_attention_interval", number(2))]));
+    assert_eq!(mixers(&config), [Mixer::GatedDeltaNet, Mixer::Attention, Mixer::GatedDeltaNet]);
+    let zero = with(qwen35moe, &[("full_attention_interval", number(0))]);
+    assert_eq!(error(&zero), bad("qwen35moe.full_attention_interval"));
+}
+
+fn qwen4(experts: bool, name: &str) -> Metadata {
+    let metadata = with(
+        ssm(model("qwen4exp", [8, 2048, 16, 4, 5120, 262144])),
+        &[
+            ("general.name", text(name)),
+            ("rope.dimension_sections", list(&[24, 20, 20, 0])),
+            ("hyper_connection.count", number(4)),
+            ("hyper_connection.low_rank", number(32)),
+            ("attention.indexer.head_count", number(8)),
+            ("attention.indexer.key_length", number(64)),
+            ("attention.indexer.top_k", number(2048)),
+            ("attention.compress_ratios", list(&[0, 0, 0, 0, 0, 0, 0, 16])),
+        ],
+    );
+    if experts { moe(metadata, 256, 8, 512) } else { metadata }
+}
+
+#[test]
+fn qwen_3_8_and_4_have_sparse_attention_and_hyper_connections() {
+    let cases = [
+        (false, "Qwen3.8 27B", ModelFamily::Qwen38),
+        (false, "Qwen4 9B", ModelFamily::Qwen4),
+        (true, "Qwen4 35B A3B", ModelFamily::Qwen4Moe),
+    ];
+    for (experts, name, family) in cases {
+        let config = read(&qwen4(experts, name));
+        assert_eq!(config.family, family);
+        assert_eq!(mixers(&config)[..4], HYBRID);
+        assert_eq!(config.layers[7].mixer, Mixer::SparseAttention { block: 16 });
+        assert_eq!(config.indexer, Some(IndexerConfig { heads: 8, key_length: 64, top_k: 2048 }));
+        assert_eq!(config.hyper_connections, Some(HyperConnections { count: 4, low_rank: 32 }));
+        assert_eq!((config.experts.is_some(), config.layers[0].expert_ff_length), (experts, if experts { 512 } else { 0 }));
+    }
+    let change = |key: &str, value: MetaValue| error(&with(qwen4(false, "Qwen4 9B"), &[(key, value)]));
+    let ratios = "attention.compress_ratios";
+    // The blocks have to be alike, larger than one token, and fill the top k.
+    assert_eq!(change(ratios, list(&[0, 0, 0, 8, 0, 0, 0, 16])), bad("qwen4exp.attention.compress_ratios"));
+    assert_eq!(change(ratios, list(&[0, 0, 0, 1, 0, 0, 0, 1])), bad("qwen4exp.attention.compress_ratios"));
+    assert_eq!(change(ratios, list(&[0, 0, 0, 0, 0, 0, 0, 15])), bad("qwen4exp.attention.compress_ratios"));
+    assert_eq!(change(ratios, list(&[0, 16])), bad("qwen4exp.attention.compress_ratios"));
+    assert_eq!(change("hyper_connection.count", number(1)), bad("qwen4exp.hyper_connection.count"));
+}
+
+#[test]
+fn nemotron_mixes_mamba_attention_and_feed_forward_layers() {
+    let lists = [
+        ("attention.head_count_kv", list(&[0, 0, 8, 0])),
+        ("feed_forward_length", list(&[0, 12288, 0, 12288])),
+    ];
+    let expected = [Mixer::Mamba, Mixer::None, Mixer::Attention, Mixer::None];
+    let dense = read(&with(ssm(model("nemotron_h", [4, 4096, 32, 0, 0, 131072])), &lists));
+    assert_eq!((dense.family, mixers(&dense)), (ModelFamily::NemotronH, expected.to_vec()));
+    assert!(dense.layers.iter().all(|layer| layer.rope.mode == RopeMode::NoPE));
+    assert_eq!((dense.layers[1].ff_length, dense.layers[1].expert_ff_length), (12288, 0));
+
+    for (name, family) in [("Nemotron 3 Nano", ModelFamily::NemotronHMoe), ("Cascade 3 30B A3B", ModelFamily::Cascade)] {
+        let metadata = moe(ssm(model("nemotron_h_moe", [4, 2688, 32, 0, 0, 1048576])), 128, 6, 1856);
+        let config = read(&with(with(metadata, &lists), &[("general.name", text(name))]));
+        assert_eq!((config.family, mixers(&config)), (family, expected.to_vec()));
+        let experts: Vec<usize> = config.layers.iter().map(|layer| layer.expert_ff_length).collect();
+        assert_eq!(experts, [0, 1856, 0, 1856]);
+    }
+}
+
+#[test]
+fn nemochonk_has_experts_where_the_file_says() {
+    let metadata = with(
+        moe(ssm(model("nemochonk", [3, 4096, 32, 0, 0, 262144])), 128, 8, 0),
+        &[
+            ("attention.head_count_kv", list(&[0, 8, 0])),
+            ("feed_forward_length", list(&[12288, 0, 0])),
+            ("expert_feed_forward_length", list(&[0, 2048, 2048])),
+            ("attention.indexer.head_count", number(8)),
+            ("attention.indexer.key_length", number(64)),
+            ("attention.indexer.top_k", number(2048)),
+            ("hyper_connection.count", number(4)),
+        ],
+    );
+    let config = read(&metadata);
+    assert_eq!(mixers(&config), [Mixer::Mamba, Mixer::Attention, Mixer::Mamba]);
+    let widths: Vec<[usize; 2]> = config.layers.iter().map(|layer| [layer.ff_length, layer.expert_ff_length]).collect();
+    assert_eq!(widths, [[12288, 0], [0, 2048], [0, 2048]]);
+    assert_eq!(config.hyper_connections, Some(HyperConnections { count: 4, low_rank: 0 }));
+}
+
+fn widths(layer: &LayerConfig) -> [usize; 3] {
+    [layer.ff_length, layer.expert_ff_length, layer.experts_used]
+}
+
+#[test]
+fn mixtures_of_experts_read_their_experts() {
+    let qwen3 = read(&moe(model("qwen3moe", [48, 2048, 32, 4, 6144, 40960]), 128, 8, 768));
+    assert_eq!((qwen3.family, widths(&qwen3.layers[0])), (ModelFamily::Qwen3Moe, [0, 768, 8]));
+
+    // Mixtral's files give an expert's width as the feed-forward width.
+    let experts = [("expert_count", number(8)), ("expert_used_count", number(2))];
+    let mixtral = read(&with(model("llama", [32, 4096, 32, 8, 14336, 32768]), &experts));
+    assert_eq!((mixtral.family, widths(&mixtral.layers[0])), (ModelFamily::Mixtral, [0, 14336, 2]));
+
+    let oss = moe(model("gpt-oss", [4, 2880, 64, 8, 2880, 131072]), 32, 4, 2880);
+    let oss = read(&with(oss, &[("attention.sliding_window", number(128)), ("attention.key_length", number(64))]));
+    let expected = [Mixer::SlidingAttention, Mixer::Attention, Mixer::SlidingAttention, Mixer::Attention];
+    assert_eq!((oss.sliding_window, mixers(&oss)), (128, expected.to_vec()));
+
+    let glm = with(
+        moe(model("glm4moe", [47, 4096, 96, 8, 10944, 131072]), 128, 8, 1408),
+        &[
+            ("nextn_predict_layers", number(1)),
+            ("leading_dense_block_count", number(1)),
+            ("expert_shared_count", number(1)),
+            ("expert_gating_func", number(2)),
+            ("expert_weights_norm", MetaValue::Bool(true)),
+            ("attention.key_length", number(128)),
+            ("rope.dimension_count", number(64)),
+        ],
+    );
+    let config = read(&glm);
+    assert_eq!((config.layers.len(), config.mtp_layers), (46, 1));
+    assert_eq!((widths(&config.layers[0]), widths(&config.layers[1])), ([10944, 0, 0], [0, 1408, 8]));
+    assert_eq!((config.layers[0].rope.mode, config.layers[0].rope.layout), (RopeMode::PartialRope, RopeLayout::Halves));
+    let expected = ExpertConfig {
+        count: 128,
+        shared_count: 1,
+        shared_ff_length: 0,
+        latent_length: 0,
+        gating: 2,
+        weights_scale: 1.0,
+        weights_norm: true,
+    };
+    assert_eq!(config.experts, Some(expected));
+
+    let without = model("qwen3moe", [48, 2048, 32, 4, 6144, 40960]);
+    assert_eq!(error(&without), missing("qwen3moe.expert_count"));
+    let too_many = with(glm, &[("expert_used_count", number(129))]);
+    assert_eq!(error(&too_many), bad("glm4moe.expert_used_count"));
+}
+
+#[test]
+fn deepseek_versions_differ_in_rope_and_attention() {
+    let yarn = [
+        ("leading_dense_block_count", number(3)),
+        ("attention.key_length", number(192)),
+        ("rope.dimension_count", number(64)),
+        ("rope.scaling.type", text("yarn")),
+        ("rope.scaling.factor", real(40.0)),
+        ("rope.scaling.original_context_length", number(4096)),
+    ];
+    let v3 = with(moe(model("deepseek2", [61, 7168, 128, 128, 18432, 163840]), 256, 8, 2048), &yarn);
+    // The file holds 0.1 times `mscale_all_dim`, which is 1 for V3.
+    let config = read(&with(v3, &[("rope.scaling.yarn_log_multiplier", real(0.1))]));
+    assert_eq!((config.family, widths(&config.layers[2])[0]), (ModelFamily::DeepSeek3, 18432));
+    assert_eq!(widths(&config.layers[3]), [0, 2048, 8]);
+    let rope = config.layers[0].rope;
+    assert_eq!((rope.head_dims, rope.rotated_dims), (192, 64));
+    assert!((rope.magnitude - 1.0).abs() < 1e-12);
+
+    let v2 = read(&with(moe(model("deepseek2", [27, 2048, 16, 16, 10944, 163840]), 64, 6, 1408), &yarn));
+    assert_eq!(v2.family, ModelFamily::DeepSeek2);
+    assert!((v2.layers[0].rope.magnitude - 1.3688879454113936).abs() < 1e-12);
+
+    let v4 = with(
+        with(moe(model("deepseek4", [3, 4096, 64, 1, 0, 1048576]), 256, 6, 2048), &yarn),
+        &[
+            ("leading_dense_block_count", number(0)),
+            ("attention.sliding_window", number(128)),
+            ("attention.indexer.head_count", number(64)),
+            ("attention.indexer.key_length", number(128)),
+            ("attention.indexer.top_k", number(512)),
+            ("attention.compress_rope_freq_base", real(160000.0)),
+            ("hyper_connection.count", number(4)),
+        ],
+    );
+    assert_eq!(error(&v4), missing("deepseek4.attention.compress_ratios"));
+    let config = read(&with(v4, &[("attention.compress_ratios", list(&[0, 4, 128, 0]))]));
+    let expected = [Mixer::SlidingAttention, Mixer::SparseAttention { block: 4 }, Mixer::SparseAttention { block: 128 }];
+    assert_eq!((config.family, mixers(&config)), (ModelFamily::DeepSeek4, expected.to_vec()));
+    let [plain, sparse] = [config.layers[0].rope, config.layers[1].rope];
+    assert_eq!((plain.mode, plain.freq_base, plain.magnitude), (RopeMode::PartialRope, 10000.0, 1.0));
+    assert_eq!((sparse.freq_base, sparse.magnitude), (160000.0, 1.0));
+    assert!(matches!(sparse.mode, RopeMode::Yarn { factor: 40.0, .. }));
+}
+
+#[test]
+fn broken_metadata_is_refused() {
+    let good = model("qwen3", [28, 1024, 16, 8, 3072, 40960]);
+    let change = |key: &str, value: MetaValue| error(&with(good.clone(), &[(key, value)]));
+    assert_eq!(ArchConfig::from_metadata(&Metadata::new()), Err(missing("general.architecture")));
+    let unknown = model("mamba9", [28, 1024, 16, 8, 3072, 40960]);
+    assert_eq!(error(&unknown), ArchError::UnknownArchitecture(String::from("mamba9")));
+    assert_eq!(change("block_count", number(0)), bad("qwen3.block_count"));
+    assert_eq!(change("block_count", number(513)), bad("qwen3.block_count"));
+    assert_eq!(change("nextn_predict_layers", number(28)), bad("qwen3.block_count"));
+    assert_eq!(change("embedding_length", number(1 << 32)), bad("qwen3.embedding_length"));
+    assert_eq!(change("embedding_length", number(u64::MAX)), bad("qwen3.embedding_length"));
+    assert_eq!(change("embedding_length", MetaValue::Signed(-1)), bad("qwen3.embedding_length"));
+    assert_eq!(change("context_length", text("long")), bad("qwen3.context_length"));
+    assert_eq!(change("attention.head_count", number(0)), bad("qwen3.attention.head_count"));
+    assert_eq!(change("attention.head_count_kv", number(0)), bad("qwen3.attention.head_count_kv"));
+    assert_eq!(change("attention.head_count_kv", number(7)), bad("qwen3.attention.head_count_kv"));
+    assert_eq!(change("attention.head_count", list(&[16, 16])), bad("qwen3.attention.head_count"));
+    assert_eq!(change("attention.layer_norm_rms_epsilon", real(0.0)), bad("qwen3.attention.layer_norm_rms_epsilon"));
+    assert_eq!(change("rope.freq_base", real(f64::NAN)), bad("qwen3.rope.freq_base"));
+    assert_eq!(change("rope.dimension_count", number(63)), bad("qwen3.rope.freq_base"));
+}
+
+// Rotary positions
+
+fn rope(mode: RopeMode, head_dims: usize, rotated_dims: usize, freq_base: f64) -> RopeConfig {
+    RopeConfig { mode, layout: RopeLayout::Neighbours, head_dims, rotated_dims, freq_base, magnitude: 1.0 }
+}
+
+fn bits(config: &RopeConfig) -> Vec<u32> {
+    config.inverse_frequencies().unwrap().iter().map(|frequency| frequency.to_bits()).collect()
+}
+
+const STANDARD_16: [u32; 8] =
+    [0x3f800000, 0x3ea1e89b, 0x3dcccccd, 0x3d0186e2, 0x3c23d70a, 0x3b4f3e37, 0x3a83126f, 0x39a5cb5f];
+
+#[test]
+fn frequencies_match_ggml_bit_for_bit() {
+    assert_eq!(bits(&rope(RopeMode::Standard, 16, 16, 1e4)), STANDARD_16);
+    // A part of the head turns as a head of that size would.
+    assert_eq!(bits(&rope(RopeMode::PartialRope, 64, 16, 1e4)), STANDARD_16);
+    assert_eq!(
+        bits(&rope(RopeMode::Linear { factor: 4.0 }, 16, 16, 1e6)),
+        [0x3e800000, 0x3d361887, 0x3c0186e2, 0x3ab8449c, 0x3983126f, 0x383a7753, 0x3704a2b3, 0x35bcb0c1]
+    );
+    let yarn = RopeMode::Yarn { factor: 4.0, original_context: 32768, beta_fast: 32.0, beta_slow: 1.0, ext_factor: 1.0 };
+    assert_eq!(
+        bits(&rope(yarn, 32, 32, 1e6)),
+        [
+            0x3f800000, 0x3ed7e89b, 0x3e361887, 0x3d99940e, 0x3d0186e2, 0x3c5a7bf1, 0x3b9ca0b8, 0x3ad99312, 0x3a102de0,
+            0x3930df51, 0x383a7753, 0x379d43a4, 0x3704a2b3, 0x365fba4f, 0x35bcb0c1, 0x351f23e4
+        ]
+    );
+    assert_eq!(RopeConfig::nope(128).inverse_frequencies(), Some(Vec::new()));
+}
+
+#[test]
+fn llama_3_frequencies_match_their_tensor() {
+    let mode = |factor: f64| RopeMode::Llama3Scaled {
+        factor,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        original_context: 8192,
+    };
+    let fast = [0x3f800000, 0x3ee177bb, 0x3e4693af, 0x3daee4ad, 0x3d1a08c8, 0x3c87a9c3, 0x3beef74e, 0x3b527720];
+    let slow_8 = [0x3a0995d4, 0x38a3418d, 0x380fc8f8, 0x377d45c2, 0x36df10c4, 0x36447611, 0x35ad07a7, 0x351864a7];
+    let slow_32 = [0x39e13623, 0x37a3418d, 0x370fc8f8, 0x367d45c2, 0x35df10c4, 0x35447611, 0x34ad07a7, 0x341864a7];
+    assert_eq!(bits(&rope(mode(8.0), 32, 32, 5e5)), [fast, slow_8].concat());
+    assert_eq!(bits(&rope(mode(32.0), 32, 32, 5e5)), [fast, slow_32].concat());
+}
+
+#[test]
+fn factors_from_a_tensor_divide_the_frequencies() {
+    let plain = rope(RopeMode::Standard, 16, 16, 1e4);
+    let ones = plain.inverse_frequencies_with(&[1.0; 8]).unwrap();
+    assert_eq!(Some(ones), plain.inverse_frequencies());
+    let halved = plain.inverse_frequencies_with(&[1.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]).unwrap();
+    // Halving takes one from the exponent.
+    assert_eq!((halved[0].to_bits(), halved[1].to_bits()), (0x3f800000, 0x3e21e89b));
+    // The tensor of Llama 3 is the whole scaling, so it isn't scaled twice.
+    let mode =
+        RopeMode::Llama3Scaled { factor: 8.0, low_freq_factor: 1.0, high_freq_factor: 4.0, original_context: 8192 };
+    let scaled = rope(mode, 16, 16, 1e4).inverse_frequencies_with(&[1.0; 8]);
+    assert_eq!(scaled, plain.inverse_frequencies());
+    assert_eq!(plain.inverse_frequencies_with(&[1.0; 7]), None);
+    assert_eq!(plain.inverse_frequencies_with(&[0.0; 8]), None);
+    assert_eq!(RopeConfig::nope(16).inverse_frequencies_with(&[]), None);
+}
+
+#[test]
+fn undefined_rope_has_no_frequencies() {
+    let cases = [
+        rope(RopeMode::Standard, 16, 15, 1e4),
+        rope(RopeMode::PartialRope, 16, 15, 1e4),
+        rope(RopeMode::PartialRope, 16, 0, 1e4),
+        rope(RopeMode::Linear { factor: 2.0 }, 16, 32, 1e4),
+        rope(RopeMode::Linear { factor: 0.0 }, 16, 16, 1e4),
+        rope(RopeMode::Standard, 16, 16, 1.0),
+        rope(RopeMode::Standard, 16, 16, f64::NAN),
+        rope(RopeMode::NoPE, 16, 16, 1e4),
+    ];
+    for config in cases {
+        assert_eq!(config.inverse_frequencies(), None, "{config:?}");
+    }
+}
+
+#[test]
+fn yarn_magnitude_follows_the_factor() {
+    assert_eq!(yarn_magnitude(1.0, 0.0), 1.0);
+    assert!((yarn_magnitude(4.0, 0.0) - 1.1386294361119891).abs() < 1e-12);
+    assert_eq!(yarn_magnitude(40.0, 1.0), 1.0);
+    assert!((yarn_magnitude(40.0, 0.707) - 1.0857263).abs() < 1e-6);
+}
+
+// The split between GPU and CPU
+
+#[test]
+fn a_split_is_the_largest_that_fits() {
+    for n_layers in 0..7 {
+        for requested in 0..9 {
+            for budget in 0..40 {
+                for (layer_bytes, kv_bytes) in [(5, 2), (7, 0), (0, 3), (0, 0)] {
+                    let split = plan_layer_split(n_layers, requested, budget, layer_bytes, kv_bytes);
+                    let fits = |count: &usize| *count <= requested && count * (layer_bytes + kv_bytes) <= budget;
+                    let most = (0..=n_layers).filter(fits).max().unwrap();
+                    assert_eq!((split.gpu_layers, split.cpu_layers), (most, n_layers - most));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_split_survives_extreme_sizes() {
+    let gpu = |requested, budget, layer_bytes, kv_bytes| {
+        let split = plan_layer_split(80, requested, budget, layer_bytes, kv_bytes);
+        assert_eq!(split.gpu_layers + split.cpu_layers, 80);
+        split.gpu_layers
+    };
+    // `-ngl 999` means every layer.
+    assert_eq!(gpu(999, usize::MAX, 500 << 20, 40 << 20), 80);
+    assert_eq!(gpu(usize::MAX, 24 << 30, 500 << 20, 40 << 20), 45);
+    assert_eq!(gpu(20, 24 << 30, 500 << 20, 40 << 20), 20);
+    assert_eq!(gpu(0, usize::MAX, 1, 1), 0);
+    // A layer whose size doesn't fit a `usize` fits no budget.
+    assert_eq!(gpu(80, usize::MAX, usize::MAX, 1), 0);
+    assert_eq!(gpu(80, usize::MAX, usize::MAX, 0), 1);
+    assert_eq!(gpu(80, 0, 0, 0), 80);
+}
+
+// Chat templates
+
+fn system(content: &str) -> Message {
+    Message { role: Role::System, content }
+}
+
+fn user(content: &str) -> Message {
+    Message { role: Role::User, content }
+}
+
+fn assistant(content: &str) -> Message {
+    Message { role: Role::Assistant, content }
+}
+
+fn options(add_generation_prompt: bool) -> RenderOptions<'static> {
+    RenderOptions { add_generation_prompt, current_date: Some("2026-12-22"), effort: None }
+}
+
+#[test]
+fn prompts_match_llama_cpp_and_the_models() {
+    let brief = [system("Be brief."), user("Hi")];
+    let spaced = [system(" You help. "), user(" One? "), assistant(" Two. "), user("Three?")];
+    let answered = [user("Hi"), assistant("Hello")];
+    for (kind, expected) in GOLDEN {
+        assert_eq!(render(kind, &brief, &options(true)), expected[0], "{kind:?}");
+        assert_eq!(render(kind, &spaced, &options(true)), expected[1], "{kind:?}");
+        assert_eq!(render(kind, &answered, &options(false)), expected[2], "{kind:?}");
+    }
+}
+
+#[test]
+fn repeated_roles_match_the_models() {
+    let messages = [
+        system("A"),
+        system("B"),
+        user("x"),
+        user("y"),
+        assistant("p"),
+        assistant("q"),
+        system("late"),
+        user("z"),
+    ];
+    for (kind, expected) in REPEATED {
+        assert_eq!(render(kind, &messages, &options(true)), expected, "{kind:?}");
+    }
+}
+
+#[test]
+fn old_thoughts_and_named_efforts_are_handled() {
+    let thought = [user("x"), assistant("a <|channel>thought\nhm<channel|> b")];
+    let expected = "<|turn>user\nx<turn|>\n<|turn>model\na  b<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+    assert_eq!(render(TemplateKind::Gemma4, &thought, &options(true)), expected);
+
+    let named = [system("Reasoning Effort: low"), user("x")];
+    let expected = "<|start|>system<|message|>Reasoning Strength: low\n\n# Valid recipients: \"self\", \"user\".<|eot|>\
+                    <|start|>user<|message|>x<|eot|><|start|>assistant";
+    assert_eq!(render(TemplateKind::MuseGlimmer, &named, &options(true)), expected);
+}
+
+#[test]
+fn effort_and_date_reach_the_prompt() {
+    let messages = [system("S"), user("x")];
+    let shown = |kind, effort| {
+        render(kind, &messages, &RenderOptions { add_generation_prompt: true, current_date: None, effort: Some(effort) })
+    };
+    assert!(shown(TemplateKind::Harmony, Effort::High).contains("2024-06\n\nReasoning: high\n\n"));
+    assert!(shown(TemplateKind::MuseGlimmer, Effort::Low).contains("Reasoning strength: low."));
+    assert!(shown(TemplateKind::Inkling2, Effort::Max).contains("Thinking effort level: 0.99<"));
+    assert!(shown(TemplateKind::Inkling2, Effort::None).contains("Thinking effort level: 0<"));
+    assert!(shown(TemplateKind::NemoChonk, Effort::Low).contains("{\"reasoning_effort\": \"low\"}"));
+}
+
+#[test]
+fn templates_are_known_by_their_marks() {
+    use TemplateKind::*;
+    let cases = [
+        ("{{'<|im_start|>' + message['role'] + '\\n'}}", Some(ChatMl)),
+        ("{{'<|im_start|>user<|im_sep|>'}}", Some(Phi4)),
+        ("{{'<|im_start|>' + '<end_of_utterance>'}}", None),
+        ("{{'<|turn>' + role + '\\n'}}", Some(Gemma4)),
+        ("<|message_user|><|content_model_end_sampling|>{'xhigh': 0.99, \"xhigh\": 0.99}", Some(Inkling2)),
+        ("<|message_user|><|content_model_end_sampling|>", None),
+        ("'Reasoning strength: ' '# Valid recipients: '", Some(MuseGlimmer)),
+        ("reasoning_effort_map 'Reasoning strength: ' '# Valid recipients: '", None),
+        ("[SYSTEM_PROMPT] [MODEL_SETTINGS] [INST]", Some(NemoChonk)),
+        ("'[SYSTEM_PROMPT] ' '[INST] '", Some(MistralV7)),
+        ("'[SYSTEM_PROMPT]' '[INST]' + content", Some(MistralV7Tekken)),
+        ("' [INST] ' + system_message", Some(MistralV1)),
+        ("[AVAILABLE_TOOLS] \"[INST]\"", Some(MistralV3Tekken)),
+        ("[AVAILABLE_TOOLS] '[INST] '", Some(MistralV3)),
+        ("'[INST] ' + '<<SYS>>' + content.strip()", Some(Llama2SysStrip)),
+        ("bos_token + '[INST] ' + '<<SYS>>'", Some(Llama2SysBos)),
+        ("'[INST] ' + '<<SYS>>'", Some(Llama2Sys)),
+        ("'[INST] ' + content", Some(Llama2)),
+        ("'<|assistant|>' '<|end|>'", Some(Phi3)),
+        ("'<|assistant|>' '<|content|>' '<|end|>'", None),
+        ("[gMASK]<sop><|assistant|>", Some(Glm4)),
+        ("'<start_of_turn>' + role", Some(Gemma)),
+        ("'<|start_header_id|>' + role + '<|end_header_id|>'", Some(Llama3)),
+        ("'Assistant: ' + message['content'] + eos_token", Some(DeepSeek2)),
+        ("<｜Assistant｜><｜User｜><｜end▁of▁sentence｜>", Some(DeepSeek3)),
+        ("<｜Assistant｜><｜User｜><｜end▁of▁sentence｜>'<think></think>'", Some(DeepSeek31)),
+        ("<｜Assistant｜><｜User｜><｜end▁of▁sentence｜>｜DSML｜", Some(DeepSeek32)),
+        ("<｜Assistant｜><｜User｜><｜end▁of▁sentence｜>｜DSML｜drop_thinking", Some(DeepSeek4)),
+        ("<|start|>assistant<|channel|>", Some(Harmony)),
+        ("{{ message['content'] }}", None),
+        ("", None),
+    ];
+    for (jinja, kind) in cases {
+        assert_eq!(detect_template(jinja), kind, "{jinja}");
+    }
+}
+
+#[test]
+fn a_family_template_is_only_for_files_without_one() {
+    use ModelFamily as F;
+    use TemplateKind as T;
+    let cases = [
+        (F::Llama, T::Llama3),
+        (F::Mistral, T::MistralV7Tekken),
+        (F::Mixtral, T::MistralV1),
+        (F::Qwen2, T::ChatMl),
+        (F::Qwen3, T::ChatMl),
+        (F::Qwen3Moe, T::ChatMl),
+        (F::Qwen3Next, T::ChatMl),
+        (F::Qwen35, T::ChatMl),
+        (F::Qwen35Moe, T::ChatMl),
+        (F::Qwen38, T::ChatMl),
+        (F::Qwen4, T::ChatMl),
+        (F::Qwen4Moe, T::ChatMl),
+        (F::NemotronH, T::ChatMl),
+        (F::NemotronHMoe, T::ChatMl),
+        (F::Cascade, T::ChatMl),
+        (F::NemoChonk, T::NemoChonk),
+        (F::Gemma2, T::Gemma),
+        (F::Gemma3, T::Gemma),
+        (F::Gemma4, T::Gemma4),
+        (F::Phi3, T::Phi3),
+        (F::Phi4, T::Phi4),
+        (F::MuseGlimmer, T::MuseGlimmer),
+        (F::DeepSeek2, T::DeepSeek2),
+        (F::DeepSeek3, T::DeepSeek3),
+        (F::DeepSeek4, T::DeepSeek4),
+        (F::GptOss, T::Harmony),
+        (F::Glm4Moe, T::Glm4),
+    ];
+    for (family, kind) in cases {
+        assert_eq!((family_template(family), choose_template(None, family)), (kind, Some(kind)));
+    }
+    // The file's own template wins, and one that isn't known isn't replaced.
+    assert_eq!(choose_template(Some("'<|im_start|>'"), F::Llama), Some(T::ChatMl));
+    assert_eq!(choose_template(Some("{{ message }}"), F::Llama), None);
+}
+
+/// llama.cpp's `llama_chat_apply_template`, or the model's own Jinja for
+/// `NemoChonk`, `Gemma4`, `DeepSeek31`, `DeepSeek32`, `DeepSeek4`, `MuseGlimmer`, `Inkling2` and `Harmony`.
+const GOLDEN: [(TemplateKind, [&str; 3]); 25] = [
+    (
+        TemplateKind::ChatMl,
+        [
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>system\n You help. <|im_end|>\n<|im_start|>user\n One? <|im_end|>\n<|im_start|>assistant\n Two. <|im_end|>\n<|im_start|>user\nThree?<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello<|im_end|>\n",
+        ],
+    ),
+    (
+        TemplateKind::Llama2,
+        [
+            "[INST] Be brief.\nHi [/INST]",
+            "[INST]  You help. \n One?  [/INST] Two. </s>[INST] Three? [/INST]",
+            "[INST] Hi [/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::Llama2Sys,
+        [
+            "[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST]",
+            "[INST] <<SYS>>\n You help. \n<</SYS>>\n\n One?  [/INST] Two. </s>[INST] Three? [/INST]",
+            "[INST] Hi [/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::Llama2SysBos,
+        [
+            "[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST]",
+            "[INST] <<SYS>>\n You help. \n<</SYS>>\n\n One?  [/INST] Two. </s><s>[INST] Three? [/INST]",
+            "[INST] Hi [/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::Llama2SysStrip,
+        [
+            "[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST]",
+            "[INST] <<SYS>>\nYou help.\n<</SYS>>\n\nOne? [/INST]Two.</s>[INST] Three? [/INST]",
+            "[INST] Hi [/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::Llama3,
+        [
+            "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+            "<|start_header_id|>system<|end_header_id|>\n\nYou help.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nOne?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nTwo.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nThree?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+            "<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nHello<|eot_id|>",
+        ],
+    ),
+    (
+        TemplateKind::MistralV1,
+        [
+            " [INST] Be brief.\n\nHi [/INST]",
+            " [INST]  You help. \n\n One?  [/INST]  Two. </s> [INST] Three? [/INST]",
+            " [INST] Hi [/INST] Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::MistralV3,
+        [
+            "[INST] Be brief.\n\nHi[/INST]",
+            "[INST]  You help. \n\n One? [/INST] Two.</s>[INST] Three?[/INST]",
+            "[INST] Hi[/INST] Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::MistralV3Tekken,
+        [
+            "[INST]Be brief.\n\nHi[/INST]",
+            "[INST] You help. \n\n One? [/INST] Two. </s>[INST]Three?[/INST]",
+            "[INST]Hi[/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::MistralV7,
+        [
+            "[SYSTEM_PROMPT] Be brief.[/SYSTEM_PROMPT][INST] Hi[/INST]",
+            "[SYSTEM_PROMPT]  You help. [/SYSTEM_PROMPT][INST]  One? [/INST]  Two. </s>[INST] Three?[/INST]",
+            "[INST] Hi[/INST] Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::MistralV7Tekken,
+        [
+            "[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hi[/INST]",
+            "[SYSTEM_PROMPT] You help. [/SYSTEM_PROMPT][INST] One? [/INST] Two. </s>[INST]Three?[/INST]",
+            "[INST]Hi[/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::NemoChonk,
+        [
+            "[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]",
+            "[SYSTEM_PROMPT] You help. [/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST] One? [/INST] Two. </s>[INST]Three?[/INST]",
+            "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello</s>",
+        ],
+    ),
+    (
+        TemplateKind::Gemma,
+        [
+            "<start_of_turn>user\nBe brief.\n\nHi<end_of_turn>\n<start_of_turn>model\n",
+            "<start_of_turn>user\nYou help.\n\nOne?<end_of_turn>\n<start_of_turn>model\nTwo.<end_of_turn>\n<start_of_turn>user\nThree?<end_of_turn>\n<start_of_turn>model\n",
+            "<start_of_turn>user\nHi<end_of_turn>\n<start_of_turn>model\nHello<end_of_turn>\n",
+        ],
+    ),
+    (
+        TemplateKind::Gemma4,
+        [
+            "<|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+            "<|turn>system\nYou help.<turn|>\n<|turn>user\nOne?<turn|>\n<|turn>model\nTwo.<turn|>\n<|turn>user\nThree?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+            "<|turn>user\nHi<turn|>\n<|turn>model\nHello<turn|>\n",
+        ],
+    ),
+    (
+        TemplateKind::Phi3,
+        [
+            "<|system|>\nBe brief.<|end|>\n<|user|>\nHi<|end|>\n<|assistant|>\n",
+            "<|system|>\n You help. <|end|>\n<|user|>\n One? <|end|>\n<|assistant|>\n Two. <|end|>\n<|user|>\nThree?<|end|>\n<|assistant|>\n",
+            "<|user|>\nHi<|end|>\n<|assistant|>\nHello<|end|>\n",
+        ],
+    ),
+    (
+        TemplateKind::Phi4,
+        [
+            "<|im_start|>system<|im_sep|>Be brief.<|im_end|><|im_start|>user<|im_sep|>Hi<|im_end|><|im_start|>assistant<|im_sep|>",
+            "<|im_start|>system<|im_sep|> You help. <|im_end|><|im_start|>user<|im_sep|> One? <|im_end|><|im_start|>assistant<|im_sep|> Two. <|im_end|><|im_start|>user<|im_sep|>Three?<|im_end|><|im_start|>assistant<|im_sep|>",
+            "<|im_start|>user<|im_sep|>Hi<|im_end|><|im_start|>assistant<|im_sep|>Hello<|im_end|>",
+        ],
+    ),
+    (
+        TemplateKind::Glm4,
+        [
+            "[gMASK]<sop><|system|>\nBe brief.<|user|>\nHi<|assistant|>\n",
+            "[gMASK]<sop><|system|>\n You help. <|user|>\n One? <|assistant|>\n Two. <|user|>\nThree?<|assistant|>\n",
+            "[gMASK]<sop><|user|>\nHi<|assistant|>\nHello",
+        ],
+    ),
+    (
+        TemplateKind::DeepSeek2,
+        [
+            "Be brief.\n\nUser: Hi\n\nAssistant:",
+            " You help. \n\nUser:  One? \n\nAssistant:  Two. <｜end▁of▁sentence｜>User: Three?\n\nAssistant:",
+            "User: Hi\n\nAssistant: Hello<｜end▁of▁sentence｜>",
+        ],
+    ),
+    (
+        TemplateKind::DeepSeek3,
+        [
+            "Be brief.\n\n<｜User｜>Hi<｜Assistant｜>",
+            " You help. \n\n<｜User｜> One? <｜Assistant｜> Two. <｜end▁of▁sentence｜><｜User｜>Three?<｜Assistant｜>",
+            "<｜User｜>Hi<｜Assistant｜>Hello<｜end▁of▁sentence｜>",
+        ],
+    ),
+    (
+        TemplateKind::DeepSeek31,
+        [
+            "Be brief.<｜User｜>Hi<｜Assistant｜><think></think>",
+            " You help. <｜User｜> One? <｜Assistant｜><think></think> Two. <｜end▁of▁sentence｜><｜User｜>Three?<｜Assistant｜><think></think>",
+            "<｜User｜>Hi<｜Assistant｜><think></think>Hello<｜end▁of▁sentence｜>",
+        ],
+    ),
+    (
+        TemplateKind::DeepSeek32,
+        [
+            "Be brief.<｜User｜>Hi<｜Assistant｜><think></think>",
+            " You help. <｜User｜> One? <｜Assistant｜></think> Two. <｜end▁of▁sentence｜><｜User｜>Three?<｜Assistant｜><think></think>",
+            "<｜User｜>Hi<｜Assistant｜></think>Hello<｜end▁of▁sentence｜>",
+        ],
+    ),
+    (
+        TemplateKind::DeepSeek4,
+        [
+            "Be brief.<｜User｜>Hi<｜Assistant｜></think>",
+            " You help. <｜User｜> One? <｜Assistant｜></think> Two. <｜end▁of▁sentence｜><｜User｜>Three?<｜Assistant｜></think>",
+            "<｜User｜>Hi<｜Assistant｜></think>Hello<｜end▁of▁sentence｜>",
+        ],
+    ),
+    (
+        TemplateKind::MuseGlimmer,
+        [
+            "<|start|>system<|message|>Be brief.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant",
+            "<|start|>system<|message|> You help. \n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|> One? <|eot|><|start|>assistant to=user<|message|> Two. <|eot|><|start|>user<|message|>Three?<|eot|><|start|>assistant",
+            "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-22.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>Hello<|eot|>",
+        ],
+    ),
+    (
+        TemplateKind::Inkling2,
+        [
+            "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+            "<|message_system|><|content_text|> You help. <|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|> One? <|end_message|><|message_model|><|content_text|> Two. <|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Three?<|end_message|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>Hello<|end_message|><|content_model_end_sampling|>",
+        ],
+    ),
+    (
+        TemplateKind::Harmony,
+        [
+            "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-12-22\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n\nBe brief.\n\n<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant",
+            "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-12-22\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n\n You help. \n\n<|end|><|start|>user<|message|> One? <|end|><|start|>assistant<|channel|>final<|message|> Two. <|end|><|start|>user<|message|>Three?<|end|><|start|>assistant",
+            "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-12-22\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>Hi<|end|><|start|>assistant<|channel|>final<|message|>Hello<|return|>",
+        ],
+    ),
+];
+
+/// Each from the model's own Jinja.
+const REPEATED: [(TemplateKind, &str); 5] = [
+    (
+        TemplateKind::MuseGlimmer,
+        "<|start|>system<|message|>A\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>system<|message|>B\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>x<|eot|><|start|>user<|message|>y<|eot|><|start|>assistant to=user<|message|>p<|eot|><|start|>assistant to=user<|message|>q<|eot|><|start|>system<|message|>late\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>z<|eot|><|start|>assistant",
+    ),
+    (
+        TemplateKind::Harmony,
+        "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-12-22\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions\n\nA\n\n<|end|><|start|>user<|message|>x<|end|><|start|>user<|message|>y<|end|><|start|>assistant<|channel|>final<|message|>p<|end|><|start|>assistant<|channel|>final<|message|>q<|end|><|start|>user<|message|>z<|end|><|start|>assistant",
+    ),
+    (
+        TemplateKind::Inkling2,
+        "<|message_system|><|content_text|>A<|end_message|><|message_system|><|content_text|>B<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_user|><|content_text|>y<|end_message|><|message_model|><|content_text|>p<|end_message|><|content_model_end_sampling|><|message_model|><|content_text|>q<|end_message|><|content_model_end_sampling|><|message_system|><|content_text|>late<|end_message|><|message_user|><|content_text|>z<|end_message|>",
+    ),
+    (
+        TemplateKind::Gemma4,
+        "<|turn>system\nA<turn|>\n<|turn>system\nB<turn|>\n<|turn>user\nx<turn|>\n<|turn>user\ny<turn|>\n<|turn>model\np<turn|>\nq<turn|>\n<|turn>system\nlate<turn|>\n<|turn>user\nz<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+    ),
+    (
+        TemplateKind::NemoChonk,
+        "[SYSTEM_PROMPT]A[/SYSTEM_PROMPT][SYSTEM_PROMPT]B[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x\n\ny[/INST]p\n\nq</s>[SYSTEM_PROMPT]late[/SYSTEM_PROMPT][INST]z[/INST]",
+    ),
+];

@@ -1,0 +1,226 @@
+//! Which expert is in which VRAM slot. An expert is named by its page in host
+//! memory, `layer * n_experts + expert`. A slot that is free holds the number
+//! of host pages, which names none.
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Where a slot starts, in a table of `slots` slots of `expert_bytes` each.
+/// None if the slot is outside or the table's size is no usize.
+#[total]
+pub fn slot_offset(slot: usize, slots: usize, expert_bytes: usize) -> Option<usize>
+    ensures spec { result ≡ specs.slot_offset_spec (2 ^ usize_bits) slot slots expert_bytes }
+    ensures inside {
+        (offset : ℕ) → result ≡ Some offset →
+          (slot < slots) × (offset ≡ slot * expert_bytes) × (offset + expert_bytes ≤ slots * expert_bytes)
+    }
+{
+    if slot >= slots {
+        return None;
+    }
+    let Some(_table) = slots.checked_mul(expert_bytes) else {
+        return None
+    };
+    prove! { slot * expert_bytes + expert_bytes ≤ slots * expert_bytes };
+    Some(slot * expert_bytes)
+}
+
+// The first slot that holds `page`, or the number of slots.
+#[total]
+fn find(resident: &[usize], page: usize) -> usize
+    ensures bound { result ≤ length resident.now }
+    ensures hit { result < length resident.now → item_at resident.now result ≡ Some page }
+    ensures miss { result ≡ length resident.now → (i : ℕ) → item_at resident.now i ≢ Some page }
+{
+    let mut i = 0usize;
+    while i < resident.len() {
+        if resident[i] == page {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+// The slot that was used longest ago, the first of equals.
+#[total]
+fn oldest(stamps: &[usize]) -> usize
+    requires { 0 < length stamps.now }
+    ensures valid { result < length stamps.now }
+    ensures least { (i s v : ℕ) → item_at stamps.now i ≡ Some s → item_at stamps.now result ≡ Some v → v ≤ s }
+{
+    let mut victim = 0usize;
+    let mut i = 1usize;
+    while i < stamps.len() {
+        if stamps[i] < stamps[victim] {
+            victim = i;
+        }
+        i += 1;
+    }
+    victim
+}
+
+/// Where an expert was put.
+#[derive(Copy, Clone)]
+pub struct Placement {
+    pub slot: usize,
+    /// Whether it was there already. If not, its bytes have to be copied.
+    pub hit: bool,
+    /// The host page that lost its slot, if one did.
+    pub evicted: Option<usize>,
+}
+
+/// A fixed table of VRAM slots over a larger table of host pages, with least
+/// recently used eviction. The type's invariant is that no page is in two
+/// slots, that each slot is free or holds a page that exists, and that the
+/// byte size of either table is a usize.
+#[derive(Drop)]
+pub struct ExpertCache {
+    vram_slots: usize,
+    host_slots: usize,
+    expert_bytes: usize,
+    resident: Vec<usize>,
+    // When each slot was last used. Zero for a slot that is free.
+    stamps: Vec<usize>,
+    clock: usize,
+    ghost sized: { 0 < vram_slots × length resident ≡ vram_slots × length stamps ≡ vram_slots },
+    ghost pages: { specs.pages_exist host_slots resident },
+    ghost unique: { specs.no_page_twice host_slots resident },
+    ghost fits: { vram_slots * expert_bytes < 2 ^ usize_bits × host_slots * expert_bytes < 2 ^ usize_bits },
+}
+
+impl ExpertCache {
+    /// An empty cache. None if a size is zero or a table's bytes are no usize.
+    #[total]
+    pub fn new(vram_slots: usize, host_slots: usize, expert_bytes: usize) -> Option<ExpertCache>
+        ensures {
+            (cache : _) → result ≡ Some cache →
+              (cache.vram_slots ≡ vram_slots) × (cache.host_slots ≡ host_slots) × (cache.expert_bytes ≡ expert_bytes)
+        }
+    {
+        if vram_slots == 0 || host_slots == 0 || expert_bytes == 0 {
+            return None;
+        }
+        let Some(_vram) = vram_slots.checked_mul(expert_bytes) else {
+            return None
+        };
+        let Some(_host) = host_slots.checked_mul(expert_bytes) else {
+            return None
+        };
+        Some(ExpertCache {
+            vram_slots, host_slots, expert_bytes,
+            resident: vec![host_slots; vram_slots], stamps: vec![0usize; vram_slots], clock: 0,
+        })
+    }
+
+    #[total]
+    pub fn vram_slots(&self) -> usize
+        ensures { result ≡ self.now.vram_slots }
+    {
+        self.vram_slots
+    }
+
+    #[total]
+    pub fn host_slots(&self) -> usize
+        ensures { result ≡ self.now.host_slots }
+    {
+        self.host_slots
+    }
+
+    /// The slot of a host page, if it is in VRAM.
+    #[total]
+    pub fn lookup(&self, page: usize) -> Option<usize>
+        ensures hit {
+            (slot : ℕ) → result ≡ Some slot →
+              (slot < self.now.vram_slots) × (page < self.now.host_slots) × (item_at self.now.resident slot ≡ Some page)
+        }
+        ensures miss { result ≡ None → page < self.now.host_slots → (i : ℕ) → item_at self.now.resident i ≢ Some page }
+    {
+        if page >= self.host_slots {
+            return None;
+        }
+        let slot = find(&self.resident, page);
+        if slot == self.resident.len() {
+            return None;
+        }
+        Some(slot)
+    }
+
+    /// The slot that the next miss takes: the least recently used one. Free
+    /// slots have the oldest stamp, so they go first.
+    #[total]
+    pub fn eviction_victim(&self) -> usize
+        ensures valid { result < self.now.vram_slots }
+        ensures oldest {
+            (i s v : ℕ) → item_at self.now.stamps i ≡ Some s → item_at self.now.stamps result ≡ Some v → v ≤ s
+        }
+    {
+        oldest(&self.stamps)
+    }
+
+    /// Whether a slot may be evicted at all, which is whether it exists.
+    #[total]
+    pub fn eviction_victim_valid(&self, slot: usize) -> bool
+        ensures { result ≡ ltb slot self.now.vram_slots }
+    {
+        slot < self.vram_slots
+    }
+
+    /// Puts a host page in VRAM and marks it as just used. A miss takes the
+    /// victim's slot. None, with nothing changed, if there is no such page.
+    #[total]
+    pub fn allocate_or_evict(&mut self, page: usize) -> Option<Placement>
+        ensures shape {
+            (self.new.vram_slots ≡ self.old.vram_slots) × (self.new.host_slots ≡ self.old.host_slots)
+            × (self.new.expert_bytes ≡ self.old.expert_bytes)
+        }
+        ensures refused { result ≡ None → self.old.host_slots ≤ page }
+        ensures placed {
+            (put : _) → result ≡ Some put →
+              (put.slot < self.old.vram_slots) × (page < self.old.host_slots)
+              × (item_at self.new.resident put.slot ≡ Some page)
+        }
+        ensures hit {
+            (put : _) → result ≡ Some put → put.hit ≡ true → self.new.resident ≡ self.old.resident
+        }
+    {
+        if page >= self.host_slots {
+            return None;
+        }
+        self.clock = self.clock.saturating_add(1);
+        let found = find(&self.resident, page);
+        if found < self.resident.len() {
+            self.stamps[found] = self.clock;
+            return Some(Placement { slot: found, hit: true, evicted: None });
+        }
+        let slot = oldest(&self.stamps);
+        let old = self.resident[slot];
+        self.resident[slot] = page;
+        self.stamps[slot] = self.clock;
+        let evicted = if old < self.host_slots { Some(old) } else { None };
+        Some(Placement { slot, hit: false, evicted })
+    }
+
+    /// Where a slot's bytes start in VRAM.
+    #[total]
+    pub fn vram_offset(&self, slot: usize) -> Option<usize>
+        ensures {
+            (offset : ℕ) → result ≡ Some offset →
+              (offset ≡ slot * self.now.expert_bytes)
+              × (offset + self.now.expert_bytes ≤ self.now.vram_slots * self.now.expert_bytes)
+        }
+    {
+        slot_offset(slot, self.vram_slots, self.expert_bytes)
+    }
+
+    /// Where a page's bytes start in host memory.
+    #[total]
+    pub fn host_offset(&self, page: usize) -> Option<usize>
+        ensures {
+            (offset : ℕ) → result ≡ Some offset →
+              (offset ≡ page * self.now.expert_bytes)
+              × (offset + self.now.expert_bytes ≤ self.now.host_slots * self.now.expert_bytes)
+        }
+    {
+        slot_offset(page, self.host_slots, self.expert_bytes)
+    }
+}

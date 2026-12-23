@@ -1,0 +1,535 @@
+//! Which nodes to draft: the most likely ones, by a max-heap over survival.
+//!
+//! A node's survival is the chance that the target accepts the whole path to
+//! it, so the expected yield of a tree is the sum over its nodes. A child
+//! never beats its parent, so the best tree of `n` nodes is just the `n` best
+//! nodes, and the heap finds them in order. Chances are integers in units of
+//! 2^-30, which makes every tree the same on every machine.
+
+use crate::mask::{MAX_TREE_NODES, TreePlan};
+
+ghost { from native.List use get_elem? as item_at, get_or };
+ghost { from std.List use Perm };
+
+/// A chance of one.
+pub const ONE: u32 = 1 << 30;
+/// The most tokens that a level of the drafter offers for one position.
+pub const MAX_RANKS: usize = 4;
+/// The most suffix branches that a tree takes.
+pub const MAX_BRANCHES: usize = 4;
+/// One nat of entropy.
+pub const NAT: u32 = 1 << 16;
+
+/// A token, and the chance that the target accepts it after its parent. The
+/// chance is in units of 2^-30, and 0 marks an empty entry.
+#[derive(Copy, Clone)]
+pub struct Choice {
+    pub token: u32,
+    pub chance: u32,
+}
+
+/// What the drafter offers for one position, best first, and the entropy of
+/// its distribution there in units of 2^-16 nats.
+#[derive(Copy, Clone)]
+pub struct Level {
+    pub choices: [Choice; 4],
+    pub entropy: u32,
+}
+
+/// A run of tokens from another source, such as a suffix match. It starts
+/// right after the root.
+#[derive(Copy, Clone)]
+pub struct Branch {
+    pub tokens: [u32; 64],
+    pub len: usize,
+    /// The chance of each token after the ones before it.
+    pub chance: u32,
+    /// That chance for a token where a branch listed before this one goes
+    /// another way. It comes off the other's.
+    pub split: u32,
+}
+
+/// How to shape a tree.
+#[derive(Copy, Clone)]
+pub struct TreeConfig {
+    /// The most nodes, of 1 to 64.
+    pub budget: usize,
+    /// No node survives with less than this chance. 0 always fills the budget.
+    pub floor: u32,
+    /// If the entropies of all levels are less than this apart, they say
+    /// nothing of where to branch, and a chain is drafted. 0 is never.
+    pub flat_band: u32,
+    /// The nodes of that chain.
+    pub chain: usize,
+}
+
+impl TreeConfig {
+    /// 64 nodes, or a chain of 16 where the entropy is flat.
+    pub fn new() -> TreeConfig {
+        TreeConfig { budget: 64, floor: ONE / 256, flat_band: NAT / 16, chain: 16 }
+    }
+}
+
+/// A tree, and why it is the best one.
+#[derive(Copy, Clone)]
+pub struct Draft {
+    pub plan: TreePlan,
+    /// The chance of each node, in units of 2^-30. They never rise.
+    pub survival: [u32; 64],
+    /// The chance of the best candidate that was left out.
+    pub left_out: u32,
+    /// Whether this is the chain for flat entropy.
+    pub is_chain: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Chances
+// ---------------------------------------------------------------------------
+
+/// The product of two chances. It is at most either, so a child never
+/// survives more often than its parent.
+#[inline(always)]
+pub fn both(a: u32, b: u32) -> u32
+    requires { a ≤ 2 ^ 30 × b ≤ 2 ^ 30 }
+    ensures value { result ≡ a * b / 2 ^ 30 }
+    ensures falls { result ≤ a }
+    ensures small { result ≤ 2 ^ 30 }
+{
+    ((a as u64 * b as u64) >> 30) as u32
+}
+
+#[inline(always)]
+fn at_most_one(chance: u32) -> u32
+    ensures small { result ≤ 2 ^ 30 }
+    ensures same { result ≤ chance }
+{
+    if chance > ONE { ONE } else { chance }
+}
+
+// The decay r of a geometric distribution, (1 - r) r^(k-1) at rank k, that
+// has an entropy of i / 16 nats, in units of 2^-30. This solves
+// h(r) / (1 - r) = H, for which no closed form exists.
+const DECAY: [u32; 65] = [
+    0, 12109718, 28261573, 46849227, 67320731, 89328927, 112611914, 136953130,
+    162164057, 188075628, 214533595, 241395915, 268531222, 295817924, 323143641, 350404856,
+    377506658, 404362534, 430894177, 457031275, 482711280, 507879149, 532487045, 556494022,
+    579865666, 602573730, 624595742, 645914602, 666518173, 686398877, 705553282, 723981706,
+    741687830, 758678322, 774962483, 790551905, 805460157, 819702483, 833295528, 846257087,
+    858605868, 870361284, 881543259, 892172058, 902268136, 911852002, 920944099, 929564701,
+    937733829, 945471167, 952796006, 959727185, 966283051, 972481423, 978339568, 983874175,
+    989101349, 994036598, 998694830, 1003090356, 1007236890, 1011147561, 1014834918, 1018310944,
+    1021587069,
+];
+
+/// The decay of the geometric distribution with this entropy.
+pub fn decay(entropy: u32) -> u32
+    ensures { result ≤ 2 ^ 30 }
+{
+    let step = (entropy / 4096) as usize;
+    if step >= 64 {
+        return at_most_one(DECAY[64]);
+    }
+    let low = at_most_one(DECAY[step]) as u64;
+    let high = at_most_one(DECAY[step + 1]) as u64;
+    let part = (entropy % 4096) as u64;
+    at_most_one(((low * (4096 - part) + high * part) / 4096) as u32)
+}
+
+/// How many children a node of this survival is worth, given the entropy of
+/// what follows it: the number of ranks k with A (1 - r) r^(k-1) at least
+/// `floor`, from 1 to 4. That is the closed form
+/// 1 + floor(ln(floor / (A (1 - r))) / ln r), without its logarithms.
+pub fn branching(entropy: u32, survival: u32, floor: u32) -> usize
+    requires { survival ≤ 2 ^ 30 }
+    ensures some { 1 ≤ result }
+    ensures few { result ≤ 4 }
+{
+    let r = decay(entropy);
+    let mut mass = both(survival, ONE - r);
+    let mut ranks = 1usize;
+    'rank: while ranks < MAX_RANKS {
+        mass = both(mass, r);
+        if mass < floor {
+            return ranks;
+        }
+        ranks += 1;
+    }
+    ranks
+}
+
+// ---------------------------------------------------------------------------
+// The heap
+// ---------------------------------------------------------------------------
+
+// The survival that a key was made of.
+#[inline(always)]
+fn survival_of(key: u64) -> u32 {
+    ((key >> 16) & 0xffff_ffff) as u32
+}
+
+// Moves the last key up to where it belongs.
+fn rise(keys: &mut Vec<u64>)
+    requires ordered { specs.rising keys.old (length keys.old - 1) }
+    ensures heap { specs.heap keys.new }
+    ensures same { Perm keys.new keys.old }
+    ensures under { (top : ℕ) → specs.all_under top keys.old → specs.all_under top keys.new }
+{
+    if keys.len() == 0 {
+        return;
+    }
+    let mut at = keys.len() - 1;
+    while at > 0 {
+        let up = (at - 1) / 2;
+        let low = keys[at];
+        let high = keys[up];
+        if low <= high {
+            return;
+        }
+        keys[at] = high;
+        keys[up] = low;
+        at = up;
+    }
+}
+
+// The child of `at` that has the larger key.
+fn larger_child(keys: &Vec<u64>, at: usize) -> usize
+    requires { at < length keys.now / 2 }
+    ensures inside { result < length keys.now }
+    ensures below { at < result × (result - 1) / 2 ≡ at }
+    ensures best { (i : ℕ) → (i - 1) / 2 ≡ at → i ≢ at → get_or keys.now i 0 ≤ get_or keys.now result 0 }
+{
+    let left = 2 * at + 1;
+    let right = 2 * at + 2;
+    if right >= keys.len() {
+        return left;
+    }
+    if keys[left] >= keys[right] {
+        return left;
+    }
+    right
+}
+
+// Moves the first key down to where it belongs.
+fn sink(keys: &mut Vec<u64>)
+    requires ordered { specs.sinking keys.old 0 }
+    ensures heap { specs.heap keys.new }
+    ensures same { Perm keys.new keys.old }
+    ensures under { (top : ℕ) → specs.all_under top keys.old → specs.all_under top keys.new }
+{
+    let mut at = 0usize;
+    while at < keys.len() / 2 {
+        let child = larger_child(keys, at);
+        let high = keys[at];
+        let low = keys[child];
+        if low <= high {
+            return;
+        }
+        keys[at] = low;
+        keys[child] = high;
+        at = child;
+    }
+}
+
+// Adds a key to a max-heap.
+fn heap_push(keys: &mut Vec<u64>, key: u64)
+    requires { specs.heap keys.old }
+    ensures heap { specs.heap keys.new }
+    ensures same { Perm keys.new (keys.old ++ [ key ]) }
+    ensures under { (top : ℕ) → specs.all_under top keys.old → key ≤ top → specs.all_under top keys.new }
+{
+    keys.push(key);
+    rise(keys);
+}
+
+// Takes the largest key from a max-heap.
+fn heap_pop(keys: &mut Vec<u64>) -> Option<u64>
+    requires { specs.heap keys.old }
+    ensures heap { specs.heap keys.new }
+    ensures empty { result ≡ None → keys.old ≡ [] }
+    ensures same { (top : ℕ) → result ≡ Some top → Perm (top ∷ keys.new) keys.old }
+    ensures largest { (top : ℕ) → result ≡ Some top → specs.all_under top keys.old × specs.all_under top keys.new }
+{
+    let n = keys.len();
+    if n == 0 {
+        return None;
+    }
+    let top = keys[0];
+    let last = keys[n - 1];
+    keys[0] = last;
+    let _ = keys.pop();
+    sink(keys);
+    Some(top)
+}
+
+/// A max-heap. Every value of this type is in heap order.
+#[derive(Drop)]
+pub struct MaxHeap {
+    keys: Vec<u64>,
+    ghost ordered: { specs.heap keys },
+}
+
+impl MaxHeap {
+    pub fn new() -> MaxHeap
+        ensures { result.keys ≡ [] }
+    {
+        MaxHeap { keys: Vec::new() }
+    }
+
+    pub fn push(&mut self, key: u64)
+        ensures { Perm self.new.keys (self.old.keys ++ [ key ]) }
+    {
+        heap_push(&mut self.keys, key);
+    }
+
+    /// Takes the largest key. None only if there is none.
+    pub fn pop(&mut self) -> Option<u64>
+        ensures empty { result ≡ None → self.old.keys ≡ [] }
+        ensures same { (top : ℕ) → result ≡ Some top → Perm (top ∷ self.new.keys) self.old.keys }
+        ensures largest { (top : ℕ) → result ≡ Some top → specs.all_under top self.old.keys × specs.all_under top self.new.keys }
+    {
+        heap_pop(&mut self.keys)
+    }
+
+    /// The largest key, which stays.
+    pub fn peek(&self) -> Option<u64>
+        ensures largest { (top : ℕ) → result ≡ Some top → specs.all_under top self.now.keys }
+    {
+        if self.keys.len() == 0 {
+            return None;
+        }
+        Some(self.keys[0])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The builder
+// ---------------------------------------------------------------------------
+
+// A node that the tree may take: `chance` is that of its token after its
+// parent, and bit b of `live` says that branch b has this very path.
+#[derive(Copy, Clone)]
+struct Candidate {
+    parent: u32,
+    token: u32,
+    chance: u32,
+    live: u32,
+}
+
+const NOTHING: Candidate = Candidate { parent: 0, token: 0, chance: 0, live: 0 };
+
+// The candidates so far, and the heap of those not taken. A key is the
+// survival above 65535 less the candidate's index, so of two that survive as
+// often the older one goes first.
+#[derive(Drop)]
+struct Frontier {
+    keys: MaxHeap,
+    pool: Vec<Candidate>,
+}
+
+impl Frontier {
+    fn new() -> Frontier {
+        Frontier { keys: MaxHeap::new(), pool: Vec::new() }
+    }
+
+    fn offer(&mut self, candidate: Candidate, survival: u32) {
+        let index = self.pool.len();
+        if survival == 0 || index > 65535 {
+            return;
+        }
+        let key = ((survival as u64) << 16) | (65535 - index as u64);
+        self.keys.push(key);
+        self.pool.push(candidate);
+    }
+
+    // The best candidate, and how often it survives.
+    fn take(&mut self) -> Option<(u32, Candidate)> {
+        let key = self.keys.pop()?;
+        let index = 65535 - (key & 65535) as usize;
+        if index >= self.pool.len() {
+            return None;
+        }
+        Some((survival_of(key), self.pool[index]))
+    }
+
+    // How often the best one survives, or 0 if there is none.
+    fn peek(&self) -> u32 {
+        match self.keys.peek() {
+            None => 0,
+            Some(key) => survival_of(key),
+        }
+    }
+}
+
+// Adds a token to the `n` that are gathered. Sources that agree on a token
+// share its node, which has the larger of their chances.
+fn merge(gathered: &mut [Candidate; 8], n: usize, found: Candidate) -> usize
+    requires { n ≤ 8 }
+    ensures { result ≤ 8 }
+{
+    if found.chance == 0 {
+        return n;
+    }
+    let mut i = 0usize;
+    'same: while i < n {
+        if gathered[i].token == found.token {
+            if found.chance > gathered[i].chance {
+                gathered[i].chance = found.chance;
+            }
+            gathered[i].live |= found.live;
+            return n;
+        }
+        i += 1;
+    }
+    if n >= 8 {
+        return n;
+    }
+    gathered[n] = found;
+    n + 1
+}
+
+// The token of the first live branch at this depth, and the largest `split`
+// of those that have another token there.
+fn fork_at(branches: &[Branch], depth: usize, live: u32) -> (u32, u32)
+    requires { depth < 64 }
+    ensures { result.1 ≤ 2 ^ 30 }
+{
+    let mut lead: Option<u32> = None;
+    let mut rival = 0u32;
+    let mut b = 0usize;
+    'look: while b < MAX_BRANCHES && b < branches.len() {
+        if (live >> b) & 1 == 1 && depth < branches[b].len {
+            let token = branches[b].tokens[depth];
+            match lead {
+                None => lead = Some(token),
+                Some(first) => {
+                    let split = at_most_one(branches[b].split);
+                    if token != first && split > rival {
+                        rival = split;
+                    }
+                }
+            }
+        }
+        b += 1;
+    }
+    match lead {
+        None => (0, 0),
+        Some(first) => (first, rival),
+    }
+}
+
+// Offers the children of a node: up to `ranks` of what the drafter has for
+// the next position, and the next token of each branch that led here.
+fn expand(
+    frontier: &mut Frontier,
+    levels: &[Level],
+    branches: &[Branch],
+    node: usize,
+    depth: usize,
+    survival: u32,
+    live: u32,
+    ranks: usize,
+)
+    requires { node < 64 × depth < 64 × survival ≤ 2 ^ 30 }
+{
+    let mut gathered = [NOTHING; 8];
+    let mut n = 0usize;
+    if depth < levels.len() {
+        let mut rank = 0usize;
+        'ranks: while rank < MAX_RANKS && rank < ranks {
+            let choice = levels[depth].choices[rank];
+            let chance = at_most_one(choice.chance);
+            n = merge(&mut gathered, n, Candidate { parent: node as u32, token: choice.token, chance, live: 0 });
+            rank += 1;
+        }
+    }
+    let (lead, rival) = fork_at(branches, depth, live);
+    let mut b = 0usize;
+    'branches: while b < MAX_BRANCHES && b < branches.len() {
+        if (live >> b) & 1 == 1 && depth < branches[b].len {
+            let token = branches[b].tokens[depth];
+            let chance = if token == lead {
+                // What the rival takes is not left for the lead.
+                let rest = ONE - rival;
+                if branches[b].chance > rest { rest } else { branches[b].chance }
+            } else {
+                at_most_one(branches[b].split)
+            };
+            n = merge(&mut gathered, n, Candidate { parent: node as u32, token, chance, live: 1u32 << b });
+        }
+        b += 1;
+    }
+    let mut i = 0usize;
+    'offers: while i < n {
+        let chance = at_most_one(gathered[i].chance);
+        frontier.offer(gathered[i], both(survival, chance));
+        i += 1;
+    }
+}
+
+/// Whether the entropies say nothing of where to branch: they are all less
+/// than `band` apart. Fewer than two levels have nothing to compare.
+pub fn is_flat(levels: &[Level], band: u32) -> bool {
+    if levels.len() < 2 {
+        return false;
+    }
+    let mut low = levels[0].entropy;
+    let mut high = low;
+    let mut i = 1usize;
+    'levels: while i < levels.len() {
+        let entropy = levels[i].entropy;
+        if entropy < low {
+            low = entropy;
+        }
+        if entropy > high {
+            high = entropy;
+        }
+        i += 1;
+    }
+    high - low < band
+}
+
+/// Drafts the tree of the most likely nodes below the pending token.
+///
+/// `levels[d]` is what the drafter offers for `d + 1` positions past the
+/// root, and `branches` are other runs from the root, of which the first 4
+/// are read. Tokens that two sources agree on take one node.
+pub fn build(token: u32, levels: &[Level], branches: &[Branch], config: &TreeConfig) -> Draft
+    ensures budget { result.plan.n_nodes ≤ config.now.budget ⊎ result.plan.n_nodes ≡ 1 }
+    ensures falls { specs.survival_falls result.plan.parents result.survival result.plan.n_nodes }
+{
+    let is_chain = branches.len() == 0 && is_flat(levels, config.flat_band);
+    let asked = if is_chain && config.chain < config.budget { config.chain } else { config.budget };
+    let budget = if asked > MAX_TREE_NODES { MAX_TREE_NODES } else { asked };
+    let floor = if is_chain { 0 } else { config.floor };
+
+    let mut plan = TreePlan::root(token);
+    let mut survival = [0u32; 64];
+    survival[0] = ONE;
+    let mut frontier = Frontier::new();
+    let ranks = if is_chain { 1 } else if levels.len() == 0 { 0 } else { branching(levels[0].entropy, ONE, floor) };
+    expand(&mut frontier, levels, branches, 0, 0, ONE, 15, ranks);
+    let mut left_out = 0u32;
+    'grow: while (plan.n_nodes as usize) < budget {
+        let Some((survives, best)) = frontier.take() else { break };
+        if survives < floor {
+            left_out = survives;
+            break;
+        }
+        let Some(node) = plan.push(best.parent as usize, best.token) else { break };
+        let own = both(at_most_one(survival[best.parent as usize]), at_most_one(best.chance));
+        survival[node] = own;
+        let depth = plan.depth(node);
+        let ranks = if is_chain {
+            1
+        } else if depth < levels.len() {
+            branching(levels[depth].entropy, own, floor)
+        } else {
+            0
+        };
+        expand(&mut frontier, levels, branches, node, depth, own, best.live, ranks);
+    }
+    if left_out == 0 {
+        left_out = frontier.peek();
+    }
+    Draft { plan, survival, left_out, is_chain }
+}

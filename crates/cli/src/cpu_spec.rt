@@ -1,0 +1,100 @@
+//! Greedy decoding that guesses the next tokens and tests them all in one pass of the model.
+//!
+//! The tokens are those of decoding one by one. `state::settle_round` is proved to keep them so, if a pass
+//! of many rows picks in each row what a pass of that row alone does. `cpu_kernels` tests that bit by bit.
+
+use std::time::Instant;
+
+use cli_core::engine::{Steps, Timing};
+use cpu_kernels::CpuModel;
+use cpu_kernels::spec::{DRAFT, Drafter};
+
+pub struct SpecSteps<'a> {
+    model: &'a mut CpuModel,
+    threads: usize,
+    context: usize,
+    limit: usize,
+    prompt: usize,
+    drafter: Option<Drafter>,
+    draft: Vec<u32>,
+    rows: Vec<u32>,
+    picks: Vec<u32>,
+    drafted: usize,
+    accepted: usize,
+}
+
+impl<'a> SpecSteps<'a> {
+    /// The model has `threads` threads and holds `context` tokens. No more than `limit` tokens are asked for.
+    pub fn new(model: &'a mut CpuModel, threads: usize, context: usize, limit: usize) -> SpecSteps<'a> {
+        SpecSteps {
+            model,
+            threads,
+            context,
+            limit,
+            prompt: 0,
+            drafter: None,
+            draft: Vec::with_capacity(DRAFT),
+            rows: Vec::with_capacity(DRAFT + 1),
+            picks: Vec::with_capacity(DRAFT + 1),
+            drafted: 0,
+            accepted: 0,
+        }
+    }
+
+    /// Adds how many tokens were guessed, and how many of the guesses are among the tokens that were given.
+    pub fn count(&self, timing: Timing) -> Timing {
+        // A round's last token is the model's own, so the others that a stop left over were guessed.
+        let settled = self.drafter.as_ref().map_or(0, |it| it.history().len());
+        let left = settled.saturating_sub(self.prompt + timing.generated).saturating_sub(1);
+        Timing { drafted: self.drafted, accepted: self.accepted - left, ..timing }
+    }
+
+    // One pass, which adds one token to the history or more.
+    fn round(&mut self, position: usize) -> Result<(), String> {
+        let drafter = self.drafter.as_mut().unwrap();
+        // The pass gives one token more than it guesses, and holds the one before them too.
+        let wanted = (self.prompt + self.limit).saturating_sub(position + 2);
+        drafter.draft(wanted.min(self.context - position - 1), &mut self.draft);
+        let last = drafter.history()[position];
+        let start = Instant::now();
+        if self.draft.is_empty() {
+            self.picks.clear();
+            self.picks.push(self.model.forward_token_argmax(last as usize, position) as u32);
+        } else {
+            self.rows.clear();
+            self.rows.push(last);
+            self.rows.extend_from_slice(&self.draft);
+            self.model
+                .verify_batch_at(&self.rows, position, &mut self.picks)
+                .map_err(|error| format!("a draft was refused: {error:?}"))?;
+        }
+        drafter.timed(self.picks.len(), start.elapsed().as_nanos() as u64);
+        self.drafted += self.draft.len();
+        self.accepted += drafter.settle(&self.draft, &self.picks);
+        Ok(())
+    }
+}
+
+impl Steps for SpecSteps<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize, String> {
+        let first = self.model.prefill_batch_at(tokens, 0).map_err(|error| format!("the prompt was refused: {error:?}"))?;
+        self.prompt = tokens.len();
+        self.drafter = Some(Drafter::new(tokens, first as u32, self.threads));
+        Ok(first)
+    }
+
+    fn next(&mut self, token: usize, position: usize, wants_logits: bool) -> Result<usize, String> {
+        let settled = self.drafter.as_ref().map_or(&[][..], |it| it.history());
+        if wants_logits || settled.get(position) != Some(&(token as u32)) {
+            return Err(String::from("drafts are only for greedy decoding"));
+        }
+        if settled.len() == position + 1 {
+            self.round(position)?;
+        }
+        Ok(self.drafter.as_ref().unwrap().history()[position + 1] as usize)
+    }
+
+    fn logits(&self) -> &[f32] {
+        &[]
+    }
+}

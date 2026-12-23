@@ -1,0 +1,471 @@
+//! llama.cpp's sampler chain: penalties, top-k, top-p, min-p, temperature, then one draw.
+//!
+//! Plain Rattle, and every function is total, so no index, sum or loop here can fail for any
+//! logits, settings or tokens. Tokens are ranked as integers, which orders NaNs too.
+
+use core::simd::prelude::*;
+
+ghost { from native.List use get_elem? as item_at };
+
+/// The sampler's settings, which have the names of llama.cpp's flags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplerParams {
+    /// 1 is off.
+    pub repeat_penalty: f32,
+    /// How many of the last tokens the three penalties look at. 0 is off.
+    pub repeat_last_n: usize,
+    /// 0 is off.
+    pub frequency_penalty: f32,
+    /// 0 is off.
+    pub presence_penalty: f32,
+    /// 0 is off.
+    pub min_p: f32,
+    /// 0 is off.
+    pub top_k: usize,
+    /// 1 is off.
+    pub top_p: f32,
+    /// 0 takes the likeliest token.
+    pub temp: f32,
+    pub seed: u64,
+}
+
+impl SamplerParams {
+    /// llama.cpp's defaults, but with a fixed seed.
+    #[total]
+    pub fn new() -> SamplerParams {
+        SamplerParams {
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            min_p: 0.05,
+            top_k: 40,
+            top_p: 0.95,
+            temp: 0.8,
+            seed: 42,
+        }
+    }
+}
+
+// One-lane arithmetic, whose result may be a NaN, as in the wide loops of a kernel.
+
+#[inline(always)]
+#[total]
+fn mul(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) * f32x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+#[total]
+fn div(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) / f32x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+#[total]
+fn sub(a: f32, b: f32) -> f32 {
+    (f32x1::splat(a) - f32x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+#[total]
+fn add_wide(a: f64, b: f64) -> f64 {
+    (f64x1::splat(a) + f64x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+#[total]
+fn mul_wide(a: f64, b: f64) -> f64 {
+    (f64x1::splat(a) * f64x1::splat(b)).to_array()[0]
+}
+
+#[inline(always)]
+#[total]
+fn widen(a: f32) -> f64 {
+    f32x1::splat(a).cast::<f64>().to_array()[0]
+}
+
+#[inline(always)]
+#[total]
+fn count_f32(count: u32) -> f32 {
+    u32x1::splat(count).cast::<f32>().to_array()[0]
+}
+
+// ---- The last tokens
+
+#[total]
+fn count_up(counts: &mut [u32], token: usize)
+    requires { token < length counts.old }
+    ensures { length counts.new ≡ length counts.old }
+{
+    counts[token] = counts[token].saturating_add(1);
+}
+
+#[total]
+fn count_down(counts: &mut [u32], token: usize)
+    requires { token < length counts.old }
+    ensures { length counts.new ≡ length counts.old }
+{
+    counts[token] = counts[token].saturating_sub(1);
+}
+
+/// The last `last_n` tokens, and how often each token of the vocabulary is among them.
+#[derive(Drop)]
+pub struct PenaltyWindow {
+    last_n: usize,
+    // Grows to `last_n` tokens. From then on `at` is the oldest one.
+    ring: Vec<u32>,
+    at: usize,
+    counts: Vec<u32>,
+    ghost cursor: { at ≡ 0 ⊎ at < last_n },
+    ghost size: { length ring ≤ last_n },
+    ghost known: { specs.tokens_exist (length counts) ring },
+}
+
+impl PenaltyWindow {
+    #[total]
+    pub fn new(last_n: usize, vocab_size: usize) -> PenaltyWindow
+        ensures sizes { (result.last_n ≡ last_n) × (length result.counts ≡ vocab_size) }
+        ensures empty { result.ring ≡ [] }
+    {
+        PenaltyWindow { last_n, ring: Vec::new(), at: 0, counts: vec![0u32; vocab_size] }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { (result ≡ length self.now.ring) × (result ≤ self.now.last_n) }
+    {
+        self.ring.len()
+    }
+
+    /// How often a token is among the last ones.
+    #[total]
+    pub fn count(&self, token: u32) -> u32
+        ensures { (n : ℕ) → item_at self.now.counts token ≡ Some n → result ≡ n }
+    {
+        let token = token as usize;
+        if token < self.counts.len() { self.counts[token] } else { 0 }
+    }
+
+    /// Where the next token goes once the window is full.
+    #[total]
+    pub fn cursor(&self) -> usize
+        ensures { 0 < self.now.last_n → result < self.now.last_n }
+    {
+        self.at
+    }
+
+    /// Remembers a token, and forgets the oldest one if the window is full. False, with nothing
+    /// changed, if there is no such token or the window is off.
+    #[total]
+    pub fn accept(&mut self, token: u32) -> bool
+        ensures shape {
+            (self.new.last_n ≡ self.old.last_n) × (length self.new.counts ≡ length self.old.counts)
+        }
+        ensures refused { result ≡ false → self.new.ring ≡ self.old.ring }
+        ensures inside { result ≡ true → token < length self.old.counts }
+    {
+        let index = token as usize;
+        if index >= self.counts.len() || self.last_n == 0 {
+            return false;
+        }
+        if self.ring.len() < self.last_n {
+            count_up(&mut self.counts, index);
+            self.ring.push(token);
+            return true;
+        }
+        let old = self.ring[self.at] as usize;
+        count_down(&mut self.counts, old);
+        count_up(&mut self.counts, index);
+        self.ring[self.at] = token;
+        let next = self.at + 1;
+        self.at = if next < self.last_n { next } else { 0 };
+        true
+    }
+
+    /// Forgets every token.
+    #[total]
+    pub fn reset(&mut self)
+        ensures {
+            (self.new.last_n ≡ self.old.last_n) × (length self.new.counts ≡ length self.old.counts)
+            × (self.new.ring ≡ [])
+        }
+    {
+        *self = PenaltyWindow::new(self.last_n, self.counts.len());
+    }
+}
+
+/// Lowers the logits of tokens that have a count: the repeat penalty scales them towards less
+/// likely, once, and the other two subtract.
+#[total]
+pub fn apply_penalties(logits: &mut [f32], counts: &[u32], params: &SamplerParams)
+    ensures size { length logits.new ≡ length logits.old }
+    ensures kept { (i : ℕ) → item_at counts.now i ≡ Some 0 → item_at logits.new i ≡ item_at logits.old i }
+{
+    let mut i = 0usize;
+    while i < logits.len() && i < counts.len() {
+        let count = counts[i];
+        if count > 0 {
+            let logit = logits[i];
+            let scaled = if logit <= 0.0 {
+                mul(logit, params.repeat_penalty)
+            } else {
+                div(logit, params.repeat_penalty)
+            };
+            let frequency = mul(count_f32(count), params.frequency_penalty);
+            logits[i] = sub(sub(scaled, frequency), params.presence_penalty);
+        }
+        i += 1;
+    }
+}
+
+// ---- Ranked tokens
+
+/// A token and its logit as one integer. The smaller it is, the likelier the token, and of two
+/// that are as likely the one with the smaller number comes first.
+#[total]
+fn rank(logit: f32, token: u32) -> u64 {
+    let bits = logit.to_bits();
+    let order = if bits < 0x8000_0000 { 0x7FFF_FFFF - bits } else { bits };
+    order as u64 * 4294967296 + token as u64
+}
+
+#[total]
+fn token_of(rank: u64) -> usize
+    ensures { result ≡ rank % 4294967296 }
+{
+    (rank % 4294967296) as usize
+}
+
+#[total]
+fn logit_of(rank: u64) -> f32 {
+    let order = (rank / 4294967296) as u32;
+    f32::from_bits(if order < 0x8000_0000 { 0x7FFF_FFFF - order } else { order })
+}
+
+/// The first of the likeliest tokens. 0 if no logit is a number.
+#[total]
+pub fn argmax(logits: &[f32]) -> usize
+    ensures { 0 < length logits.now → result < length logits.now }
+{
+    let mut best = 0usize;
+    let mut most = f32::NEG_INFINITY;
+    let mut i = 0usize;
+    while i < logits.len() {
+        if logits[i] > most {
+            most = logits[i];
+            best = i;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Every token that is possible at all, in any order.
+#[total]
+fn candidates(logits: &[f32]) -> Vec<u64>
+    ensures { length result ≤ length logits.now }
+{
+    let mut ranks = Vec::with_capacity(logits.len());
+    let mut i = 0usize;
+    while i < logits.len() && i < 0xFFFF_FFFF {
+        if logits[i] > f32::NEG_INFINITY {
+            ranks.push(rank(logits[i], i as u32));
+        }
+        i += 1;
+    }
+    ranks
+}
+
+/// Keeps the `top_k` likeliest tokens. 0 keeps them all.
+#[total]
+fn keep_top_k(ranks: &mut Vec<u64>, top_k: usize)
+    ensures bound { 0 < top_k → length ranks.new ≤ top_k }
+    ensures fewer { length ranks.new ≤ length ranks.old }
+{
+    if top_k > 0 && top_k < ranks.len() {
+        ranks.select_nth_unstable(top_k - 1);
+        ranks.truncate(top_k);
+    }
+}
+
+/// `e^((logit - most) / temp)`, which is at most 1.
+#[total]
+fn weight(logit: f32, most: f32, temp: f32) -> f64 {
+    widen(div(sub(logit, most), temp)).exp()
+}
+
+#[total]
+fn total_weight(ranks: &[u64], most: f32, temp: f32) -> f64 {
+    let mut total = 0.0f64;
+    let mut i = 0usize;
+    while i < ranks.len() {
+        total = add_wide(total, weight(logit_of(ranks[i]), most, temp));
+        i += 1;
+    }
+    total
+}
+
+/// How many of the sorted tokens top-p and min-p both keep, which is at least one.
+///
+/// Both keep a run from the start, so their order only matters for the total that top-p divides
+/// by. Here, as in llama.cpp, that is the total before min-p.
+#[total]
+fn nucleus(sorted: &[u64], most: f32, top_p: f32, min_p: f32) -> usize
+    ensures inside { result ≤ length sorted.now }
+    ensures some { 0 < length sorted.now → 0 < result }
+{
+    if sorted.is_empty() {
+        return 0;
+    }
+    let limit = mul_wide(widen(top_p), total_weight(sorted, most, 1.0));
+    let floor = widen(min_p);
+    let mut sum = weight(logit_of(sorted[0]), most, 1.0);
+    let mut kept = 1usize;
+    while kept < sorted.len() {
+        if top_p < 1.0 && sum >= limit {
+            return kept;
+        }
+        let next = weight(logit_of(sorted[kept]), most, 1.0);
+        if min_p > 0.0 && next < floor {
+            return kept;
+        }
+        sum = add_wide(sum, next);
+        kept += 1;
+    }
+    kept
+}
+
+// ---- Random numbers
+
+/// xoshiro256**, whose state SplitMix64 fills from the seed as its authors advise.
+#[derive(Clone, Copy)]
+pub struct Rng {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+#[total]
+fn split_mix(state: u64) -> u64 {
+    let x = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl Rng {
+    #[total]
+    pub fn new(seed: u64) -> Rng {
+        let step = 0x9e37_79b9_7f4a_7c15u64;
+        let one = seed.wrapping_add(step);
+        let two = one.wrapping_add(step);
+        let three = two.wrapping_add(step);
+        let four = three.wrapping_add(step);
+        Rng { a: split_mix(one), b: split_mix(two), c: split_mix(three), d: split_mix(four) }
+    }
+
+    #[total]
+    pub fn next(&mut self) -> u64 {
+        let out = self.b.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let shifted = self.b << 17;
+        let c = self.c ^ self.a;
+        let d = self.d ^ self.b;
+        self.b = self.b ^ c;
+        self.a = self.a ^ d;
+        self.c = c ^ shifted;
+        self.d = d.rotate_left(45);
+        out
+    }
+
+    /// At least 0 and less than 1, in steps of 2^-53.
+    #[total]
+    pub fn unit(&mut self) -> f64 {
+        let bits = u64x1::splat(self.next() >> 11).cast::<f64>().to_array()[0];
+        mul_wide(bits, 1.1102230246251565e-16)
+    }
+}
+
+/// Draws one of some tokens by their weights at `temp`. None if there are none.
+#[total]
+fn draw(ranks: &[u64], most: f32, temp: f32, unit: f64) -> Option<usize> {
+    if ranks.is_empty() {
+        return None;
+    }
+    let target = mul_wide(unit, total_weight(ranks, most, temp));
+    let mut sum = 0.0f64;
+    let mut i = 0usize;
+    while i < ranks.len() {
+        sum = add_wide(sum, weight(logit_of(ranks[i]), most, temp));
+        if target < sum {
+            return Some(token_of(ranks[i]));
+        }
+        i += 1;
+    }
+    // Rounding can leave a little after the last one, which the likeliest then gets.
+    Some(token_of(ranks[0]))
+}
+
+/// The whole chain for one text.
+#[derive(Drop)]
+pub struct SamplerChain {
+    pub params: SamplerParams,
+    window: PenaltyWindow,
+    rng: Rng,
+}
+
+impl SamplerChain {
+    #[total]
+    pub fn new(params: SamplerParams, vocab_size: usize) -> SamplerChain
+        ensures { length result.window.counts ≡ vocab_size }
+    {
+        SamplerChain { params, window: PenaltyWindow::new(params.repeat_last_n, vocab_size), rng: Rng::new(params.seed) }
+    }
+
+    /// Counts a token of the prompt, or one that was sampled.
+    #[total]
+    pub fn accept(&mut self, token: u32) -> bool {
+        self.window.accept(token)
+    }
+
+    #[total]
+    pub fn window(&self) -> &PenaltyWindow {
+        &self.window
+    }
+
+    /// Whether any penalty has an effect.
+    #[total]
+    pub fn has_penalties(&self) -> bool {
+        let p = &self.params;
+        p.repeat_last_n > 0 && (p.repeat_penalty != 1.0 || p.frequency_penalty != 0.0 || p.presence_penalty != 0.0)
+    }
+
+    /// Chooses the next token and changes the logits on the way. The caller says which token it
+    /// keeps with `accept`.
+    #[total]
+    pub fn sample(&mut self, logits: &mut [f32]) -> usize
+        ensures inside { 0 < length logits.old → result < length logits.old }
+    {
+        if self.has_penalties() {
+            apply_penalties(logits, &self.window.counts, &self.params);
+        }
+        let best = argmax(logits);
+        let p = self.params;
+        if best >= logits.len() || !(p.temp > 0.0) || p.top_k == 1 {
+            return best;
+        }
+        let most = logits[best];
+        let mut ranks = candidates(logits);
+        keep_top_k(&mut ranks, p.top_k);
+        if p.top_p < 1.0 || p.min_p > 0.0 {
+            ranks.sort_unstable();
+            let kept = nucleus(&ranks, most, p.top_p, p.min_p);
+            ranks.truncate(kept);
+        }
+        let unit = self.rng.unit();
+        match draw(&ranks, most, p.temp, unit) {
+            Some(token) if token < logits.len() => token,
+            _ => best,
+        }
+    }
+}

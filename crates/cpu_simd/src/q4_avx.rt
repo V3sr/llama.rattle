@@ -1,0 +1,44 @@
+use core::simd::prelude::*;
+use core::simd::StdFloat;
+
+use crate::lanes::{bytes, half, pairs, signed, small_floats, sums_four};
+
+/// Adds one 18-byte block: a half-precision scale, then 32 nibbles, each with 8 added.
+#[inline(always)]
+#[total]
+fn block(row: &[u8], x: &[i8], d: &[f32], i: usize, lut: &[f32], acc: f32x8) -> f32x8
+    requires sizes { specs.row_sizes 18 (length row.now) (length x.now) (length d.now) (length lut.now) }
+    requires inside { i < length d.now }
+{
+    let packed = bytes(row, i * 18 + 2).cast::<i16>();
+    let eight = i16x16::splat(8);
+    let l = pairs((packed & i16x16::splat(15)) - eight, signed(x, i * 32));
+    let h = pairs((packed >> i16x16::splat(4)) - eight, signed(x, i * 32 + 16));
+    let scale = f32x8::splat(d[i]);
+    (small_floats(l + h) * scale).mul_add(f32x8::splat(half(row, i * 18, lut)), acc)
+}
+
+/// A Q4_0 row times Q8_0 activations: `x` has 32 bytes and `d` one scale for each block.
+#[inline(never)]
+#[total]
+pub fn dot_q4_0_q8_0_fast(row: &[u8], x: &[i8], d: &[f32], lut: &[f32]) -> f32
+    requires { specs.row_sizes 18 (length row.now) (length x.now) (length d.now) (length lut.now) }
+{
+    let n = d.len();
+    let zero = f32x8::splat(0.0);
+    let (mut a, mut b, mut c, mut e) = (zero, zero, zero, zero);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a = block(row, x, d, i, lut, a);
+        b = block(row, x, d, i + 1, lut, b);
+        c = block(row, x, d, i + 2, lut, c);
+        e = block(row, x, d, i + 3, lut, e);
+        i += 4;
+    }
+    while i < n {
+        a = block(row, x, d, i, lut, a);
+        i += 1;
+    }
+    let t = sums_four([a, b, c, e]);
+    t.reduce_sum()
+}

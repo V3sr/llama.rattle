@@ -1,0 +1,50 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+cc_library(
+    name = "cuda_driver",
+    linkopts = [
+        "-L/usr/lib/wsl/lib",
+        "-Wl,-rpath,/usr/lib/wsl/lib",
+        "-lcuda",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Binary consumers use the driver link settings above.
+rattle_library(
+    name = "cuda_ptx",
+    cc_deps = [":cuda_driver"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/format",
+        "//crates/state",
+        "//crates/spec_tree",
+    ],
+)
+
+# Manual hardware check. Building this target never executes it.
+rattle_binary(
+    name = "gpu_smoke",
+    srcs = ["smoke.rt"],
+    root = "smoke.rt",
+    axioms = ["cuda_ptx::driver::*"],
+    cc_deps = [":cuda_driver"],
+    foreign_stack = 4 << 20,
+    o3 = True,
+    deps = [
+        ":cuda_ptx",
+        "@rattle//library/std",
+    ],
+)
+
+# Host-only scheduler and container tests. No CUDA context is created.
+rattle_test(
+    name = "cuda_ptx_test",
+    size = "small",
+    crate = ":cuda_ptx",
+    axioms = ["cuda_ptx::driver::*"],
+    cc_deps = [":cuda_driver"],
+    foreign_stack = 4 << 20,
+)

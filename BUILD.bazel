@@ -1,0 +1,66 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("//crates/cpu_simd:processor.bzl", "PROCESSOR")
+
+exports_files(["LICENSE"])
+
+# A crate is named after its target, so these have underscores. The aliases have the names that users type.
+
+# No foreign code and no axioms: the build fails if the verifier can't prove the whole program.
+rattle_binary(
+    name = "llama_rattle_cpu",
+    srcs = ["//crates/cli:src/bin_cpu.rt"],
+    o3 = True,
+    root = "//crates/cli:src/bin_cpu.rt",
+    deps = [
+        "//crates/cli:cli_cpu",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "llama-rattle-cpu",
+    actual = ":llama_rattle_cpu",
+)
+
+# The same for processors with AVX-512 VNNI. It gives the same tokens, and its verdict holds only there.
+# scripts/llama-rattle picks between the two.
+rattle_binary(
+    name = "llama_rattle_cpu_v4",
+    srcs = ["//crates/cli:src/bin_cpu.rt"],
+    fallback = False,
+    o3 = True,
+    processor = PROCESSOR,
+    root = "//crates/cli:src/bin_cpu.rt",
+    deps = [
+        "//crates/cpu_simd/v4:cli_cpu",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "llama-rattle-cpu-v4",
+    actual = ":llama_rattle_cpu_v4",
+)
+
+# Calls CUDA's driver, so its verdict is conditional. bazel-bin/llama_rattle_gpu.verdict.axioms lists every assumption.
+rattle_binary(
+    name = "llama_rattle_gpu",
+    srcs = ["//crates/cli:src/bin_gpu.rt"],
+    axioms = [
+        "cuda_ptx::driver::*",
+        "moe_gpu_cuda::cuda_driver::*",
+    ],
+    cc_deps = ["//crates/cuda_ptx:cuda_driver"],
+    foreign_stack = 4 << 20,
+    o3 = True,
+    root = "//crates/cli:src/bin_gpu.rt",
+    deps = [
+        "//crates/cli:cli_gpu",
+        "@rattle//library/std",
+    ],
+)
+
+alias(
+    name = "llama-rattle-gpu",
+    actual = ":llama_rattle_gpu",
+)

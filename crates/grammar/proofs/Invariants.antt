@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.grammar.crate.given use
+    mask-apply_allowed_mask-given, mask-first_allowed-given, mask-mask_allowed_count-given
+from Rattle.grammar.specs use count_allowed, masked
+from RattleGenerated.Prelude use Some, length, take, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?
+
+-- The count is that of the tokens before i, which are at least as many.
+abbrev pub mask-mask_allowed_count {𝓁} : mask-mask_allowed_count-given {𝓁, _}
+mask-mask_allowed_count = record {
+    loop-i = λ now. (now.i ≤ length now.allowed.now) × (now.count ≤ now.i)
+        × (now.count ≡ count_allowed (take now.i now.allowed.now));
+    loop-i-measure = λ now. length now.allowed - now.i;
+}
+
+abbrev pub mask-first_allowed {𝓁} : mask-first_allowed-given {𝓁, _}
+mask-first_allowed = record {
+    loop-i = λ now. (now.i ≤ now.vocab_size)
+        × ((j : ℕ) → j < now.i → get_elem? now.allowed.now j ≢ Some true);
+    loop-i-measure = λ now. now.vocab_size - now.i;
+}
+
+-- Before i each token is settled, and from i on nothing has changed.
+abbrev pub mask-apply_allowed_mask {𝓁} : mask-apply_allowed_mask-given {𝓁, _}
+mask-apply_allowed_mask = record {
+    loop-i = λ now.
+        let first = now.args.logits.old in
+        let current = now.logits.old in
+        (now.i ≤ length current) × (length current ≡ length first)
+        × ((j : ℕ) → get_elem? now.allowed.now j ≡ Some true → get_elem? current j ≡ get_elem? first j)
+        × ((j : ℕ) → j < now.i → get_elem? now.allowed.now j ≢ Some true → get_elem? current j ≡ Some masked);
+    loop-i-measure = λ now. length now.logits - now.i;
+}

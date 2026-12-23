@@ -1,0 +1,37 @@
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub mod Code
+pub from Code use body as in_vnni
+pub mod SixCode
+pub from SixCode use body as six_in_vnni
+
+-- These say what `meet` and `meet_six` do. Here the same is said of factors that each row has once.
+pub from Rattle.meet.specs use IsMet, IsSixMet, at, cell, half, pair, part, quad, two
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIntegers.Integer use modulo, ℤ
+from std.List use List, [], ◌∷◌
+
+abbrev pub doubled : (ℤ → ℕ) → List ℤ → List ℕ
+doubled _ [] = []
+doubled f (n ∷ rest) = f n ∷ f n ∷ doubled f rest
+
+-- A number's 32 bits.
+abbrev pub word : ℤ → ℕ
+word n = modulo n (2 ^ 32)
+
+-- Each factor twice, as `meet` takes them.
+abbrev pub dup : List ℤ → List ℕ
+dup = doubled word
+
+-- What `meet_six`'s `signed` takes to these 32 bits. For a factor from -32768 to 32767, it is the
+-- factor's 16 bits. `proofs/Factors.antt` shows both.
+abbrev pub narrowed : ℕ → ℕ
+narrowed n = n % 32768 + 32768 * ((131072 - n / 32768) % 131072)
+
+abbrev pub half_word : ℤ → ℕ
+half_word n = narrowed (word n)
+
+-- Each factor twice, as `meet_six` takes them.
+abbrev pub dup_six : List ℤ → List ℕ
+dup_six = doubled half_word

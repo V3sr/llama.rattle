@@ -1,0 +1,3 @@
+-- Shared by cli_core, cli_cpu and cli_gpu, so it names no goal of any one of them.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

@@ -1,0 +1,707 @@
+#![dialect(Rust)]
+
+mod sampling {
+    #![dialect(Rust)]
+
+    use crate::penalties::{PenaltyWindow, Rng, SamplerChain, SamplerParams, apply_penalties, argmax};
+
+    fn off() -> SamplerParams {
+        SamplerParams {
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            min_p: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            temp: 1.0,
+            seed: 42,
+        }
+    }
+
+    /// The window and its counts against a plain list of every token so far.
+    #[test]
+    fn window_counts_the_last_tokens() {
+        for last_n in [0usize, 1, 2, 5, 64] {
+            let mut window = PenaltyWindow::new(last_n, 7);
+            let mut all: Vec<u32> = Vec::new();
+            for step in 0..200u32 {
+                let token = (step * step + step / 3) % 7;
+                assert_eq!(window.accept(token), last_n > 0);
+                all.push(token);
+                let last = &all[all.len().saturating_sub(last_n)..];
+                assert_eq!(window.len(), last.len());
+                for t in 0..7u32 {
+                    assert_eq!(window.count(t) as usize, last.iter().filter(|&&x| x == t).count());
+                }
+                assert!(last_n == 0 || window.cursor() < last_n);
+            }
+            assert!(!window.accept(7));
+            window.reset();
+            assert_eq!((window.len(), window.count(1)), (0, 0));
+        }
+    }
+
+    /// By hand: a positive logit is divided, one that isn't is multiplied, and then
+    /// `count * frequency + presence` comes off.
+    #[test]
+    fn penalties_follow_the_formula() {
+        let params = SamplerParams { repeat_penalty: 2.0, frequency_penalty: 0.5, presence_penalty: 0.25, ..off() };
+        let mut logits = [4.0f32, -4.0, 3.0, 0.0, 1.0];
+        apply_penalties(&mut logits, &[1, 2, 0, 3], &params);
+        assert_eq!(logits, [1.25, -9.25, 3.0, -1.75, 1.0]);
+    }
+
+    /// The generator's published outputs for this seed, so a seed keeps its meaning.
+    #[test]
+    fn random_numbers_are_the_known_ones() {
+        let mut rng = Rng::new(42);
+        assert_eq!(rng.next(), 1546998764402558742);
+        assert_eq!(rng.next(), 6990951692964543102);
+        for _ in 0..1000 {
+            let unit = rng.unit();
+            assert!((0.0..1.0).contains(&unit));
+        }
+    }
+
+    /// The probabilities that llama.cpp's chain ends with, by the plainest code there is.
+    fn reference(logits: &[f32], p: &SamplerParams) -> Vec<f64> {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        if p.top_k > 0 {
+            order.truncate(p.top_k);
+        }
+        let softmax = |order: &[usize], temp: f64| -> Vec<f64> {
+            let most = logits[order[0]] as f64;
+            let weights: Vec<f64> = order.iter().map(|&i| ((logits[i] as f64 - most) / temp).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            weights.iter().map(|w| w / total).collect()
+        };
+        if p.top_p < 1.0 {
+            let mut sum = 0.0;
+            let mut kept = order.len();
+            for (i, chance) in softmax(&order, 1.0).iter().enumerate() {
+                sum += chance;
+                if sum >= p.top_p as f64 {
+                    kept = i + 1;
+                    break;
+                }
+            }
+            order.truncate(kept);
+        }
+        if p.min_p > 0.0 {
+            let chances = softmax(&order, 1.0);
+            let kept = chances.iter().filter(|&&chance| chance >= chances[0] * p.min_p as f64).count();
+            order.truncate(kept);
+        }
+        let mut result = vec![0.0; logits.len()];
+        for (i, chance) in order.iter().zip(softmax(&order, p.temp as f64)) {
+            result[*i] = chance;
+        }
+        result
+    }
+
+    /// Never a token that the reference rules out, and every other one about as often as it says.
+    #[test]
+    fn chain_draws_with_the_reference_probabilities() {
+        let settings = [
+            off(),
+            SamplerParams { top_k: 3, ..off() },
+            SamplerParams { top_p: 0.7, ..off() },
+            SamplerParams { min_p: 0.2, ..off() },
+            SamplerParams { temp: 0.5, ..off() },
+            SamplerParams { top_k: 9, top_p: 0.8, min_p: 0.1, temp: 1.7, ..off() },
+            SamplerParams { top_k: 40, ..SamplerParams::new() },
+        ];
+        let mut noise = Rng::new(7);
+        for params in settings {
+            let logits: Vec<f32> = (0..12).map(|_| (noise.unit() * 5.0 - 2.0) as f32).collect();
+            let expected = reference(&logits, &params);
+            let mut chain = SamplerChain::new(params, 12);
+            let draws = 20000;
+            let mut seen = [0usize; 12];
+            for _ in 0..draws {
+                seen[chain.sample(&mut logits.clone())] += 1;
+            }
+            for i in 0..12 {
+                let share = seen[i] as f64 / draws as f64;
+                assert!((expected[i] > 0.0) == (seen[i] > 0) || expected[i] < 1e-3, "{params:?} {i}");
+                // Five standard deviations of the largest one.
+                assert!((share - expected[i]).abs() < 0.018, "{params:?} {i}: {share} {}", expected[i]);
+            }
+        }
+    }
+
+    /// A penalized token loses its lead, and gets it back once it leaves the window.
+    #[test]
+    fn chain_penalizes_what_it_accepts() {
+        let params = SamplerParams { repeat_penalty: 2.0, repeat_last_n: 2, temp: 0.0, ..off() };
+        let mut chain = SamplerChain::new(params, 3);
+        let mut replies = Vec::new();
+        for _ in 0..6 {
+            let token = chain.sample(&mut [3.0, 2.0, 1.9]);
+            assert!(chain.accept(token as u32));
+            replies.push(token);
+        }
+        assert_eq!(replies, [0, 1, 2, 0, 1, 2]);
+        assert!(!chain.accept(3));
+    }
+
+    /// Logits that a broken model could give still end in a token that exists.
+    #[test]
+    fn chain_survives_bad_logits() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for temp in [0.0, 0.8, nan] {
+            let mut chain = SamplerChain::new(SamplerParams { temp, ..SamplerParams::new() }, 3);
+            for logits in [[nan, nan, nan], [-inf, -inf, -inf], [inf, inf, 0.0], [nan, 1.0, -inf]] {
+                assert!(chain.sample(&mut logits.clone()) < 3);
+            }
+            assert_eq!(chain.sample(&mut [nan, 1.0, -inf]), 1);
+            assert_eq!(chain.sample(&mut []), 0);
+        }
+        assert_eq!(argmax(&[1.0, 5.0, 5.0]), 1);
+    }
+
+    #[test]
+    fn same_seed_same_tokens() {
+        let run = |seed: u64| -> Vec<usize> {
+            let mut chain = SamplerChain::new(SamplerParams { seed, ..off() }, 50);
+            (0..40).map(|_| chain.sample(&mut vec![0.0f32; 50])).collect()
+        };
+        assert_eq!(run(5), run(5));
+        assert_ne!(run(5), run(6));
+    }
+}
+
+mod slot_states {
+    #![dialect(Rust)]
+
+    use crate::slots::{SlotError, SlotManager, SlotState, next_turn};
+
+    /// A task's whole way through a slot, and each step that is refused on it.
+    #[test]
+    fn slot_goes_through_a_task() {
+        let mut slots = SlotManager::new(2, 10);
+        assert_eq!((slots.len(), slots.idle_count()), (2, 2));
+        assert_eq!(slots.begin(1, 0, 0, None), Err(SlotError::TooLong));
+        assert_eq!(slots.begin(1, 10, 0, None), Err(SlotError::TooLong));
+
+        assert_eq!(slots.begin(7, 6, 2, Some(3)), Ok(0));
+        assert_eq!(slots.decoded(0), Err(SlotError::WrongState));
+        assert_eq!(slots.prefilled(0, 3), Ok(3));
+        assert_eq!(slots.get(0).unwrap().state(), SlotState::Prefilling);
+        assert_eq!(slots.prefilled(0, 100), Ok(1));
+        let slot = slots.get(0).unwrap();
+        assert_eq!((slot.state(), slot.used(), slot.processed_tokens()), (SlotState::Decoding, 6, 4));
+        assert_eq!(slots.prefilled(0, 1), Err(SlotError::WrongState));
+
+        for n in 1..=3 {
+            assert_eq!(slots.get(0).unwrap().remaining(), Some(4 - n));
+            assert_eq!(slots.decoded(0), Ok(n));
+        }
+        assert_eq!(slots.decoded(0), Err(SlotError::Full));
+        assert!(slots.release(0));
+        assert_eq!((slots.idle_count(), slots.get(0).unwrap().task()), (2, Some(7)));
+        assert!(!slots.release(2) && slots.get(2).is_none());
+        assert_eq!(slots.prefilled(2, 1), Err(SlotError::WrongState));
+    }
+
+    /// Everyone who waits has a turn before anyone has two.
+    #[test]
+    fn turns_go_round() {
+        assert_eq!((next_turn(&[], 0), next_turn(&[false; 3], 1)), (None, None));
+        for (last, next) in [(0, 2), (1, 2), (2, 3), (3, 0), (9, 0)] {
+            assert_eq!(next_turn(&[true, false, true, true], last), Some(next));
+        }
+        assert_eq!(next_turn(&[false, true], 1), Some(1));
+    }
+
+    /// Without a limit, the context is one.
+    #[test]
+    fn context_ends_a_task() {
+        let mut slots = SlotManager::new(1, 5);
+        assert_eq!(slots.begin(1, 3, 9, None), Ok(0));
+        // One token of a cached prompt is processed again.
+        assert_eq!(slots.prefilled(0, 9), Ok(1));
+        assert_eq!((slots.decoded(0), slots.decoded(0)), (Ok(1), Ok(2)));
+        assert_eq!(slots.decoded(0), Err(SlotError::Full));
+        assert_eq!(slots.get(0).unwrap().used(), 5);
+    }
+
+    #[test]
+    fn tasks_get_their_own_slots() {
+        let mut slots = SlotManager::new(3, 100);
+        for id in 0..3 {
+            assert_eq!(slots.begin(id as u64, 5, 0, None), Ok(id));
+        }
+        assert_eq!(slots.begin(3, 5, 0, None), Err(SlotError::Busy));
+        slots.release(1);
+        assert_eq!(slots.first_idle(), Some(1));
+        assert_eq!(slots.begin(4, 5, 0, None), Ok(1));
+        assert_eq!(SlotManager::new(0, 100).begin(1, 5, 0, None), Err(SlotError::Busy));
+    }
+}
+
+mod endpoint_json {
+    #![dialect(Rust)]
+
+    use grammar::json::Json;
+    use grammar::tool_call::ToolChoice;
+
+    use crate::endpoints::*;
+    use crate::penalties::SamplerParams;
+    use crate::slots::SlotManager;
+
+    /// A token for each byte, and 256 starts a text.
+    struct Bytes;
+
+    impl Tokenizer for Bytes {
+        fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
+            let mut tokens = Vec::new();
+            if add_special {
+                tokens.push(256);
+            }
+            let text = if parse_special { text.replace("<s>", "\u{1}") } else { String::from(text) };
+            tokens.extend(text.bytes().map(|byte| if byte == 1 { 256 } else { byte as u32 }));
+            tokens
+        }
+
+        fn piece(&self, token: u32) -> Option<Vec<u8>> {
+            match token {
+                0..=255 => Some(vec![token as u8]),
+                256 => Some(Vec::from("<s>")),
+                _ => None,
+            }
+        }
+    }
+
+    fn info() -> ServerInfo {
+        ServerInfo {
+            is_loaded: true,
+            model_alias: String::from("tiny"),
+            model_ftype: String::from("Q8_0"),
+            model_path: String::from("tiny.gguf"),
+            chat_template: String::from("{{ messages }}"),
+            supports_tools: true,
+            bos_token: String::from("<s>"),
+            eos_token: String::from("</s>"),
+            build_info: String::from("b1"),
+            has_slots: true,
+            defaults: SamplerParams::new(),
+        }
+    }
+
+    fn ask(method: &str, target: &str, body: &str) -> (u16, String) {
+        let reply = answer(method, target, body, &info(), &SlotManager::new(2, 64), &[None, None], &Bytes).unwrap();
+        (reply.status, reply.body.compact())
+    }
+
+    #[test]
+    fn tokenize_reads_every_form() {
+        let cases = [
+            (r#"{"content":"hi"}"#, r#"{"tokens":[104,105]}"#),
+            (r#"{"content":"hi","add_special":true}"#, r#"{"tokens":[256,104,105]}"#),
+            (r#"{"content":"<s>"}"#, r#"{"tokens":[256]}"#),
+            (r#"{"content":"<s>","parse_special":false}"#, r#"{"tokens":[60,115,62]}"#),
+            (r#"{"content":["a",7,"b"],"add_special":true}"#, r#"{"tokens":[256,97,7,98]}"#),
+            (r#"{"content":[7,"b"],"add_special":true}"#, r#"{"tokens":[7,98]}"#),
+            (
+                r#"{"content":"a\u00e9","with_pieces":true}"#,
+                r#"{"tokens":[{"id":97,"piece":"a"},{"id":195,"piece":[195]},{"id":169,"piece":[169]}]}"#,
+            ),
+            ("{}", r#"{"tokens":[]}"#),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(ask("POST", "/tokenize", body), (200, String::from(expected)), "{body}");
+        }
+        for body in ["", "[]", r#"{"content":5}"#, r#"{"content":[1.5]}"#, r#"{"content":"a","add_special":1}"#] {
+            assert_eq!(ask("POST", "/tokenize", body).0, 400, "{body}");
+        }
+    }
+
+    /// Characters that are split between tokens come back whole.
+    #[test]
+    fn detokenize_joins_pieces() {
+        assert_eq!(ask("POST", "/detokenize", r#"{"tokens":[97,195,169]}"#), (200, String::from(r#"{"content":"aé"}"#)));
+        assert_eq!(ask("POST", "/detokenize", "{}"), (200, String::from(r#"{"content":""}"#)));
+        for body in [r#"{"tokens":[257]}"#, r#"{"tokens":[-1]}"#, r#"{"tokens":"a"}"#] {
+            assert_eq!(ask("POST", "/detokenize", body).0, 400, "{body}");
+        }
+    }
+
+    #[test]
+    fn health_and_errors_have_the_schema() {
+        assert_eq!(ask("GET", "/health", ""), (200, String::from(r#"{"status":"ok"}"#)));
+        let manager = SlotManager::new(1, 64);
+        let loading = ServerInfo { is_loaded: false, ..info() };
+        for (method, path) in [("GET", "/health"), ("GET", "/slots"), ("GET", "/props"), ("POST", "/tokenize")] {
+            let reply = answer(method, path, "", &loading, &manager, &[], &Bytes).unwrap();
+            let expected = r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#;
+            assert_eq!((reply.status, reply.body.compact().as_str()), (503, expected));
+        }
+        let hidden = ServerInfo { has_slots: false, ..info() };
+        assert_eq!(answer("GET", "/slots", "", &hidden, &manager, &[], &Bytes).unwrap().status, 501);
+        assert!(answer("POST", "/slots", "", &info(), &manager, &[], &Bytes).is_none());
+        assert!(answer("GET", "/nothing", "", &info(), &manager, &[], &Bytes).is_none());
+    }
+
+    fn names(json: &Json) -> Vec<&str> {
+        json.as_object().unwrap().iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    #[test]
+    fn slots_show_their_tasks() {
+        let mut manager = SlotManager::new(2, 64);
+        manager.begin(9, 10, 4, Some(5)).unwrap();
+        manager.prefilled(0, 6).unwrap();
+        manager.decoded(0).unwrap();
+        let settings = TaskSettings { max_tokens: Some(5), ..TaskSettings::new(SamplerParams::new()) };
+        let tasks = [Some(settings), None];
+        let list = slots(&manager, &tasks);
+        let list = list.as_list().unwrap();
+        assert_eq!(list[1].compact(), r#"{"id":1,"n_ctx":64,"speculative":false,"is_processing":false}"#);
+
+        let text = list[0].compact();
+        let start = r#"{"id":0,"n_ctx":64,"speculative":false,"is_processing":true,"id_task":9,"n_prompt_tokens":11,"n_prompt_tokens_processed":6,"n_prompt_tokens_cache":4,"params":{"seed":42,"temperature":0.800000011920929,"dynatemp_range":0.0,"dynatemp_exponent":1.0,"top_k":40,"top_p":0.949999988079071,"min_p":0.05000000074505806,"#;
+        assert!(text.starts_with(start), "{text}");
+        let end = r#""next_token":[{"has_next_token":true,"has_new_line":false,"n_remain":4,"n_decoded":1}]}"#;
+        assert!(text.ends_with(end), "{text}");
+        assert_eq!(list[0].get("params").unwrap().get("n_predict").unwrap().compact(), "5");
+
+        let busy = |target: &str| answer("GET", target, "", &info(), &manager, &tasks, &Bytes).unwrap().status;
+        assert_eq!(busy("/slots?fail_on_no_slot=1"), 200);
+        manager.begin(10, 3, 0, None).unwrap();
+        let busy = |target: &str| answer("GET", target, "", &info(), &manager, &tasks, &Bytes).unwrap().status;
+        assert_eq!((busy("/slots?fail_on_no_slot=1"), busy("/slots")), (503, 200));
+    }
+
+    #[test]
+    fn props_have_every_member() {
+        let props = props(&info(), &SlotManager::new(2, 64));
+        assert_eq!(
+            names(&props),
+            [
+                "default_generation_settings", "total_slots", "model_alias", "model_ftype", "model_path", "modalities",
+                "media_marker", "endpoint_slots", "endpoint_props", "endpoint_metrics", "ui", "ui_settings",
+                "chat_template", "chat_template_caps", "bos_token", "eos_token", "build_info", "is_sleeping",
+                "cors_proxy_enabled",
+            ]
+        );
+        assert_eq!(props.get("total_slots").unwrap().compact(), "2");
+        let settings = props.get("default_generation_settings").unwrap();
+        assert_eq!(settings.get("n_ctx").unwrap().compact(), "64");
+        assert_eq!(
+            names(settings.get("params").unwrap()),
+            [
+                "seed", "temperature", "dynatemp_range", "dynatemp_exponent", "top_k", "top_p", "min_p", "top_n_sigma",
+                "xtc_probability", "xtc_threshold", "typical_p", "repeat_last_n", "repeat_penalty", "presence_penalty",
+                "frequency_penalty", "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n",
+                "mirostat", "mirostat_tau", "mirostat_eta", "adaptive_target", "adaptive_decay", "max_tokens",
+                "n_predict", "n_keep", "n_discard", "ignore_eos", "stream", "n_probs", "min_keep", "chat_format",
+                "reasoning_format", "reasoning_in_content", "generation_prompt", "samplers", "speculative.types",
+                "timings_per_token", "post_sampling_probs", "backend_sampling", "lora",
+            ]
+        );
+    }
+
+    const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"add","parameters":{"type":"object"}}}]"#;
+
+    fn parse(members: &str) -> Result<ChatRequest, ApiError> {
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{members}}}"#);
+        ChatRequest::parse(&body, &SamplerParams::new(), 64)
+    }
+
+    #[test]
+    fn chat_request_reads_its_members() {
+        let plain = parse("").unwrap();
+        assert_eq!(plain.sampler, SamplerParams::new());
+        assert!(!plain.stream && !plain.include_usage && plain.splits_reasoning && plain.max_tokens.is_none());
+
+        let all = parse(&format!(
+            r#","model":"m","stream":true,"stream_options":{{"include_usage":true}},"max_tokens":9,"stop":"x","seed":3,"temperature":0,"top_k":-1,"top_p":0.5,"min_p":0.25,"repeat_penalty":1.5,"repeat_last_n":-1,"frequency_penalty":0.5,"presence_penalty":-0.5,"timings_per_token":true,"reasoning_format":"none","response_format":{{"type":"json_object"}},"tool_choice":{{"type":"function","function":{{"name":"add"}}}},{TOOLS}"#
+        ))
+        .unwrap();
+        let sampler = SamplerParams {
+            repeat_penalty: 1.5,
+            repeat_last_n: 64,
+            frequency_penalty: 0.5,
+            presence_penalty: -0.5,
+            min_p: 0.25,
+            top_k: 0,
+            top_p: 0.5,
+            temp: 0.0,
+            seed: 3,
+        };
+        assert_eq!(all.sampler, sampler);
+        assert!(all.stream && all.include_usage && all.timings_per_token && !all.splits_reasoning);
+        assert!(all.grammar.is_some());
+        assert_eq!((all.model.as_deref(), all.max_tokens, all.stop.len()), (Some("m"), Some(9), 1));
+        assert_eq!(all.tool_choice, ToolChoice::Function(String::from("add")));
+        assert_eq!(parse(r#","max_tokens":-1,"seed":-1"#).unwrap().max_tokens, None);
+        assert!(parse(&format!(r#","tool_choice":"none",{TOOLS}"#)).unwrap().tools.is_empty());
+    }
+
+    #[test]
+    fn chat_messages_keep_calls_and_parts() {
+        let body = r#"{"messages":[
+            {"role":"developer","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"add","arguments":"{\"x\":1}"}}]},
+            {"role":"tool","tool_call_id":"c1","content":"2"}]}"#;
+        let messages = ChatRequest::parse(body, &SamplerParams::new(), 64).unwrap().messages;
+        assert_eq!((messages[0].role.as_str(), messages[0].content.as_str()), ("system", "a\nb"));
+        assert_eq!(messages[1].tool_calls[0].arguments_json, r#"{"x":1}"#);
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn bad_chat_requests_are_refused() {
+        let cases = [
+            r#","n":2"#,
+            r#","temperature":"hot""#,
+            r#","temperature":1e999"#,
+            r#","top_k":1.5"#,
+            r#","repeat_last_n":-2"#,
+            r#","repeat_penalty":0"#,
+            r#","seed":-5"#,
+            r#","stream":"yes""#,
+            r#","stop":[1]"#,
+            r#","tool_choice":"required""#,
+            r#","tool_choice":{"type":"function","function":{"name":"gone"}}"#,
+            r#","tools":5"#,
+            r#","response_format":{"type":"poem"}"#,
+        ];
+        for members in cases {
+            match parse(members) {
+                Err(error) => assert_eq!(error.status(), 400, "{members}"),
+                Ok(_) => panic!("accepted {members}"),
+            }
+        }
+        for body in [
+            r#"{"messages":[]}"#,
+            r#"{"messages":[{"content":"a"}]}"#,
+            r#"{"messages":[{"role":"cat","content":"a"}]}"#,
+            r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#,
+        ] {
+            assert!(ChatRequest::parse(body, &SamplerParams::new(), 64).is_err(), "{body}");
+        }
+    }
+
+    fn meta() -> ReplyMeta {
+        ReplyMeta { id: String::from("chatcmpl-1"), model: String::from("m"), created: 5, build_info: String::from("b1") }
+    }
+
+    const USAGE: Usage = Usage { prompt_tokens: 10, completion_tokens: 4, cached_tokens: 6 };
+    const TIMINGS: Timings = Timings { cache_n: 6, prompt_n: 4, prompt_ms: 8.0, predicted_n: 4, predicted_ms: 100.0 };
+    const TIMINGS_JSON: &str = r#"{"cache_n":6,"prompt_n":4,"prompt_ms":8.0,"prompt_per_token_ms":2.0,"prompt_per_second":500.0,"predicted_n":4,"predicted_ms":100.0,"predicted_per_token_ms":25.0,"predicted_per_second":40.0}"#;
+    const USAGE_JSON: &str = r#"{"completion_tokens":4,"prompt_tokens":10,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":6}}"#;
+
+    /// One byte at a time, which splits the tags and a character.
+    #[test]
+    fn stream_has_the_exact_chunks() {
+        let mut reply = ChatReply::new(&parse("").unwrap(), meta(), false, 1);
+        let mut chunks = Vec::new();
+        for byte in "<think>a</think>é".bytes() {
+            chunks.extend(reply.push(&[byte]));
+        }
+        chunks.extend(reply.finish());
+        let chunk = |choice: &str, more: &str| {
+            format!(
+                r#"{{"choices":[{choice}],"created":5,"id":"chatcmpl-1","model":"m","system_fingerprint":"b1","object":"chat.completion.chunk"{more}}}"#
+            )
+        };
+        let delta = |delta: &str| chunk(&format!(r#"{{"finish_reason":null,"index":0,"delta":{delta}}}"#), "");
+        let texts: Vec<String> = chunks.iter().map(|chunk| chunk.compact()).collect();
+        assert_eq!(
+            texts,
+            [
+                delta(r#"{"role":"assistant","content":null}"#),
+                delta(r#"{"reasoning_content":"a"}"#),
+                delta(r#"{"content":"é"}"#),
+            ]
+        );
+
+        let stop = r#"{"finish_reason":"stop","index":0,"delta":{}}"#;
+        let last: Vec<String> =
+            reply.last_chunks(Stop::Done, Some(&USAGE), Some(&TIMINGS)).iter().map(|chunk| chunk.compact()).collect();
+        let usage = chunk("", &format!(r#","usage":{USAGE_JSON},"timings":{TIMINGS_JSON}"#));
+        assert_eq!(last, [chunk(stop, ""), usage]);
+        let alone = reply.last_chunks(Stop::Length, None, Some(&TIMINGS));
+        assert_eq!(alone.len(), 1);
+        assert!(alone[0].compact().contains(r#""finish_reason":"length""#));
+        assert!(alone[0].get("timings").is_some());
+        assert_eq!(event(&Json::object(vec![("a", Json::Null)])), "data: {\"a\":null}\n\n");
+    }
+
+    #[test]
+    fn completion_has_the_exact_members() {
+        let mut reply = ChatReply::new(&parse("").unwrap(), meta(), true, 1);
+        reply.push(b"why</think>");
+        reply.push(b"because");
+        reply.finish();
+        assert_eq!(
+            reply.completion(Stop::Done, &USAGE, Some(&TIMINGS)).compact(),
+            format!(
+                r#"{{"choices":[{{"finish_reason":"stop","index":0,"message":{{"role":"assistant","content":"because","reasoning_content":"why"}}}}],"created":5,"model":"m","system_fingerprint":"b1","object":"chat.completion","usage":{USAGE_JSON},"id":"chatcmpl-1","timings":{TIMINGS_JSON}}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn tool_calls_leave_the_content() {
+        let mut reply = ChatReply::new(&parse(&format!(",{TOOLS}")).unwrap(), meta(), false, 1);
+        let mut deltas = Vec::new();
+        for byte in "Sure.<tool_call>\n{\"name\":\"add\",\"arguments\":{\"x\":1}}\n</tool_call>".bytes() {
+            deltas.extend(reply.push(&[byte]));
+        }
+        deltas.extend(reply.finish());
+        assert_eq!((reply.content.trim(), reply.tool_calls.len()), ("Sure.", 1));
+        assert_eq!((reply.tool_calls[0].name.as_str(), reply.tool_calls[0].arguments_json.as_str()), ("add", r#"{"x":1}"#));
+        assert_eq!(deltas.iter().filter(|chunk| chunk.compact().contains(r#""tool_calls":[{"index":0"#)).count(), 1);
+        let whole = reply.completion(Stop::Done, &USAGE, None).compact();
+        assert!(whole.contains(r#""finish_reason":"tool_calls""#) && whole.contains(r#""arguments":"{\"x\":1}""#), "{whole}");
+        assert!(reply.completion(Stop::Length, &USAGE, None).compact().contains(r#""finish_reason":"length""#));
+    }
+
+    /// With `reasoning_format` none the tags stay, and bytes that are no text are replaced.
+    #[test]
+    fn plain_replies_keep_the_tags() {
+        let mut reply = ChatReply::new(&parse(r#","reasoning_format":"none""#).unwrap(), meta(), false, 1);
+        reply.push(b"<think>a</think>\xffb\xc3");
+        reply.finish();
+        assert_eq!((reply.content.as_str(), reply.reasoning_content.as_str()), ("<think>a</think>\u{FFFD}b\u{FFFD}", ""));
+        // No time has passed, so there is no speed.
+        let none = Timings { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
+        assert_eq!(none.to_json().get("prompt_per_second"), Some(&Json::Null));
+    }
+}
+
+mod terminal {
+    #![dialect(Rust)]
+
+    use std::io::{self, Write};
+
+    use crate::endpoints::Timings;
+    use crate::penalties::SamplerParams;
+    use crate::repl::{Engine, Repl, ReplOptions, Role, Turn};
+
+    /// Answers with what it was asked, and keeps every request.
+    struct Echo {
+        asked: Vec<(Vec<Turn>, f32)>,
+        tokens: usize,
+    }
+
+    impl Engine for Echo {
+        fn reply(
+            &mut self,
+            turns: &[Turn],
+            sampler: &SamplerParams,
+            on_token: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Timings, String> {
+            self.asked.push((turns.to_vec(), sampler.temp));
+            let last = &turns[turns.len() - 1].content;
+            if last == "fail" {
+                on_token(b"half");
+                return Err(String::from("out of memory"));
+            }
+            for byte in format!("<think>hm</think>re: {last}").bytes() {
+                self.tokens += 1;
+                if !on_token(&[byte]) {
+                    break;
+                }
+            }
+            Ok(Timings { cache_n: 1, prompt_n: 2, prompt_ms: 4.0, predicted_n: 3, predicted_ms: 100.0 })
+        }
+    }
+
+    fn chat(input: &str) -> (Repl, Echo, String) {
+        let options = ReplOptions { system: None, sampler: SamplerParams::new(), shows_timings: true };
+        let mut repl = Repl::new(options);
+        let mut engine = Echo { asked: Vec::new(), tokens: 0 };
+        let mut output = Vec::new();
+        repl.run(&mut engine, &mut input.as_bytes(), &mut output).unwrap();
+        (repl, engine, String::from_utf8(output).unwrap())
+    }
+
+    fn turn(role: Role, content: &str) -> Turn {
+        Turn { role, content: String::from(content) }
+    }
+
+    #[test]
+    fn chat_remembers_turns_without_reasoning() {
+        let (repl, engine, output) = chat("one\r\n\n  \ntwo\n");
+        assert_eq!(engine.asked.len(), 2);
+        let expected = [turn(Role::User, "one"), turn(Role::Assistant, "re: one"), turn(Role::User, "two")];
+        assert_eq!(engine.asked[1].0, expected);
+        assert_eq!(repl.turns().len(), 4);
+        assert!(output.contains("> <think>hm</think>re: one\n[ Prompt: 500.0 t/s | Generation: 30.0 t/s ]\n"), "{output}");
+        // The end of the input leaves the shell a fresh line.
+        assert!(output.ends_with("> \n"), "{output}");
+    }
+
+    #[test]
+    fn backslash_continues_a_message() {
+        let (_, engine, _) = chat("a\\\nb\\\nc\nd\\\n");
+        assert_eq!(engine.asked[0].0, [turn(Role::User, "a\nb\nc")]);
+        // The input ended in the middle of this one.
+        assert_eq!(engine.asked[1].0[2], turn(Role::User, "d\n"));
+    }
+
+    #[test]
+    fn commands_change_the_chat() {
+        let (repl, engine, output) = chat("/system Be brief.\n/temp 0.25\nhi\n/stats\n/reset\nyo\n/exit\nnever\n");
+        assert_eq!(engine.asked.len(), 2);
+        assert_eq!(engine.asked[0], (vec![turn(Role::System, "Be brief."), turn(Role::User, "hi")], 0.25));
+        // A reset keeps the system prompt.
+        assert_eq!(engine.asked[1].0, [turn(Role::System, "Be brief."), turn(Role::User, "yo")]);
+        assert_eq!(repl.turns().len(), 2);
+        assert!(output.contains("Last reply: 3 + 3 tokens [ Prompt: 500.0 t/s"), "{output}");
+    }
+
+    #[test]
+    fn wrong_commands_change_nothing() {
+        let (repl, engine, output) = chat("/temp hot\n/temp -1\n/temp NaN\n/temp\n/system\n/stats\n/dance\n/help\n");
+        assert!(engine.asked.is_empty());
+        assert_eq!(repl.options().sampler.temp, 0.8);
+        assert_eq!(output.matches("must be a number").count(), 3);
+        for text in ["\n> 0.8\n", "no system prompt", "no replies yet", "no command /dance", "/system <prompt>"] {
+            assert!(output.contains(text), "{text}: {output}");
+        }
+    }
+
+    #[test]
+    fn failed_replies_are_forgotten() {
+        let (repl, engine, output) = chat("fail\nok\n");
+        assert_eq!(engine.asked[1].0, [turn(Role::User, "ok")]);
+        assert_eq!(repl.turns().len(), 2);
+        assert!(output.contains("half\nerror: out of memory\n"), "{output}");
+    }
+
+    /// Takes some bytes, then fails as a closed pipe does.
+    struct Closed {
+        left: usize,
+    }
+
+    impl Write for Closed {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.left < bytes.len() {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            self.left -= bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The model stops at the first token that can't be written.
+    #[test]
+    fn closed_output_stops_the_model() {
+        let options = ReplOptions { system: None, sampler: SamplerParams::new(), shows_timings: false };
+        let mut engine = Echo { asked: Vec::new(), tokens: 0 };
+        let result = Repl::new(options).run(&mut engine, &mut "hello\n".as_bytes(), &mut Closed { left: 50 });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(engine.tokens < 10, "{}", engine.tokens);
+    }
+}

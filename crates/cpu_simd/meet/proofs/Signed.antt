@@ -1,0 +1,105 @@
+-- What the byte products of numbers from -32 to 31 give, lane by lane. A negative number stands for
+-- itself plus a power of two.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Operands use sign_extended
+from RattleAssembly.Proofs.Lanes use lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use Size, bits, joined, lane, size16, size32, size8
+use RattleAssembly.Vector as V
+from native.Nat use mod-eq_of_lt, mul-le-mul, mul_comm
+from std.Bool use true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.meet.specs use signed
+from Rattle.meet.crate.proofs.Bytes use on_lanes, sum-lane
+
+-- A weight less 32, in 32 bits.
+abbrev pub less : ℕ → ℕ
+less w = (w + 4294967264) % 2 ^ 32
+
+pub narrowed : (w : ℕ) → w ≤ 63 → sign_extended size8 size32 ((w + 224) % 256) ≡ less w
+narrowed w small = grind
+
+pub product : (w x : ℕ) → w ≤ 63 → w * x ≤ 63 * x
+product w x small = mul-le-mul {n₂ = 63} {m₂ = x} small omega
+
+moved : (w e x : ℕ) → e + 32 ≡ w + 2 ^ 32 → x * e + 32 * x ≡ w * x + 2 ^ 32 * x
+moved w e x same = grind
+
+moved' : (w e x : ℕ) → e + 32 ≡ w → x * e + 32 * x ≡ w * x
+moved' w e x same = grind
+
+pub signed-product : (w x : ℕ)
+    → w ≤ 63
+    → x < 256
+    → x * less w % 2 ^ 32 ≡ (w * x + 2 ^ 32 - 32 * x) % 2 ^ 32
+signed-product w x small is_byte =
+    let small' : 32 * x ≤ 8160 = omega in
+    let limit = product w x small in
+    let up : w < 32 → x * less w + 32 * x ≡ w * x + 2 ^ 32 * x = λ low. moved w (less w) x omega in
+    let down : 32 ≤ w → x * less w + 32 * x ≡ w * x = λ high. moved' w (less w) x omega in
+    grind
+
+-- The sum of two such products, as 16 bits have it. `n` is what they'd be without the 32, and `x`
+-- the sum of what they'd multiply it by.
+clamped : (n x : ℕ)
+    → n ≤ 63 * x
+    → x ≤ 510
+    → V.nearest true size16 ((n + 2 ^ 32 - 32 * x) % 2 ^ 32) % 2 ^ 16
+      ≡ (n + 2 ^ 16 - 32 * x) % 2 ^ 16
+clamped n x small few = grind
+
+pub widened : (n x : ℕ)
+    → n ≤ 63 * x
+    → x ≤ 1020
+    → sign_extended size16 size32 ((n + 2 ^ 16 - 32 * x) % 2 ^ 16) ≡ (n + 2 ^ 32 - 32 * x) % 2 ^ 32
+widened n x small few = grind
+
+pub same-signed : (n : ℕ) → n < 2 ^ 16 → sign_extended size16 size32 n ≡ signed n
+same-signed n small = grind
+
+-- `b`'s bytes are weights less 32.
+pub products-lane : (a b m : ℕ) (w : ℕ → ℕ)
+    → m < 16
+    → ((j : ℕ) → j < 32 → (lane size8 j b ≡ (w j + 224) % 256) × w j ≤ 63)
+    → lane size16 m (on_lanes V.byte_products size16 16 a b)
+      ≡ (w (2 * m) * lane size8 (2 * m) a + w (2 * m + 1) * lane size8 (2 * m + 1) a + 2 ^ 16
+          - 32 * (lane size8 (2 * m) a + lane size8 (2 * m + 1) a))
+        % 2 ^ 16
+products-lane a b m w is_in small =
+    let even : 2 * m + 0 ≡ 2 * m = omega in
+    let p = lane size8 (2 * m) a in
+    let p' = lane size8 (2 * m + 1) a in
+    let q = w (2 * m) in
+    let q' = w (2 * m + 1) in
+    let is_byte : p < 256 = lane-lt size8 (2 * m) a in
+    let is_byte' : p' < 256 = lane-lt size8 (2 * m + 1) a in
+    let own = small (2 * m) omega in
+    let own' = small (2 * m + 1) omega in
+    let one = signed-product q p own.1 is_byte in
+    let two = signed-product q' p' own'.1 is_byte' in
+    let limit = product q p own.1 in
+    let limit' = product q' p' own'.1 in
+    let sum : (0 + p * less q + p' * less q') % 2 ^ 32
+        ≡ (q * p + q' * p' + 2 ^ 32 - 32 * (p + p')) % 2 ^ 32 = omega in
+    lane-joined size16 m 16 _ is_in
+    ∙ rw (lane-lane size8 size16 2 0 m a refl omega, lane-lane size8 size16 2 1 m a refl omega,
+        lane-lane size8 size16 2 0 m b refl omega, lane-lane size8 size16 2 1 m b refl omega, even,
+        own.0, own'.0, narrowed q own.1, narrowed q' own'.1, sum)
+        (clamped (q * p + q' * p') (p + p') omega omega)
+
+-- Two sums of products, by a factor each.
+pub dword-lane : (h f r : ℕ)
+    → r < 8
+    → lane size32 r (on_lanes V.signed_products size32 8 h f)
+      ≡ (sign_extended size16 size32 (lane size16 (2 * r) h)
+            * sign_extended size16 size32 (lane size16 (2 * r) f)
+          + sign_extended size16 size32 (lane size16 (2 * r + 1) h)
+            * sign_extended size16 size32 (lane size16 (2 * r + 1) f))
+        % 2 ^ 32
+dword-lane h f r is_in =
+    let even : 2 * r + 0 ≡ 2 * r = omega in
+    lane-joined size32 r 8 _ is_in
+    ∙ rw (lane-lane size16 size32 2 0 r h refl omega, lane-lane size16 size32 2 1 r h refl omega,
+        lane-lane size16 size32 2 0 r f refl omega, lane-lane size16 size32 2 1 r f refl omega,
+        even)
+        omega

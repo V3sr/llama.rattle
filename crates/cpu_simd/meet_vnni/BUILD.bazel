@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("//crates/cpu_simd:processor.bzl", "PROCESSOR")
+
+rattle_library(
+    name = "meet_vnni",
+    processor = PROCESSOR,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/cpu_simd/meet",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "meet_vnni_test",
+    size = "small",
+    crate = ":meet_vnni",
+    processor = PROCESSOR,
+)

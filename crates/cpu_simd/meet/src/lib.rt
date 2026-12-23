@@ -1,0 +1,127 @@
+//! Eight rows of weights of four or six bits times sixteen tokens, by products of bytes.
+
+/// Two neighbouring products. A weight is at most 15.
+#[inline(always)]
+#[total]
+fn pair(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 1 < 256 × k + 1 < 512 }
+    ensures { result ≡ specs.pair w.now x.now i k × result ≤ 7650 }
+{
+    let a = if w[i] < 15 { w[i] } else { 15 };
+    let b = if w[i + 1] < 15 { w[i + 1] } else { 15 };
+    (a as u32).wrapping_mul(x[k] as u32).wrapping_add((b as u32).wrapping_mul(x[k + 1] as u32))
+}
+
+/// Four pairs, which share a factor.
+#[inline(always)]
+#[total]
+fn half(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 97 < 256 × k + 13 < 512 }
+    ensures { result ≡ specs.half w.now x.now i k × result ≤ 30600 }
+{
+    pair(w, x, i, k)
+        .wrapping_add(pair(w, x, i + 32, k + 4))
+        .wrapping_add(pair(w, x, i + 64, k + 8))
+        .wrapping_add(pair(w, x, i + 96, k + 12))
+}
+
+/// What one row and one token add up to.
+#[inline(always)]
+#[total]
+fn cell(w: &[u8; 256], x: &[u8; 512], s: &[u8; 16], r: usize, t: usize) -> u32
+    requires { r < 8 × t < 16 }
+    ensures { result ≡ specs.cell w.now x.now s.now r t }
+{
+    let (i, k) = (4 * r, 32 * t);
+    let (a, b) = (s[2 * r] as u32, s[2 * r + 1] as u32);
+    half(w, x, i, k)
+        .wrapping_mul(a)
+        .wrapping_add(half(w, x, i + 2, k + 2).wrapping_mul(b))
+        .wrapping_add(half(w, x, i + 128, k + 16).wrapping_mul(a))
+        .wrapping_add(half(w, x, i + 130, k + 18).wrapping_mul(b))
+}
+
+/// Adds the products of 32 weights in each of eight rows with each of sixteen tokens.
+///
+/// `w` has four neighbouring weights of each row in turn, and `x` has 32 activations of each token
+/// in turn. `s` has each row's factor twice.
+#[total]
+pub asm fn meet(w: &[u8; 256], x: &[u8; 512], s: &[u8; 16], out: &mut [u32; 128])
+    ensures { specs.IsMet w.now x.now s.now out.old out.new }
+    for "x86-64-v3" { specs.in_avx2 }
+{
+    let mut i = 0usize;
+    while i < 128 {
+        out[i] = out[i].wrapping_add(cell(w, x, s, i % 8, i / 8));
+        i += 1;
+    }
+}
+
+/// Two neighbouring products. A weight is at most 63.
+#[inline(always)]
+#[total]
+fn two(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 1 < 256 × k + 1 < 512 }
+    ensures { result ≡ specs.two w.now x.now i k × result ≤ 32130 }
+{
+    let a = if w[i] < 63 { w[i] } else { 63 };
+    let b = if w[i + 1] < 63 { w[i + 1] } else { 63 };
+    (a as u32).wrapping_mul(x[k] as u32).wrapping_add((b as u32).wrapping_mul(x[k + 1] as u32))
+}
+
+/// Four products of a weight less 32, which share a factor.
+#[inline(always)]
+#[total]
+fn quad(w: &[u8; 256], x: &[u8; 512], i: usize, k: usize) -> u32
+    requires { i + 33 < 256 × k + 5 < 512 }
+    ensures { result ≡ specs.quad w.now x.now i k }
+{
+    let sum = (x[k] as u32)
+        .wrapping_add(x[k + 1] as u32)
+        .wrapping_add(x[k + 4] as u32)
+        .wrapping_add(x[k + 5] as u32);
+    two(w, x, i, k).wrapping_add(two(w, x, i + 32, k + 4)).wrapping_sub(sum.wrapping_mul(32))
+}
+
+#[inline(always)]
+#[total]
+fn signed(n: u16) -> u32
+    ensures { result ≡ specs.signed n }
+{
+    let n = n as u32;
+    n.wrapping_add((n / 32768).wrapping_mul(4294901760))
+}
+
+/// Sixteen products of a row and a token.
+#[inline(always)]
+#[total]
+fn part(w: &[u8; 256], x: &[u8; 512], s: &[u16; 32], i: usize, k: usize, f: usize) -> u32
+    requires { i + 99 < 256 × k + 15 < 512 × f + 1 < 32 }
+    ensures { result ≡ specs.part w.now x.now s.now i k f % 2 ^ 32 }
+{
+    let (a, b) = (signed(s[f]), signed(s[f + 1]));
+    quad(w, x, i, k)
+        .wrapping_mul(a)
+        .wrapping_add(quad(w, x, i + 2, k + 2).wrapping_mul(b))
+        .wrapping_add(quad(w, x, i + 64, k + 8).wrapping_mul(a))
+        .wrapping_add(quad(w, x, i + 66, k + 10).wrapping_mul(b))
+}
+
+/// `meet` for weights of six bits, which count from -32.
+///
+/// `s` has each row's factor for the first 16 weights twice, and then those for the others. They are
+/// signed numbers.
+#[total]
+pub asm fn meet_six(w: &[u8; 256], x: &[u8; 512], s: &[u16; 32], out: &mut [u32; 128])
+    ensures { specs.IsSixMet w.now x.now s.now out.old out.new }
+    for "x86-64-v3" { specs.six_in_avx2 }
+{
+    let mut i = 0usize;
+    while i < 128 {
+        let (r, t) = (i % 8, i / 8);
+        out[i] = out[i]
+            .wrapping_add(part(w, x, s, 4 * r, 32 * t, 2 * r))
+            .wrapping_add(part(w, x, s, 4 * r + 128, 32 * t + 16, 2 * r + 16));
+        i += 1;
+    }
+}

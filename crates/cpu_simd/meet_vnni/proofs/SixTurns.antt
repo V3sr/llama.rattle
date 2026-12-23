@@ -1,0 +1,139 @@
+-- `meet_six_vnni8`'s code meets its contract.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use Argument, Implements, array, passed, shared, signed, unique, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, rax, rcx, rdi, rdx, rsi, size32, size8
+from RattleIntegers.Integer use ℤ
+from Rattle.meet.specs use IsSixMet, at, six_met
+from Rattle.meet_vnni.specs use dup_six, word
+from Rattle.meet_vnni.specs.Code use turn
+from Rattle.meet_vnni.specs.SixCode use body, code
+from Rattle.meet_vnni.crate.proofs.Factors use factor
+use Rattle.meet_vnni.crate.proofs.Sixes as F
+from Rattle.meet_vnni.crate.proofs.Scales use has_scale
+from Rattle.meet_vnni.crate.proofs.Wide use picks-high, picks-low
+from native.List use get_or, length
+from native.Nat use mod-lt
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev AreBytes : (count : ℕ) → List ℕ → Type 0
+AreBytes count all = (i : ℕ) → i < count → at all i < 256
+
+mod _ (w x : List ℕ) (s : List ℤ) (out : List ℕ)
+    (w-bytes : AreBytes 256 w) (x-bytes : AreBytes 512 x) (s-length : length s ≡ 16)
+    (out-fits : (i : ℕ) → i < 128 → at out i < 2 ^ 32) where
+  abbrev wanted : ℕ → ℕ
+  wanted = six_met w x (dup_six s) out
+
+  abbrev pub arguments : List Argument
+  arguments = [ shared (array (unsigned size8) 256) w, shared (array (unsigned size8) 512) x,
+      shared (array (signed size32) 16) s, unique (array (unsigned size32) 128) out ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated 128 wanted, tt)
+
+  abbrev Has : (j vector : ℕ) → Type 0
+  Has = F.HasWeights w x w-bytes x-bytes
+
+  record Progress (entry : Entry) (u : ℕ) (now : Registers) (c : Contents) : Type 0 where
+    kept : saved now ≡ saved (registers_at entry)
+    registers :
+        (now.general rsi ≡ entry.general rsi)
+        × (now.general rcx ≡ entry.general rcx)
+        × (now.general rax ≡ 16 * u)
+        × u ≤ 8
+    has_weights :
+        Has 0 (now.vector 0) × Has 1 (now.vector 1) × Has 2 (now.vector 2) × Has 3 (now.vector 3)
+        × Has 4 (now.vector 4)
+        × Has 5 (now.vector 5)
+        × Has 6 (now.vector 6)
+        × Has 7 (now.vector 7)
+    has_scale :
+        ((r : ℕ) → r < 16 → lane size32 r (now.vector 8) ≡ word (factor s (0 + r % 8)))
+        × ((r : ℕ) → r < 16 → lane size32 r (now.vector 9) ≡ word (factor s (8 + r % 8)))
+    has_source : (i : ℕ) → c 1 i ≡ at x i
+    filled : IsFilled (16 * u) (λ i. at out i) wanted (c 3)
+
+  mod _ (entry : Entry)
+      (bounds : entry.general rsi + 512 < 2 ^ 64 × entry.general rcx + 512 < 2 ^ 64) where
+    abbrev this : Job
+    this = job code call none entry
+
+    by_pairs : (left u : ℕ) (now : Registers) (c : Contents)
+        → 8 < u + left
+        → Progress entry u now c
+        → From this turn now c
+    by_pairs zero u now c is_enough known = absurd (omega known.registers)
+    by_pairs (suc left) u now c is_enough known =
+        let registers = known.registers in
+        run
+          (λ is_done. run (known.kept, tt,
+              (λ i is_in. known.filled.below i grind_qf ∙ sym (get_or-tabulated _ wanted i is_in),
+              tt)),
+            λ has_more.
+              let is_turn : u < 8 = grind_qf in
+              within 1 (64 * u) omega (
+              within 3 (16 * u) omega (
+              within 3 (16 * u) omega (
+                by_pairs left (u + 1) _ _ omega (record {
+                  kept = known.kept;
+                  registers = omega;
+                  has_weights = known.has_weights;
+                  has_scale = known.has_scale;
+                  has_source = known.has_source;
+                  filled =
+                      let next : 16 * u + 16 ≡ 16 * (u + 1) = omega in
+                      let has = known.has_weights in
+                      rw (← next) (fills known.filled λ r is_in.
+                        let old = known.filled.above (16 * u + r) omega in
+                        F.turn-lane w x w-bytes x-bytes u _ is_turn (λ _ _. known.has_source _) s out
+                          _ _ _ _ r _ s-length known.has_scale.0 known.has_scale.1
+                          (F.half-lane w x w-bytes x-bytes u _ is_turn (λ _ _. known.has_source _) 0xa0 0
+                            _ _ _ _ _ picks-low omega (has.0, has.1, has.2, has.3))
+                          (F.half-lane w x w-bytes x-bytes u _ is_turn (λ _ _. known.has_source _) 0xf5 1
+                            _ _ _ _ _ picks-high omega (has.4, has.5, has.6, has.7))
+                          is_in old (rw old (out-fits (16 * u + r) omega)));
+                })))))
+
+  pub implements : Implements body arguments none λ _ left. IsSixMet w x (dup_six s) out left.0
+  implements = record {
+    result = tt;
+    left = (tabulated 128 wanted, tt);
+    is_valid = (tt, ((length-tabulated _ _,
+        λ i is_in. rw (get_or-tabulated 128 wanted i is_in) (mod-lt _ omega)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others valid each. (refl, λ i. (is_tabulated 128 wanted others.0 valid.1.0.0 each i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        within 0 (32 * 0) omega (
+        within 0 (32 * 1) omega (
+        within 0 (32 * 2) omega (
+        within 0 (32 * 3) omega (
+        within 0 (32 * 4) omega (
+        within 0 (32 * 5) omega (
+        within 0 (32 * 6) omega (
+        within 0 (32 * 7) omega (
+        within 2 0 omega (
+        within 2 8 omega (
+          by_pairs entry omega 9 0 _ _ omega (record {
+            kept = refl;
+            registers = omega;
+            has_weights = (F.has_weights w x w-bytes x-bytes 0 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 1 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 2 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 3 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 4 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 5 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 6 _ omega λ _ _. refl,
+                F.has_weights w x w-bytes x-bytes 7 _ omega λ _ _. refl);
+            has_scale = (λ r. has_scale s 0 _ r λ _ _. refl, λ r. has_scale s 8 _ r λ _ _. refl);
+            has_source = λ _. refl;
+            filled = unfilled;
+          })))))))))));
+  }

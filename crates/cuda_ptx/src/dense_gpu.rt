@@ -1,0 +1,634 @@
+//! Dense GLIM4002 and the shared single-sequence graph scheduler.
+use crate::model::{Config, Layer, Matrix, Model, Shape};
+use crate::runtime::{Images, Runtime, Status};
+use crate::{Engine, Package};
+
+/// Dense draft geometry, mask and ordered tap indices come from GLIM4D02.
+/// The PTX images must be the trusted modules built for this driver ABI.
+pub unsafe fn open(ordinal: i32, images: Images<'_>, target: Package<'_>, draft: Package<'_>,
+    capacity: u32) -> Status<Engine>
+{
+    unsafe { open_with_kv(ordinal, images, target, draft, capacity, crate::KvQuant::Fp16) }
+}
+
+pub unsafe fn open_with_kv(ordinal: i32, images: Images<'_>, target: Package<'_>, draft: Package<'_>,
+    capacity: u32, quant: crate::KvQuant) -> Status<Engine>
+{
+    let config = config(&target,&draft,capacity,quant)?;
+    Engine::build(ordinal,images,target,draft,config)
+}
+
+/// As for open, but the target reader follows its validated JSON header.
+pub unsafe fn open_stream<R: std::io::Read>(ordinal: i32, images: Images<'_>, header: Package<'_>,
+    reader: &mut R, len: u64, draft: Package<'_>, capacity: u32) -> Status<Engine> {
+    let c = config(&header,&draft,capacity,crate::KvQuant::Fp16)?;
+    Engine::build_stream(ordinal,images,header,reader,len,draft,c)
+}
+
+// Every projection consumes 256-channel groups. Packed attention assigns
+// one warp per query head within each KV group. Keep the supported ratios
+// explicit, including the two optimized grouped-direct geometries.
+fn supported(s: Shape) -> bool {
+    s.valid() && matches!(s.heads/s.kv, 1 | 2 | 4 | 8 | 16)
+}
+
+fn config(target: &Package<'_>, draft: &Package<'_>, capacity: u32, quant: crate::KvQuant) -> Status<Config> {
+    let t = target.metadata()?;
+    let d = draft.metadata()?;
+    if !supported(t.shape) || !supported(d.shape) || !d.has_qk_norm ||
+       d.block != 16 || capacity > t.max_positions {
+        return Err(-5);
+    }
+    let config = Config { quant, has_qk_norm: t.has_qk_norm, serial_kv: false, target: t.shape, draft: d.shape, capacity, mask: d.mask,
+                          taps: d.taps, vocab: t.vocab, padded: t.padded, hybrid: false };
+    config.check()?;
+    Ok(config)
+}
+
+// The step buffer holds the anchor, absolute position and initial SWA slot, then live rows.
+// Workspaces are per engine. Attention and top-k use disjoint graph phases.
+#[derive(Clone, Copy)]
+pub(crate) struct Work {
+    pub logits: u64, pub step: u64, pub reply: u64, pub tokens: u64,
+    res: u64, norm: u64, branch: u64, pub taps: u64,
+    stage_k: u64, stage_v: u64, rotation: u64,
+    q: u64, noise_k: u64, noise_v: u64, qkv: u64, attn: u64,
+    gu: u64, ids: u64, scores: u64, partial: u64, indices: u64,
+    codes: u64, scales: u64, sums: u64, conv: u64, gate: u64,
+}
+
+impl Work {
+    pub fn allocate(rt: &mut Runtime, c: &Config) -> Status<Work> {
+        let h = c.target.width as usize;
+        let drafting = !c.taps.is_empty();
+        let ff = c.target.ff.max(c.draft.ff) as usize;
+        let q = c.target.heads.max(c.draft.heads) as usize * 128;
+        let kv = c.target.kv.max(c.draft.kv) as usize * 128;
+        let wide = h.max(ff).max(q).max(h*c.taps.len());
+        let m = if c.capacity >= 128 { 128 } else { 64 };
+        let slots = (c.padded as usize/8).max(16*192*16);
+        let split = if c.hybrid && h == 5120 { 8*16*32*130 } else if c.hybrid { packed_floats(m) } else { 0 };
+        Ok(Work {
+            logits: rt.alloc(256*(c.vocab as usize+2*rt.sms as usize))?, step: rt.alloc(spec_tree::STEP_BYTES+64)?, reply: rt.alloc(4*132)?, tokens: rt.alloc(m*4)?,
+            res: rt.alloc(m*4*h)?, norm: rt.alloc(m*4*h)?, branch: rt.alloc(m*4*h)?,
+            taps: if drafting { rt.alloc(m*4*h*c.taps.len())? } else { 0 }, q: rt.alloc(m*2*q)?,
+            rotation: rt.alloc(m*64*8)?, stage_k: rt.alloc(m*2*kv)?, stage_v: rt.alloc(m*2*kv)?,
+            noise_k: if drafting { rt.alloc(32*kv)? } else { 0 },
+            noise_v: if drafting { rt.alloc(32*kv)? } else { 0 },
+            qkv: rt.alloc(m*4*(2*q+2*kv))?, attn: rt.alloc(m*4*q)?,
+            gu: rt.alloc((m*8*ff).max(17*h))?, ids: rt.alloc(1024)?, scores: rt.alloc(1024)?,
+            partial: rt.alloc(4*slots.max(split))?, indices: rt.alloc(4*slots)?,
+            codes: rt.alloc(m*wide)?, scales: rt.alloc(m*wide/128)?, sums: rt.alloc(m*wide/64)?,
+            conv: if drafting { rt.alloc(16*h)? } else { 0 },
+            gate: if drafting { rt.alloc(64*256)? } else { 0 },
+        })
+    }
+}
+
+// Number of independent 8-column fragments assigned to each warp is one
+// for split-K projections and two for the fused vocabulary reduction.
+pub(crate) fn panel(n: u32, sms: u32, vectors: u32) -> (u32, u32) {
+    bounded_panel(n,sms,vectors,16)
+}
+
+// The 64-row argmax keeps per-row maxima and indices in registers.
+// Bound its CTA to ten warps on 64K-register SMs.
+fn bounded_panel(n: u32, sms: u32, vectors: u32, warps: u32) -> (u32, u32) {
+    let tiles = n/8;
+    let grid = sms.min(tiles);
+    let cap = grid*warps*vectors;
+    let jobs = ((tiles+cap-1)/cap)*grid;
+    let lanes = jobs*vectors;
+    (grid, 32*((tiles+lanes-1)/lanes))
+}
+
+fn split_plan(window: u32, capacity: u32) -> (u32, u32) {
+    if capacity < 512 { return (18, 32); }
+    if window != 0 { return (18, 128); }
+    if capacity < 2048 { return (16, 128); }
+    if capacity < 8192 { return (32, 256); }
+    if capacity < 32768 { return (32, 1024); }
+    if capacity < 131072 { return (41, 3200); }
+    if capacity < 262144 { return (41, 6400); }
+    (41, (((capacity+104)/41)+31) & !31)
+}
+
+// Stripe 32-key tiles independently of live rows, position and capacity.
+const PACKED_SPLITS: u32 = 41;
+
+#[total]
+fn packed_floats(rows: usize) -> usize
+    requires live { rows ≤ 128 }
+    ensures size { result ≡ rows * 32 * 41 * 130 }
+    ensures room { result ≤ 128 * 32 * 41 * 130 }
+{
+    rows*32*41*130
+}
+
+#[total]
+fn packed_grid_x(rows: u32) -> u32
+    requires live { 0 < rows }
+    requires fit { rows ≤ 128 }
+    ensures layout { result ≡ 2 * ((rows + 15) / 16) }
+    ensures coverage { rows ≤ result * 8 }
+    ensures bound { result ≤ 16 }
+{
+    2*((rows+15)/16)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pass<'a> {
+    pub rt: &'a Runtime,
+    pub w: &'a Work,
+    pub c: &'a Config,
+    pub target: &'a Model,
+    pub draft: &'a Model,
+    pub rows: u32,
+    pub external: bool,
+    pub direct: bool,
+}
+
+impl Pass<'_> {
+    fn quantize(&self, x: u64, k: u32) -> Status<()> {
+        let w = self.w;
+        self.rt.launch(self.rt.f.quantize_act_int8, k/256, self.rows, 256,
+            &[x, k as u64, w.codes, w.scales, w.sums])
+    }
+
+    fn project16(&self, b: Matrix, out: u64, n: u32, k: u32,
+                 codes: u64, scales: u64, sums: u64) -> Status<()> {
+        let (grid, threads) = panel(n, self.rt.sms, 1);
+        let f = &self.rt.f;
+        if n == 4096 && (k == 4096 || k == 12288) {
+            self.rt.launch(f.w4a8_imma_4096, n/64, 1, 1024,
+                &[codes, scales, sums, b.data, b.so, out, n as u64, k as u64])
+        } else if n <= 8704 && k >= 4096 {
+            self.rt.launch(f.w4a8_imma_split, grid, 1, threads,
+                &[codes, scales, sums, b.data, b.so, out, n as u64, k as u64])
+        } else {
+            self.rt.launch(f.w4a8_imma, grid, 1, threads,
+                &[codes, scales, sums, b.data, b.so, out, n as u64, k as u64])
+        }
+    }
+
+    fn project(&self, b: Matrix, out: u64, n: u32, k: u32, muse_target: bool) -> Status<()> {
+        let w = self.w;
+        let f = &self.rt.f;
+        let split = n <= 8704 && k >= 4096;
+        let (grid, threads) = bounded_panel(n, self.rt.sms, 1, 10);
+        match self.rows {
+            1 if split => self.rt.launch(f.w4a8_gemv_split, n/8, 1, 128,
+                &[w.codes, w.scales, w.sums, b.data, b.so, out, n as u64, k as u64]),
+            1 => self.rt.launch(f.w4a8_gemv, (n+31)/32, 1, 128,
+                &[w.codes, w.scales, w.sums, b.data, b.so, out, n as u64, k as u64]),
+            // K is 256-aligned. Tag its low bits for the 32-row panel.
+            32 => self.rt.launch(f.w4a8_persistent64_split, grid, 1, threads,
+                &[w.codes, w.scales, w.sums, b.data, b.so, out, n as u64, (k+1+split as u32) as u64]),
+            16 => self.project16(b, out, n, k, w.codes, w.scales, w.sums),
+            // The dense 64-row verifier must retain the four partial sums
+            // used by single-token GEMV, including for the FFN down projection.
+            64 if split && (k <= 6656 || (self.external && !self.c.hybrid)) => self.rt.launch(f.w4a8_persistent64_split, grid, 1, threads,
+                &[w.codes, w.scales, w.sums, b.data, b.so, out, n as u64, k as u64]),
+            64 | 128 => {
+                // Only the Muse target supplies a four-part prefill workspace.
+                // Its attention buffer holds 32*41*130 floats per row, enough
+                // for 4*8704 intermediate values, with no overlapping lifetime.
+                let parts = if muse_target && split { 4 } else { 1 };
+                let dst = if parts == 4 { w.partial } else { out };
+                if self.rows == 64 {
+                    self.rt.launch(f.w4a8_prefill64, (n+127)/128, parts, 256,
+                        &[w.codes, w.scales, w.sums, b.data, b.so, dst, 64, n as u64, k as u64])?;
+                } else {
+                    self.rt.launch(f.w4a8_prefill128, (n+63)/64, parts, 256,
+                        &[w.codes, w.scales, w.sums, b.data, b.so, dst, 128, n as u64, k as u64])?;
+                }
+                if parts == 4 {
+                    let count = self.rows*n;
+                    self.rt.launch(f.reduce_splitk, (count+255)/256, 1, 256,
+                        &[dst, out, count as u64])?;
+                }
+                Ok(())
+            }
+            _ => Err(-5),
+        }
+    }
+
+    fn residual(&self, s: Shape, branch: u64, post: u64, next: u64, tap: u64) -> Status<()> {
+        let w = self.w;
+        let h = s.width as u64;
+        let stride = h*self.c.taps.len() as u64;
+        let eps = s.eps.to_bits() as u64;
+        if post != 0 {
+            return self.rt.launch(self.rt.f.post_res_quant, self.rows, 1, 256,
+                &[branch, post, next, w.res, h, 1e-8f32.to_bits() as u64, eps,
+                  w.codes, w.scales, w.sums, tap, stride]);
+        }
+        self.rt.launch(self.rt.f.res_rms_quant, self.rows, 1, 256,
+            &[w.res, branch, next, tap, 0, stride, self.rows as u64, h, eps, w.codes, w.scales, w.sums])
+    }
+
+    fn store(&self, l: &Layer, s: Shape, mode: u64, first: bool) -> Status<()> {
+        let w = self.w;
+        let heads = if mode == 2 { 0 } else { s.heads };
+        let gated = self.c.hybrid && mode == 0;
+        let k = if mode == 1 { w.noise_k } else { l.k };
+        let v = if mode == 1 { w.noise_v } else { l.v };
+        let valid = if self.rows > 16 || self.external { w.step+12 }
+                    else if mode == 2 { w.reply } else { 0 };
+        if self.c.hybrid && !gated {
+            let freq = (s.theta as f32).to_bits() as u64;
+            let inject = if self.external && self.direct { 2 } else { (mode == 2) as u64 };
+            return self.rt.launch(self.rt.f.draft_store, heads + 2*s.kv, self.rows, 128,
+                &[w.qkv, l.qw, l.kw, w.step, valid, self.rows as u64, heads as u64, s.kv as u64,
+                  128, s.eps.to_bits() as u64, freq, l.window as u64, inject, w.q, k, v]);
+        }
+        // The first target layer is local on hybrid models. Draft and
+        // injection passes have independent first layers and valid rows.
+        let theta = if (gated && l.window == 0) || s.theta <= 0.0 { 0.0 }
+                    else if first { s.theta } else { -1.0 };
+        let packed = mode == 0 && l.window == 0 && self.c.quant != crate::KvQuant::Fp16;
+        let (k,v,mode) = if packed { (w.stage_k,w.stage_v,1) } else { (k,v,mode) };
+        let mode = if self.external && self.direct { mode+4 } else { mode };
+        self.rt.launch(self.rt.f.qk_norm_rope_kv_store, heads + 2*s.kv, self.rows, 64,
+            &[w.qkv, l.qw, l.kw, w.step, w.q, k, v, heads as u64, s.kv as u64, mode,
+              l.window as u64, s.eps.to_bits() as u64, theta.to_bits(), gated as u64, valid, w.rotation])?;
+        if packed {
+            for (src,dst) in [(k,l.k),(v,l.v)] {
+                self.rt.launch(self.rt.f.kv_pack, s.kv*4, self.rows, 32,
+                    &[src, dst, w.step, s.kv as u64, self.c.quant.group_bytes() as u64])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn attention(&self, l: &Layer, s: Shape, draft: bool, stride: u32) -> Status<()> {
+        let w = self.w;
+        let f = &self.rt.f;
+        if !draft && l.window == 0 && self.c.quant != crate::KvQuant::Fp16 {
+            let bytes = self.c.quant.group_bytes() as u64;
+            if !self.c.hybrid {
+                self.rt.launch(f.kv_flashdecode, s.kv, self.rows, 32*(s.heads/s.kv),
+                    &[w.q, l.k, l.v, w.step, s.heads as u64, s.kv as u64, bytes, 0, w.attn])?;
+                return self.quantize(w.attn, s.heads*128);
+            }
+            // Muse only. Each 512-thread CTA owns 16 GQA heads x up to
+            // 16 live rows. The combine reads [row][head][split][130].
+            if s.heads != 32 || s.kv != 2 || s.width != 6656 { return Err(-5); }
+            if self.rows == 0 || self.rows > 128 { return Err(-5); }
+            let splits = if self.c.serial_kv { 1 } else { PACKED_SPLITS };
+            if self.c.serial_kv {
+                self.rt.launch(f.kv_flashdecode, s.kv, self.rows, 512,
+                    &[w.q, l.k, l.v, w.step, 32, 2, bytes, 1, w.partial])?;
+            } else {
+                self.rt.launch(f.kv_flashdecode_split, packed_grid_x(self.rows), splits, 512,
+                    &[w.q, l.k, l.v, w.step, self.rows as u64, bytes, splits as u64, w.partial])?;
+            }
+            let gate = stride-s.heads*128;
+            return self.rt.launch(f.flashdecode_gate_quant, s.heads/2, self.rows, 256,
+                &[w.partial, w.qkv, s.heads as u64, splits as u64, stride as u64, gate as u64,
+                  w.codes, w.scales, w.sums, w.step]);
+        }
+        if self.c.hybrid && draft {
+            self.rt.launch(f.draft_split, 8, 8, 256,
+                &[w.q, l.k, l.v, w.noise_k, w.noise_v, w.step, l.window as u64,
+                  self.noise_rows() as u64, w.partial])?;
+            return self.rt.launch(f.draft_combine_quant, 16, 16, 256,
+                &[w.partial, w.codes, w.scales, w.sums]);
+        }
+        if self.c.hybrid && !self.direct {
+            let (splits, span) = split_plan(l.window, self.c.capacity);
+            self.rt.launch(f.flashdecode_split, 2*((self.rows+15)/16), splits, 512,
+                &[w.q, l.k, l.v, w.step, self.rows as u64, l.window as u64, splits as u64,
+                  span as u64, w.partial])?;
+            let gate = stride - s.heads*128;
+            return self.rt.launch(f.flashdecode_gate_quant, s.heads/2, self.rows, 256,
+                &[w.partial, w.qkv, s.heads as u64, splits as u64, stride as u64, gate as u64,
+                  w.codes, w.scales, w.sums, w.step]);
+        }
+        let nk = if draft { w.noise_k } else { 0 };
+        let nv = if draft { w.noise_v } else { 0 };
+        let gates = if self.c.hybrid { w.qkv } else { 0 };
+        let group = s.heads/s.kv;
+        // Short decode and verification benefit from four warps per head.
+        // Larger prompt tiles provide enough rows to occupy grouped CTAs.
+        let grouped = !(self.external && self.direct) && self.rows >= 64 && (group == 4 || group == 16);
+        let grid = if grouped { s.kv } else { s.heads/2 };
+        let threads = if grouped { 32*group } else { 256 };
+        let capacity = if self.external && self.direct { -(self.c.capacity as i32) }
+                       else { self.c.capacity as i32 };
+        self.rt.launch(f.direct_attention_quant, grid, self.rows, threads,
+            &[w.q, l.k, l.v, nk, nv, w.step, self.rows as u64, s.heads as u64, s.kv as u64,
+              capacity as u64, 0.08838834764831845f32.to_bits() as u64,
+              gates, stride as u64, w.codes, w.scales, w.sums])
+    }
+
+    fn noise_rows(&self) -> u32 {
+        if self.draft.packed_rows == 0 { 16 } else { self.draft.packed_rows }
+    }
+
+    fn conv(&self, weight: u64, so: u64, base: u64) -> Status<()> {
+        let w = self.w;
+        let h = self.c.draft.width;
+        if so == 0 {
+            self.rt.launch(self.rt.f.f16_projection, h/32, 1, 128,
+                &[w.norm, weight, w.conv, 16, (h/4) as u64, h as u64])?;
+        } else {
+            self.project(Matrix { data: weight, so }, w.conv, h/4, h, false)?;
+        }
+        self.rt.launch(self.rt.f.conv_quant, (h+1023)/1024, 16, 128,
+            &[w.norm, w.conv, base, 16, 16, h as u64, 16, w.codes, w.scales, w.sums])
+    }
+
+    fn conv_residual(&self, base: u64, next: u64, final_layer: bool) -> Status<()> {
+        let w = self.w;
+        let s = self.c.draft;
+        let codes = if final_layer || self.draft.packed_rows != 0 { w.codes } else { 0 };
+        self.rt.launch(self.rt.f.conv_res_quant, 16, 1, 256,
+            &[w.branch, w.conv, base, next, 16, s.width as u64, 16, s.eps.to_bits() as u64,
+              w.res, w.norm, codes, w.scales, w.sums])
+    }
+
+    fn head(&self, draft: bool, logits: u64) -> Status<()> {
+        let w = self.w;
+        let f = &self.rt.f;
+        let b = self.target.head;
+        let n = self.c.vocab;
+        let h = self.c.target.width;
+        let k = h as u64;
+        let cap = self.c.hybrid as u64;
+        if draft && self.c.hybrid {
+            let chunks = (self.rt.sms*2).clamp(64, 192);
+            let predictions = self.noise_rows()-1;
+            // Skip the anchor. The selector consumes the remaining live rows.
+            self.rt.launch(f.draft_top16, chunks, 1, 128,
+                &[w.codes+k, w.scales+k/128, w.sums+k/64, b.data, b.so, predictions as u64, n as u64, k,
+                  w.partial, w.indices])?;
+            self.rt.launch(f.draft_top16_reduce, predictions, 1, 256,
+                &[w.partial, w.indices, chunks as u64, w.ids, w.scores])?;
+            let gate = if self.draft.packed_rows == 0 {
+                self.rt.launch(f.f16_projection, 32, 1, 128,
+                    &[w.norm+4*k, self.draft.selector, w.gate, 15, 256, k])?;
+                w.gate
+            } else {
+                let b = Matrix { data: self.draft.selector, so: self.draft.selector_so };
+                self.project(b,w.gate,256,h,false)?;
+                w.gate+1024
+            };
+            return self.rt.launch(f.selector_walk, 1, 1, 256,
+                &[gate, self.draft.prev, self.draft.next, w.ids, w.scores, w.tokens, self.noise_rows() as u64, w.tokens, 0]);
+        }
+        if self.external && self.rows >= 32 {
+            let (grid, threads) = bounded_panel((n+7)&!7, self.rt.sms, 2, 10);
+            let threads = threads.max(64);
+            // The wide kernel appends one value and index per (row, CTA)
+            // to the logits allocation. Keep the ordinary 16-row head small.
+            let rows = self.rows as u64;
+            let maxima = logits+4*rows*n as u64;
+            let indices = maxima+4*rows*grid as u64;
+            self.rt.launch(f.w4a8_persistent64_split, grid, 1, threads,
+                &[w.codes, w.scales, w.sums, b.data, b.so, logits, n as u64, k+rows+cap])?;
+            return self.rt.launch(f.lm_head_reduce, self.rows, 1, 256,
+                &[maxima, indices, grid as u64, w.ids]);
+        }
+        let rows = if self.rows == 16 { 16 } else { 1 };
+        let chunks;
+        if rows == 1 {
+            // For prefill only the last row needs a successor.
+            chunks = (n+7)/8;
+            self.rt.launch(f.lm_head_one, (n+31)/32, 1, 128,
+                &[w.codes, w.scales, w.sums, b.data, b.so,
+                  w.partial, n as u64, k, w.indices, cap, w.step, logits])?;
+        } else {
+            let (grid, threads) = panel((n+7)&!7, self.rt.sms, 2);
+            chunks = grid;
+            self.rt.launch(f.lm_head_block, grid, 1, threads,
+                &[w.codes, w.scales, w.sums, b.data, b.so, w.partial, n as u64, k, w.indices, cap, if draft { 0 } else { logits }])?;
+        }
+        let ids = if draft { w.tokens } else { w.ids };
+        self.rt.launch(f.lm_head_reduce, rows, 1, 256,
+            &[w.partial, w.indices, chunks as u64, ids])?;
+        if draft { self.rt.launch(f.setup_noise, 1, 1, 1, &[w.step, 0, w.tokens])?; }
+        Ok(())
+    }
+
+    fn forward(&self, draft: bool) -> Status<()> {
+        let w = self.w;
+        let c = self.c;
+        let s = if draft { c.draft } else { c.target };
+        let net = if draft { self.draft } else { self.target };
+        let f = &self.rt.f;
+        let h = s.width;
+        let q = s.heads*128;
+        let conv = draft && c.hybrid;
+        let gated = !draft && c.hybrid;
+        let stride = q + 256*s.kv + if gated { q } else { 0 };
+        let embed = self.target.embed;
+        if gated {
+            self.rt.launch(f.embed_prenorm_quant, self.rows, 1, 256,
+                &[w.tokens, embed.data, embed.so, net.layers[0].pre, h as u64, s.eps.to_bits() as u64,
+                  w.res, w.codes, w.scales, w.sums])?;
+        } else {
+            self.rt.launch(f.embed_lookup, h/256, self.rows, 256,
+                &[w.tokens, embed.data, embed.so, h as u64, c.vocab as u64, w.res])?;
+            if conv {
+                let codes = if net.packed_rows == 0 { 0 } else { w.codes };
+                self.rt.launch(f.draft_norm_quant, 16, 1, 256,
+                    &[w.res, net.layers[0].pre, h as u64, s.eps.to_bits() as u64, w.norm, codes, w.scales, w.sums])?;
+            } else { self.residual(s, 0, 0, net.layers[0].pre, 0)?; }
+        }
+        for (i, l) in net.layers.iter().enumerate() {
+            if conv { self.conv(l.conv_a, l.conv_a_so, l.base_a)?; }
+            self.project(l.qkv, w.qkv, stride, h, gated)?;
+            self.store(l, s, draft as u64, i == 0)?;
+            self.attention(l, s, draft, stride)?;
+            self.project(l.o, w.branch, h, q, gated)?;
+            if conv {
+                self.conv_residual(l.base_a, l.mid, false)?;
+                self.conv(l.conv_f, l.conv_f_so, l.base_f)?;
+            } else {
+                self.residual(s, w.branch, l.post_a, l.mid, 0)?;
+            }
+            if self.rows == 1 && gated {
+                // Quantized output must not overwrite activations still in use
+                // by other blocks. Use the idle FP32 gate/up workspace.
+                let codes = w.gu;
+                let scales = codes + s.ff as u64;
+                let sums = scales + s.ff as u64/128;
+                self.rt.launch(f.w4a8_swiglu_one, s.ff/256, 1, 1024,
+                    &[w.codes, w.scales, w.sums, l.gu.data, l.gu.so, h as u64,
+                      s.ff as u64, codes, scales, sums])?;
+                self.rt.launch(f.w4a8_gemv_split, h/8, 1, 128,
+                    &[codes, scales, sums, l.down.data, l.down.so, w.branch, h as u64, s.ff as u64])?;
+            } else if self.rows == 16 && 2*s.ff > 8704 {
+                // Reuse the idle FP32 gate/up buffer for disjoint quantized
+                // outputs. The offsets are multiples of 256 bytes.
+                let codes = w.gu;
+                let scales = codes + 16*s.ff as u64;
+                let sums = scales + s.ff as u64/8;
+                self.rt.launch(f.w4a8_swiglu16, s.ff/256, 1, 1024,
+                    &[w.codes, w.scales, w.sums, l.gu.data, l.gu.so, h as u64,
+                      s.ff as u64, codes, scales, sums])?;
+                self.project16(l.down, w.branch, h, s.ff, codes, scales, sums)?;
+            } else {
+                self.project(l.gu, w.gu, 2*s.ff, h, gated)?;
+                self.rt.launch(f.swiglu_quant, s.ff/256, self.rows, 256,
+                    &[w.gu, self.rows as u64, s.ff as u64, w.codes, w.scales, w.sums])?;
+                self.project(l.down, w.branch, h, s.ff, gated)?;
+            }
+            if conv {
+                let last = i+1 == net.layers.len();
+                let next = if last { net.norm } else { net.layers[i+1].pre };
+                self.conv_residual(l.base_f, next, last)?;
+            } else {
+                let mut tap = 0;
+                if !draft {
+                    for (j, layer) in c.taps.iter().enumerate() {
+                        if *layer as usize == i { tap = w.taps + j as u64*h as u64*4; }
+                    }
+                }
+                let next = if i+1 == net.layers.len() { net.norm } else { net.layers[i+1].pre };
+                if !draft && !self.external && self.rows <= 16 && i+1 == net.layers.len() {
+                    let retained = self.retained_input();
+                    let tail = Pass { w: &retained, ..*self };
+                    tail.residual(s, w.branch, l.post_f, next, tap)?;
+                    return tail.head(false, 0);
+                }
+                self.residual(s, w.branch, l.post_f, next, tap)?;
+            }
+        }
+        self.head(draft, w.logits)
+    }
+
+    // Keep the target's final quantized rows in the idle gate/up buffer
+    // through draft injection. At most 16*6656 codes plus 6 bytes per
+    // group fit easily in the smaller target's 64*8*12288 byte buffer.
+    fn retained_input(&self) -> Work {
+        let bytes = self.rows as u64*self.c.target.width as u64;
+        let codes = self.w.gu;
+        let scales = codes+bytes;
+        Work { codes, scales, sums: scales+bytes/128, ..*self.w }
+    }
+
+    pub fn scores(&self) -> Status<()> {
+        let retained = self.retained_input();
+        let tail = Pass { w: &retained, ..*self };
+        tail.head(false, self.w.logits)
+    }
+
+    pub fn proposal(&self) -> Status<()> {
+        self.rt.launch(self.rt.f.setup_noise, 1, 1, 16,
+                       &[self.w.step, self.c.mask as u64, self.w.tokens])?;
+        self.forward(true)
+    }
+
+    pub fn record(&self) -> Status<()> {
+        let w = self.w;
+        if self.rows <= 16 && !self.external {
+            self.rt.launch(self.rt.f.setup_noise, 1, 1, self.rows,
+                           &[w.step, self.c.mask as u64, w.tokens])?;
+            if self.rows == 16 { self.forward(true)?; }
+        }
+        self.forward(false)?;
+        let panels = if self.external { self.rows as u64/16 } else { 1 };
+        let count = if self.rows == 16 || self.external { 16 } else { 1 };
+        for i in 0..panels {
+            self.rt.launch(self.rt.f.verify_greedy, 1, 1, 32,
+                &[w.ids+64*i, w.tokens+64*i, count, self.c.vocab as u64, w.reply+132*i, w.step])?;
+        }
+        if self.c.taps.is_empty() { Ok(()) } else { self.inject() }
+    }
+
+    pub fn inject(&self) -> Status<()> {
+        let w = self.w;
+        let s = self.c.draft;
+        let k = s.width*self.c.taps.len() as u32;
+        self.quantize(w.taps, k)?;
+        self.project(self.draft.fc, w.branch, s.width, k, false)?;
+        let eps = s.eps.to_bits() as u64;
+        if self.c.hybrid {
+            self.rt.launch(self.rt.f.draft_norm_quant, self.rows, 1, 256,
+                &[w.branch, self.draft.hidden, s.width as u64, eps, w.norm, w.codes, w.scales, w.sums])?;
+        } else {
+            self.rt.launch(self.rt.f.res_rms_quant, self.rows, 1, 256,
+                &[w.branch, 0, self.draft.hidden, 0, 0, 0, self.rows as u64, s.width as u64,
+                  eps, w.codes, w.scales, w.sums])?;
+        }
+        for (i, l) in self.draft.layers.iter().enumerate() {
+            self.project(l.inject, w.qkv, 256*s.kv, s.width, false)?;
+            self.store(l, s, 2, i == 0)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_shape_bounds() {
+        let s = Shape { layers: 28, width: 1024, ff: 3072, heads: 16, kv: 8,
+                        theta: 1000000.0, eps: 1e-6 };
+        for kv in [1,2,4,8,16] { assert!(supported(Shape { kv, ..s })); }
+        assert!(!supported(Shape { kv: 0, ..s }));
+        assert!(!supported(Shape { heads: 24, ..s }));
+        assert!(!supported(Shape { width: 1000, ..s }));
+        assert!(!supported(Shape { ff: 0, ..s }));
+    }
+
+    #[test]
+    fn panel_covers_fringe_without_exceeding_sixteen_warps() {
+        for sms in [1, 28, 68, 82, 84, 1024] {
+            for n in [8, 2048, 4096, 6144, 6656, 8704, 24576, 39936, 151936, 202048] {
+                for vectors in [1, 2] {
+                    for warps in [10,16] {
+                        let (grid, threads) = bounded_panel(n, sms, vectors, warps);
+                        let cap = grid*warps*vectors;
+                        let jobs = grid*((n/8 + cap-1)/cap);
+                        assert!(threads >= 32 && threads <= 32*warps && threads%32 == 0);
+                        assert!(jobs*threads/32*vectors >= n/8);
+                        assert!((threads/32-1)*jobs*vectors < n/8);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_geometry_covers_live_tiles_and_fits_workspace() {
+        let splits = PACKED_SPLITS;
+        for rows in 1..129u32 {
+            assert!(rows > 0 && rows <= 128);
+            let grid_x = packed_grid_x(rows);
+            assert!(grid_x*8 >= rows && (grid_x-2)*8 < rows);
+            let last = ((rows*32-1)*splits+splits-1)*130+129;
+            assert!((last as usize) < packed_floats(rows as usize));
+        }
+        for live in [1, 31, 32, 33, 1311, 1312, 1313, 32768, 65536, 1048576] {
+            let mut covered = vec![false; (live+31)/32];
+            let mut active = 0;
+            for split in 0..splits as usize {
+                if split < covered.len() { active += 1; }
+                for tile in (split..covered.len()).step_by(splits as usize) {
+                    assert!(!covered[tile]);
+                    covered[tile] = true;
+                }
+            }
+            assert_eq!(active, covered.len().min(41));
+            assert!(covered.iter().all(|v| *v));
+        }
+    }
+
+    #[test]
+    fn split_workspace_covers_keys_and_alignment() {
+        for cap in [1, 511, 512, 2047, 2048, 8191, 8192, 32767, 32768, 131071,
+                    131072, 262143, 262144, 1048576] {
+            let (splits, span) = split_plan(0, cap);
+            assert!(splits <= 41 && span%32 == 0 && splits*span >= cap);
+            let (splits, span) = split_plan(2048, cap);
+            // The final query can see 15 keys beyond the first query.
+            let needed = cap.min(2048 + 15 + span - 1);
+            assert!(splits <= 41 && span.is_power_of_two() && splits*span >= needed);
+        }
+    }
+}

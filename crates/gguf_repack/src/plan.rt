@@ -1,0 +1,1013 @@
+//! What goes into a container: its metadata, where each tensor is, and which GGUF tensors fill it.
+//!
+//! A plan only needs a GGUF file's header. Every tensor of the file has to be used, so a model with a part that the
+//! engine doesn't know is refused, and never packed without that part.
+
+use std::collections::HashSet;
+
+use cli_core::gguf::{Gguf, Tensor, Value};
+use cli_core::json::{self, Json, count, object, text};
+use format::{W4A8Kind, align_up, parse_w4a8_header, validate_toc_entry};
+
+use crate::dequant::{GROUP, Kind};
+use crate::index::q4k_row_bytes;
+use crate::pack::{GROUP_BYTES, TILE_ROWS};
+
+/// The tensors start here, which leaves room for the table before them.
+const RESERVED: usize = 1 << 20;
+/// The same for a model with gated delta layers, whose table is longer.
+const GATED_RESERVED: usize = 2 << 20;
+const ALIGNMENT: u64 = 4096;
+/// The engine's modules are built for this.
+const HEAD_WIDTH: usize = 128;
+
+const DRAFT_LAYERS: usize = 5;
+const DRAFT_BLOCK: usize = 16;
+
+/// The engine has these built in for a hybrid model, so a file that says otherwise would run wrongly.
+const HYBRID_WINDOW: usize = 2048;
+const HYBRID_EPS: f64 = 1e-5;
+const HYBRID_THETA: f64 = 500000.0;
+const HYBRID_QK_SCALE: f64 = 3.87;
+const HYBRID_LOGIT_SCALE: f64 = 0.19611613513818404;
+const HYBRID_SOFTCAP: f64 = 20.0;
+const HYBRID_MASK: usize = 201818;
+const HYBRID_TAPS: [usize; DRAFT_LAYERS] = [1, 13, 25, 37, 49];
+const HYBRID_DRAFT_KV: usize = 8;
+
+pub struct Blob {
+    pub name: String,
+    pub dtype: &'static str,
+    pub shape: Vec<usize>,
+    pub size: usize,
+    /// From the start of the container.
+    pub offset: usize,
+    /// The part of the model that it belongs to, in a container that has several.
+    section: Option<&'static str>,
+}
+
+/// Heads that a GGUF file has in another order. Each key head has some value heads, which a container keeps together. A
+/// GGUF file has the first value head of every key head, then the second of each, and so on.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Heads {
+    pub keys: usize,
+    /// Value heads for each key head.
+    pub each: usize,
+    /// Rows, columns or numbers in a value head.
+    pub size: usize,
+}
+
+impl Heads {
+    /// Where the GGUF file has what the container has at `place`.
+    pub fn stored(self, place: usize) -> usize {
+        let (head, within) = (place / self.size, place % self.size);
+        (head % self.each * self.keys + head / self.each) * self.size + within
+    }
+}
+
+/// Which order a tensor's rows are in.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order {
+    AsStored,
+    /// By `index::rotary_row`, in each head.
+    Rotary,
+    /// By `Heads::stored`, over all of the part's rows.
+    Grouped(Heads),
+    /// The rows are as stored, and the columns of each are by `Heads::stored`.
+    GroupedColumns(Heads),
+}
+
+/// The rows of a GGUF tensor.
+pub struct Rows {
+    pub name: String,
+    pub kind: Kind,
+    /// From the start of the GGUF file.
+    pub offset: usize,
+    pub count: usize,
+    pub order: Order,
+}
+
+/// What some blobs are filled with. They are named by their places in the plan's list.
+pub enum Fill {
+    /// Tensors of the same width, one after another. `packed` has their codes and `so` their scales and offsets.
+    Matrix { packed: usize, so: usize, width: usize, is_tiled: bool, parts: Vec<Rows> },
+    /// Numbers that go `start` numbers into a blob, as binary16 if `is_half` is set and else as binary32.
+    Floats { blob: usize, start: usize, width: usize, source: Rows, is_half: bool, change: Change },
+}
+
+/// What happens to numbers on their way into a container.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Change {
+    Nothing,
+    /// The file has `-exp(x)`, and the engine needs `x`.
+    LogOfNegated,
+}
+
+/// A tensor that isn't packed, since the engine has its value built in.
+pub struct Constant {
+    pub name: String,
+    pub kind: Kind,
+    pub offset: usize,
+    pub count: usize,
+    pub value: f32,
+}
+
+pub struct Plan {
+    magic: &'static [u8; 8],
+    metadata: Vec<(&'static str, Json)>,
+    pub blobs: Vec<Blob>,
+    pub fills: Vec<Fill>,
+    pub constants: Vec<Constant>,
+    pub size: usize,
+    reserved: usize,
+}
+
+impl Plan {
+    /// The container's bytes before its first tensor.
+    pub fn header(&self) -> Result<Vec<u8>, String> {
+        let entries = self.blobs.iter().map(|it| {
+            let mut entry = vec![
+                ("offset", count(it.offset)),
+                ("nbytes", count(it.size)),
+                ("shape", Json::List(it.shape.iter().map(|&it| count(it)).collect())),
+                ("dtype", text(it.dtype)),
+            ];
+            if let Some(section) = it.section {
+                entry.push(("section", text(section)));
+            }
+            (it.name.clone(), object(entry))
+        });
+        let mut members: Vec<(String, Json)> =
+            self.metadata.iter().map(|it| (String::from(it.0), it.1.clone())).collect();
+        members.push((String::from("tensors"), Json::Object(entries.collect())));
+        let table = Json::Object(members).to_text();
+
+        let mut header = Vec::with_capacity(self.reserved);
+        header.extend_from_slice(self.magic);
+        header.extend_from_slice(&(table.len() as u64).to_le_bytes());
+        header.extend_from_slice(table.as_bytes());
+        if header.len() > self.reserved {
+            return Err(String::from("the model has too many tensors for a container"));
+        }
+        // The engine's own checks, so that a container it can't read is never written.
+        let base = if self.magic == GATED_MAGIC {
+            header.len() as u64
+        } else {
+            match parse_w4a8_header(&header, self.size as u64) {
+                Some(parsed) => parsed.data_offset,
+                None => return Err(String::from("the container's header is malformed")),
+            }
+        };
+        for blob in &self.blobs {
+            if !validate_toc_entry(base, blob.offset as u64 - base, blob.size as u64, self.size as u64) {
+                return Err(format!("`{}` leaves the container", blob.name));
+            }
+        }
+        header.resize(self.reserved, 0);
+        Ok(header)
+    }
+}
+
+// ---- Building
+
+/// How the kinds of container write the same things.
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Dense,
+    Hybrid,
+    /// With gated delta layers.
+    Gated,
+}
+
+/// Lists a container's tensors in order. Without a GGUF file it only lists them, for a container of zeros.
+struct Builder<'a> {
+    gguf: Option<&'a Gguf>,
+    style: Style,
+    used: HashSet<String>,
+    blobs: Vec<Blob>,
+    fills: Vec<Fill>,
+    constants: Vec<Constant>,
+    end: usize,
+    section: Option<&'static str>,
+}
+
+/// Rows of a GGUF tensor: `rows` of its `of`, from `first` on.
+#[derive(Clone)]
+struct Part {
+    name: String,
+    first: usize,
+    rows: usize,
+    of: usize,
+    order: Order,
+}
+
+/// A whole tensor.
+fn whole(name: &str, rows: usize, order: Order) -> Part {
+    Part { name: String::from(name), first: 0, rows, of: rows, order }
+}
+
+impl<'a> Builder<'a> {
+    fn new(gguf: Option<&'a Gguf>, style: Style) -> Builder<'a> {
+        let reserved = if style == Style::Gated { GATED_RESERVED } else { RESERVED };
+        Builder {
+            gguf,
+            style,
+            used: HashSet::new(),
+            blobs: Vec::new(),
+            fills: Vec::new(),
+            constants: Vec::new(),
+            end: reserved,
+            section: if style == Style::Gated { Some("gpu") } else { None },
+        }
+    }
+
+    /// Finds a tensor whose first dimension is `width` and whose others hold `rows` in all.
+    fn find(&mut self, gguf: &Gguf, name: &str, width: usize, rows: usize) -> Result<(Kind, usize), String> {
+        let Some(tensor) = gguf.tensor(name) else {
+            return Err(format!("the file has no tensor `{name}`"));
+        };
+        let others = tensor.shape.iter().skip(1).product::<u64>();
+        if tensor.shape.first() != Some(&(width as u64)) || others != rows as u64 {
+            return Err(format!("`{name}` has the shape {:?}, and not {width} by {rows}", tensor.shape));
+        }
+        let kind = kind_of(tensor)?;
+        self.used.insert(String::from(name));
+        Ok((kind, tensor.offset))
+    }
+
+    fn part(&mut self, gguf: &Gguf, part: &Part, width: usize) -> Result<Rows, String> {
+        let (kind, offset) = self.find(gguf, &part.name, width, part.of)?;
+        let offset = offset + kind.bytes(part.first * width);
+        Ok(Rows { name: part.name.clone(), kind, offset, count: part.rows, order: part.order })
+    }
+
+    fn blob(&mut self, name: String, dtype: &'static str, shape: Vec<usize>, size: usize) -> Result<usize, String> {
+        let offset = self.end;
+        let end = align_up((offset + size) as u64, ALIGNMENT).ok_or_else(|| String::from("the container is too large"))?;
+        self.end = end as usize;
+        self.blobs.push(Blob { name, dtype, shape, size, offset, section: self.section });
+        Ok(self.blobs.len() - 1)
+    }
+
+    /// A 4-bit matrix. If `rows` is more than its parts have, the rest are zeros.
+    fn weights(&mut self, name: &str, width: usize, rows: usize, is_tiled: bool, parts: &[Part]) -> Result<(), String> {
+        if width % GROUP != 0 || (is_tiled && rows % TILE_ROWS != 0) {
+            return Err(format!("`{name}` is {rows} by {width}, which the engine's tiles can't hold"));
+        }
+        let mut sources = Vec::new();
+        if let Some(gguf) = self.gguf {
+            for part in parts {
+                sources.push(self.part(gguf, part, width)?);
+            }
+        }
+        let groups = width / GROUP;
+        let (dtype, so_dtype, so_shape) = match (is_tiled, self.style) {
+            (false, Style::Dense) => ("u4_rowmajor", "f16x2_so", vec![rows, groups]),
+            (false, Style::Hybrid) => ("u4_rowmajor", "f16x2", vec![rows, groups]),
+            (false, Style::Gated) => ("u4_rowmajor_g256", "u4_rowmajor_g256_so", vec![rows, groups]),
+            (true, Style::Gated) => ("w4a8_g256", "w4a8_g256_so", vec![rows, groups]),
+            (true, Style::Dense) => ("w4a8_tiled", "w4a8_so", vec![rows, groups]),
+            (true, Style::Hybrid) => ("fq4_sm86_u4", "f16x2", vec![rows / TILE_ROWS, groups, TILE_ROWS]),
+        };
+        let packed = self.blob(format!("{name}.packed"), dtype, vec![rows, width], rows * groups * GROUP_BYTES)?;
+        let so = self.blob(format!("{name}.so"), so_dtype, so_shape, rows * groups * 4)?;
+        self.fills.push(Fill::Matrix { packed, so, width, is_tiled, parts: sources });
+        Ok(())
+    }
+
+    fn tiled(&mut self, name: &str, width: usize, parts: &[Part]) -> Result<(), String> {
+        let rows = parts.iter().map(|it| it.rows).sum::<usize>();
+        self.weights(name, width, rows, true, parts)
+    }
+
+    fn floats(&mut self, name: &str, source: &str, shape: Vec<usize>, is_half: bool) -> Result<(), String> {
+        let width = shape[shape.len() - 1];
+        let rows = shape.iter().product::<usize>() / width;
+        self.numbers(name, shape, &[whole(source, rows, Order::AsStored)], is_half, Change::Nothing)
+    }
+
+    /// A blob of numbers from tensors of the same width, one after another.
+    fn numbers(&mut self, name: &str, shape: Vec<usize>, parts: &[Part], is_half: bool, change: Change) -> Result<(), String> {
+        let width = shape[shape.len() - 1];
+        let total = shape.iter().product::<usize>();
+        let mut sources = Vec::new();
+        if let Some(gguf) = self.gguf {
+            for part in parts {
+                sources.push(self.part(gguf, part, width)?);
+            }
+        }
+        let (dtype, size) = if is_half { ("f16", total * 2) } else { ("f32", total * 4) };
+        let blob = self.blob(String::from(name), dtype, shape, size)?;
+        let mut start = 0;
+        for source in sources {
+            let count = source.count * width;
+            self.fills.push(Fill::Floats { blob, start, width, source, is_half, change });
+            start += count;
+        }
+        Ok(())
+    }
+
+    fn norm(&mut self, name: &str, source: &str, width: usize) -> Result<(), String> {
+        self.floats(name, source, vec![width], false)
+    }
+
+    fn constant(&mut self, source: &str, width: usize, value: f64) -> Result<(), String> {
+        if let Some(gguf) = self.gguf {
+            let (kind, offset) = self.find(gguf, source, width, 1)?;
+            self.constants.push(Constant { name: String::from(source), kind, offset, count: width, value: value as f32 });
+        }
+        Ok(())
+    }
+
+    fn finish(self, magic: &'static [u8; 8], metadata: Vec<(&'static str, Json)>) -> Result<Plan, String> {
+        if let Some(gguf) = self.gguf {
+            if let Some(tensor) = gguf.tensors.iter().find(|it| !self.used.contains(&it.name)) {
+                return Err(format!("the engine has no place for the tensor `{}`", tensor.name));
+            }
+        }
+        Ok(Plan {
+            magic,
+            metadata,
+            blobs: self.blobs,
+            fills: self.fills,
+            constants: self.constants,
+            size: self.end,
+            reserved: if self.style == Style::Gated { GATED_RESERVED } else { RESERVED },
+        })
+    }
+}
+
+/// What `Kind::of` knows.
+const PACKABLE: &str = "F32, F16, BF16, Q2_K to Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ2 to IQ4 or MXFP4";
+
+fn kind_of(tensor: &Tensor) -> Result<Kind, String> {
+    let Some(kind) = Kind::of(tensor.kind) else {
+        let name = cli_core::gguf::kind_name(tensor.kind);
+        return Err(format!("`{}` is {name}, which can't be packed: use {PACKABLE}", tensor.name));
+    };
+    // Two crates size a Q4_K row, so they have to agree.
+    let width = tensor.shape.first().copied().unwrap_or(0) as usize;
+    let rows = tensor.shape.iter().skip(1).product::<u64>() as usize;
+    if kind == Kind::Q4K && q4k_row_bytes(width).and_then(|it| it.checked_mul(rows)) != Some(tensor.size) {
+        return Err(format!("`{}` isn't whole blocks of Q4_K", tensor.name));
+    }
+    Ok(kind)
+}
+
+// ---- A model's sizes
+
+#[derive(Clone)]
+struct Shape {
+    layers: usize,
+    width: usize,
+    ff: usize,
+    heads: usize,
+    kv: usize,
+    eps: f64,
+    theta: f64,
+}
+
+impl Shape {
+    fn q_rows(&self) -> usize {
+        self.heads * HEAD_WIDTH
+    }
+
+    fn kv_rows(&self) -> usize {
+        self.kv * HEAD_WIDTH
+    }
+
+    /// The members that both kinds of dense container start with.
+    fn members(&self, format: &str) -> Vec<(&'static str, Json)> {
+        vec![
+            ("format", text(format)),
+            ("num_hidden_layers", count(self.layers)),
+            ("hidden_size", count(self.width)),
+            ("intermediate_size", count(self.ff)),
+            ("num_attention_heads", count(self.heads)),
+            ("num_key_value_heads", count(self.kv)),
+            ("head_dim", count(HEAD_WIDTH)),
+        ]
+    }
+}
+
+/// A GGUF file's binary32 number, as the shortest decimal that names it.
+fn decimal(value: f64) -> f64 {
+    format!("{}", value as f32).parse().unwrap_or(value)
+}
+
+fn is_near(value: f64, wanted: f64) -> bool {
+    (value - wanted).abs() <= wanted.abs() * 1e-6
+}
+
+struct Metadata<'a> {
+    file: &'a [u8],
+    gguf: &'a Gguf,
+    arch: &'a str,
+}
+
+impl Metadata<'_> {
+    fn key(&self, name: &str) -> String {
+        format!("{}.{name}", self.arch)
+    }
+
+    fn integer(&self, name: &str) -> Result<usize, String> {
+        let key = self.key(name);
+        self.gguf.integer(&key).ok_or_else(|| format!("the file has no valid `{key}`"))
+    }
+
+    fn float(&self, name: &str) -> Result<f64, String> {
+        let key = self.key(name);
+        self.gguf.float(&key).map(decimal).ok_or_else(|| format!("the file has no valid `{key}`"))
+    }
+
+    fn token(&self, name: &str) -> Option<usize> {
+        self.gguf.integer(&format!("tokenizer.ggml.{name}_token_id"))
+    }
+
+    fn integers(&self, name: &str) -> Option<&[i64]> {
+        match self.gguf.value(&self.key(name)) {
+            Some(Value::Integers(values)) => Some(values.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn shape(&self) -> Result<Shape, String> {
+        let heads = self.integer("attention.head_count")?;
+        let width = self.integer("embedding_length")?;
+        let shape = Shape {
+            layers: self.integer("block_count")?,
+            width,
+            ff: self.integer("feed_forward_length")?,
+            heads,
+            // Without this key, each head has keys and values of its own.
+            kv: self.integer("attention.head_count_kv").unwrap_or(heads),
+            eps: self.float("attention.layer_norm_rms_epsilon")?,
+            theta: self.float("rope.freq_base")?,
+        };
+        if shape.layers == 0 || width == 0 || shape.ff == 0 || heads == 0 || shape.kv == 0 {
+            return Err(String::from("the file describes a model with an empty part"));
+        }
+        let head_width = self.integer("attention.key_length").unwrap_or(width / heads);
+        let value_width = self.integer("attention.value_length").unwrap_or(head_width);
+        if head_width != HEAD_WIDTH || value_width != HEAD_WIDTH {
+            return Err(format!("the engine needs heads of {HEAD_WIDTH}, and this model's have {head_width}"));
+        }
+        let scaling = self.gguf.text(self.file, &self.key("rope.scaling.type")).unwrap_or("none");
+        if scaling != "none" {
+            return Err(format!("the engine has no `{scaling}` scaling of rotary positions"));
+        }
+        Ok(shape)
+    }
+}
+
+fn block(layer: usize, name: &str) -> String {
+    format!("blk.{layer}.{name}.weight")
+}
+
+fn kept(layer: usize, name: &str, rows: usize) -> Part {
+    whole(&block(layer, name), rows, Order::AsStored)
+}
+
+// ---- Dense models
+
+fn dense_layer(b: &mut Builder<'_>, shape: &Shape, layer: usize, order: Order, has_qk_norm: bool, is_draft: bool) -> Result<(), String> {
+    let (width, q, kv) = (shape.width, shape.q_rows(), shape.kv_rows());
+    let at = |name: &str| format!("layers.{layer}.{name}");
+    b.norm(&at("input_layernorm"), &block(layer, "attn_norm"), width)?;
+    b.norm(&at("post_attention_layernorm"), &block(layer, "ffn_norm"), width)?;
+    if has_qk_norm {
+        b.norm(&at("q_norm"), &block(layer, "attn_q_norm"), HEAD_WIDTH)?;
+        b.norm(&at("k_norm"), &block(layer, "attn_k_norm"), HEAD_WIDTH)?;
+    }
+    let query = whole(&block(layer, "attn_q"), q, order);
+    let key = whole(&block(layer, "attn_k"), kv, order);
+    let value = kept(layer, "attn_v", kv);
+    b.tiled(&at("qkv"), width, &[query, key.clone(), value.clone()])?;
+    if is_draft {
+        // The target's hidden states only become keys and values.
+        b.tiled(&at("kv"), width, &[key, value])?;
+    }
+    b.tiled(&at("o_proj"), q, &[kept(layer, "attn_output", width)])?;
+    b.tiled(&at("mlp_gu"), width, &[kept(layer, "ffn_gate", shape.ff), kept(layer, "ffn_up", shape.ff)])?;
+    b.tiled(&at("mlp_down"), shape.ff, &[kept(layer, "ffn_down", width)])
+}
+
+fn dense_target(meta: &Metadata<'_>) -> Result<Plan, String> {
+    let shape = meta.shape()?;
+    let gguf = meta.gguf;
+    if gguf.integer(&meta.key("attention.sliding_window")).is_some_and(|it| it > 0) {
+        return Err(String::from("the engine has no sliding window for a dense model"));
+    }
+    let vocab = gguf.tensor("token_embd.weight").and_then(|it| it.shape.get(1).copied()).unwrap_or(0) as usize;
+    let padded = align_up(vocab as u64, TILE_ROWS as u64).unwrap_or(0) as usize;
+    let has_qk_norm = gguf.tensor("blk.0.attn_q_norm.weight").is_some();
+    // llama.cpp reorders the rows of these two for its own rotary positions.
+    let order = if meta.arch == "qwen3" { Order::AsStored } else { Order::Rotary };
+
+    let mut b = Builder::new(Some(gguf), Style::Dense);
+    let embedding = whole("token_embd.weight", vocab, Order::AsStored);
+    b.weights("embed_tokens", shape.width, vocab, false, &[embedding.clone()])?;
+    for layer in 0..shape.layers {
+        dense_layer(&mut b, &shape, layer, order, has_qk_norm, false)?;
+    }
+    b.norm("norm", "output_norm.weight", shape.width)?;
+    // Without an output matrix of its own, a model reuses its embeddings.
+    let head = match gguf.tensor("output.weight") {
+        Some(_) => whole("output.weight", vocab, Order::AsStored),
+        None => embedding,
+    };
+    b.weights("lm_head", shape.width, padded, true, &[head])?;
+
+    let mut members = shape.members("GLIM4002");
+    members.insert(1, ("arch_family", text(meta.arch)));
+    members.push(("vocab_size", count(vocab)));
+    members.push(("padded_vocab_size", count(padded)));
+    members.push(("max_position_embeddings", count(meta.integer("context_length")?)));
+    members.push(("rms_norm_eps", Json::Number(shape.eps)));
+    members.push(("rope_theta", Json::Number(shape.theta)));
+    members.push(("has_qk_norm", count(has_qk_norm as usize)));
+    let mut stops = Vec::new();
+    for (key, name) in [("bos_token_id", "bos"), ("eos_token_id", "eos"), ("", "eot")] {
+        if let Some(id) = meta.token(name) {
+            if !key.is_empty() {
+                members.push((key, count(id)));
+            }
+            if name != "bos" && !stops.contains(&count(id)) {
+                stops.push(count(id));
+            }
+        }
+    }
+    members.push(("stop_token_ids", Json::List(stops)));
+    b.finish(b"GLIM4002", members)
+}
+
+fn dense_draft(gguf: Option<&Gguf>, shape: &Shape, taps: &[usize], mask: usize) -> Result<Plan, String> {
+    let mut b = Builder::new(gguf, Style::Dense);
+    b.tiled("fc", shape.width * taps.len(), &[whole("fc.weight", shape.width, Order::AsStored)])?;
+    b.norm("hidden_norm", "enc.output_norm.weight", shape.width)?;
+    for layer in 0..shape.layers {
+        dense_layer(&mut b, shape, layer, Order::AsStored, true, true)?;
+    }
+    b.norm("norm", "output_norm.weight", shape.width)?;
+
+    let mut members = shape.members("GLIM4D02");
+    members.push(("block_size", count(DRAFT_BLOCK)));
+    members.push(("mask_token_id", count(mask)));
+    members.push(("target_layer_ids", Json::List(taps.iter().map(|&it| count(it)).collect())));
+    members.push(("rms_norm_eps", Json::Number(shape.eps)));
+    members.push(("rope_theta", Json::Number(shape.theta)));
+    b.finish(b"GLIM4D02", members)
+}
+
+// ---- Hybrid models
+
+fn check_hybrid(shape: &Shape) -> Result<(), String> {
+    if !is_near(shape.eps, HYBRID_EPS) || !is_near(shape.theta, HYBRID_THETA) {
+        return Err(String::from("the engine is built for another norm or rotary base than this hybrid model has"));
+    }
+    Ok(())
+}
+
+/// Each fourth layer sees the whole context, and the others a window of it.
+fn is_global(layer: usize) -> bool {
+    layer % 4 == 3
+}
+
+fn hybrid_target(meta: &Metadata<'_>) -> Result<Plan, String> {
+    let shape = meta.shape()?;
+    check_hybrid(&shape)?;
+    let pattern_fits = match meta.integers("attention.sliding_window_pattern") {
+        Some(windowed) => {
+            windowed.len() == shape.layers && windowed.iter().enumerate().all(|(layer, &it)| (it == 0) == is_global(layer))
+        }
+        None => meta.integer("attention.sliding_window_pattern").unwrap_or(4) == 4,
+    };
+    if !pattern_fits || meta.integer("attention.sliding_window")? != HYBRID_WINDOW {
+        return Err(String::from("the engine is built for other attention windows than this hybrid model has"));
+    }
+    let logit_scale = meta.float("logit_scale")?;
+    let softcap = meta.float("final_logit_softcapping")?;
+    if !is_near(logit_scale, HYBRID_LOGIT_SCALE) || !is_near(softcap, HYBRID_SOFTCAP) {
+        return Err(String::from("the engine is built for other logits than this hybrid model has"));
+    }
+    let vocab = meta.gguf.tensor("token_embd.weight").and_then(|it| it.shape.get(1).copied()).unwrap_or(0) as usize;
+    let (width, q, kv) = (shape.width, shape.q_rows(), shape.kv_rows());
+
+    let mut b = Builder::new(Some(meta.gguf), Style::Hybrid);
+    b.weights("embed_tokens", width, vocab, false, &[whole("token_embd.weight", vocab, Order::AsStored)])?;
+    for layer in 0..shape.layers {
+        let at = |name: &str| format!("L{layer}.{name}");
+        b.norm(&at("attn_norm"), &block(layer, "attn_norm"), width)?;
+        b.norm(&at("attn_post_norm"), &block(layer, "post_attention_norm"), width)?;
+        b.norm(&at("ffn_norm"), &block(layer, "ffn_norm"), width)?;
+        b.norm(&at("ffn_post_norm"), &block(layer, "post_ffw_norm"), width)?;
+        b.constant(&block(layer, "attn_q_norm"), HEAD_WIDTH, HYBRID_QK_SCALE)?;
+        b.constant(&block(layer, "attn_k_norm"), HEAD_WIDTH, 1.0)?;
+        let attention = [
+            whole(&block(layer, "attn_q"), q, Order::Rotary),
+            whole(&block(layer, "attn_k"), kv, Order::Rotary),
+            kept(layer, "attn_v", kv),
+            kept(layer, "attn_gate", q),
+        ];
+        b.tiled(&at("qkvg"), width, &attention)?;
+        hybrid_rest(&mut b, &shape, layer)?;
+    }
+    b.norm("final_norm", "output_norm.weight", width)?;
+    b.tiled("lm_head", width, &[whole("output.weight", vocab, Order::AsStored)])?;
+
+    let layer_types = (0..shape.layers).map(|it| text(if is_global(it) { "full_attention" } else { "sliding_attention" }));
+    let config = object(vec![
+        ("vocab_size", count(vocab)),
+        ("hidden_size", count(width)),
+        ("intermediate_size", count(shape.ff)),
+        ("num_hidden_layers", count(shape.layers)),
+        ("num_attention_heads", count(shape.heads)),
+        ("num_key_value_heads", count(shape.kv)),
+        ("head_dim", count(HEAD_WIDTH)),
+        ("sliding_window", count(HYBRID_WINDOW)),
+        ("layer_types", Json::List(layer_types.collect())),
+        ("rms_norm_eps", Json::Number(HYBRID_EPS)),
+        ("post_norm_eps", Json::Number(1e-8)),
+        ("qk_scale_factor", Json::Number(HYBRID_QK_SCALE)),
+        ("output_multiplier", Json::Number(HYBRID_LOGIT_SCALE)),
+        ("final_logit_softcapping", Json::Number(HYBRID_SOFTCAP)),
+        ("rope_theta", Json::Number(HYBRID_THETA)),
+    ]);
+    b.finish(b"GLIM4001", vec![("format", text("glim4_v1")), ("config", config)])
+}
+
+/// The matrices that a target's layer and a draft's have alike.
+fn hybrid_rest(b: &mut Builder<'_>, shape: &Shape, layer: usize) -> Result<(), String> {
+    let at = |name: &str| format!("L{layer}.{name}");
+    b.tiled(&at("o_proj"), shape.q_rows(), &[kept(layer, "attn_output", shape.width)])?;
+    b.tiled(&at("mlp_gu"), shape.width, &[kept(layer, "ffn_gate", shape.ff), kept(layer, "ffn_up", shape.ff)])?;
+    b.tiled(&at("mlp_down"), shape.ff, &[kept(layer, "ffn_down", shape.width)])
+}
+
+fn hybrid_draft(gguf: Option<&Gguf>, shape: &Shape, vocab: usize) -> Result<Plan, String> {
+    let (width, q, kv) = (shape.width, shape.q_rows(), shape.kv_rows());
+    let mut b = Builder::new(gguf, Style::Hybrid);
+    b.tiled("fc", width * HYBRID_TAPS.len(), &[whole("fc.weight", width, Order::AsStored)])?;
+    b.norm("hidden_norm", "enc.output_norm.weight", width)?;
+    b.norm("output_norm", "output_norm.weight", width)?;
+    b.floats("selector_hidden", "selector_hidden.weight", vec![GROUP, width], true)?;
+    b.floats("selector_prev", "selector_predecessor.weight", vec![vocab, GROUP], true)?;
+    b.floats("selector_next", "selector_successor.weight", vec![vocab, GROUP], true)?;
+    for layer in 0..shape.layers {
+        let at = |name: &str| format!("L{layer}.{name}");
+        b.norm(&at("attn_norm"), &block(layer, "attn_norm"), width)?;
+        b.norm(&at("ffn_norm"), &block(layer, "ffn_norm"), width)?;
+        b.norm(&at("q_norm"), &block(layer, "attn_q_norm"), HEAD_WIDTH)?;
+        b.norm(&at("k_norm"), &block(layer, "attn_k_norm"), HEAD_WIDTH)?;
+        for name in ["attn_conv_base", "ffn_conv_base"] {
+            b.floats(&at(name), &format!("blk.{layer}.{name}"), vec![2, 2, width], false)?;
+        }
+        for name in ["attn_conv_proj", "ffn_conv_proj"] {
+            b.floats(&at(name), &block(layer, name), vec![width / 4, width], true)?;
+        }
+        let attention = [kept(layer, "attn_q", q), kept(layer, "attn_k", kv), kept(layer, "attn_v", kv)];
+        b.tiled(&at("qkv"), width, &attention)?;
+        hybrid_rest(&mut b, shape, layer)?;
+    }
+    b.finish(b"GLIM4D01", vec![("format", text("glim4d_v1"))])
+}
+
+// ---- Models with gated delta layers
+
+const GATED_MAGIC: &[u8; 8] = b"GLIM4003";
+/// More than any model has, and small enough that sizes made of these can't overflow.
+const MOST: usize = 1 << 20;
+
+struct Gated {
+    width: usize,
+    ff: usize,
+    heads: usize,
+    kv: usize,
+    head_width: usize,
+    key_heads: usize,
+    key_width: usize,
+    value_heads: usize,
+    value_width: usize,
+    kernel: usize,
+}
+
+impl Gated {
+    fn of(meta: &Metadata<'_>) -> Result<Gated, String> {
+        let size = |name: &str| match meta.integer(name)? {
+            it if it > 0 && it <= MOST => Ok(it),
+            it => Err(format!("`{}` is {it}, which no model has", meta.key(name))),
+        };
+        let value_heads = size("ssm.time_step_rank")?;
+        let inner = size("ssm.inner_size")?;
+        let key_heads = size("ssm.group_count")?;
+        if inner % value_heads != 0 || value_heads % key_heads != 0 {
+            return Err(String::from("the gated delta layers' heads don't divide their width"));
+        }
+        let head_width = size("attention.key_length")?;
+        if meta.integer("attention.value_length").unwrap_or(head_width) != head_width {
+            return Err(String::from("the engine needs keys and values of the same width"));
+        }
+        Ok(Gated {
+            width: size("embedding_length")?,
+            ff: size("feed_forward_length")?,
+            heads: size("attention.head_count")?,
+            kv: size("attention.head_count_kv")?,
+            head_width,
+            key_heads,
+            key_width: size("ssm.state_size")?,
+            value_heads,
+            value_width: inner / value_heads,
+            kernel: size("ssm.conv_kernel")?,
+        })
+    }
+
+    /// The order of value heads that have `size` rows, columns or numbers each.
+    fn order(&self, size: usize) -> Heads {
+        Heads { keys: self.key_heads, each: self.value_heads / self.key_heads, size }
+    }
+}
+
+/// Two matrices that some exports join into one, under the first name.
+fn split(gguf: &Gguf, layer: usize, joined: &str, parts: [(&str, usize); 2]) -> [Part; 2] {
+    let joined = block(layer, joined);
+    let total = parts[0].1 + parts[1].1;
+    let is_joined = gguf.tensor(&joined).is_some();
+    let part = |(name, rows): (&str, usize), first: usize| match is_joined {
+        true => Part { name: joined.clone(), first, rows, of: total, order: Order::AsStored },
+        false => whole(&block(layer, name), rows, Order::AsStored),
+    };
+    [part(parts[0], 0), part(parts[1], parts[0].1)]
+}
+
+/// A linear attention layer: a gated delta rule after a short convolution.
+fn delta_layer(b: &mut Builder<'_>, gguf: &Gguf, shape: &Gated, layer: usize) -> Result<(), String> {
+    let at = |name: &str| format!("layers.{layer}.gdn.{name}");
+    let (width, heads) = (shape.width, shape.value_heads);
+    let (qk, values) = (2 * shape.key_heads * shape.key_width, heads * shape.value_width);
+    let by_row = Order::Grouped(shape.order(shape.value_width));
+    let by_head = Order::Grouped(shape.order(1));
+
+    // Queries and keys stay as they are, and the values after them don't.
+    let cut = |part: Part| {
+        let values = Part { first: part.first + qk, rows: values, order: by_row, ..part.clone() };
+        [Part { rows: qk, ..part }, values]
+    };
+    let [qkv, gate] = split(gguf, layer, "attn_qkv_gate", [("attn_qkv", qk + values), ("attn_gate", values)]);
+    let [query_key, value] = cut(qkv);
+    b.tiled(&at("qkvz"), width, &[query_key, value, Part { order: by_row, ..gate }])?;
+    let ba = split(gguf, layer, "ssm_beta_alpha", [("ssm_beta", heads), ("ssm_alpha", heads)]);
+    let ba = ba.map(|it| Part { order: by_head, ..it });
+    b.numbers(&at("ba"), vec![2 * heads, width], &ba, false, Change::Nothing)?;
+    let out = whole(&block(layer, "ssm_out"), width, Order::GroupedColumns(shape.order(shape.value_width)));
+    b.tiled(&at("out"), values, &[out])?;
+    let conv = cut(whole(&block(layer, "ssm_conv1d"), qk + values, Order::AsStored));
+    b.numbers(&at("conv1d"), vec![qk + values, shape.kernel], &conv, false, Change::Nothing)?;
+    // These two have a number for each head in their only row.
+    let rate = whole(&format!("blk.{layer}.ssm_a"), 1, by_head);
+    b.numbers(&at("A_log"), vec![heads], &[rate], false, Change::LogOfNegated)?;
+    let bias = whole(&format!("blk.{layer}.ssm_dt.bias"), 1, by_head);
+    b.numbers(&at("dt_bias"), vec![heads], &[bias], false, Change::Nothing)?;
+    b.norm(&at("norm"), &block(layer, "ssm_norm"), shape.value_width)
+}
+
+/// A full attention layer. Each head's queries are followed by its gate, so the matrix for them has twice the rows.
+fn full_layer(b: &mut Builder<'_>, shape: &Gated, layer: usize, out: &str) -> Result<(), String> {
+    let (q, kv) = (shape.heads * shape.head_width, shape.kv * shape.head_width);
+    let attention = [kept(layer, "attn_q", 2 * q), kept(layer, "attn_k", kv), kept(layer, "attn_v", kv)];
+    b.tiled(&format!("{out}.attn.qgkv"), shape.width, &attention)?;
+    b.tiled(&format!("{out}.attn.o"), q, &[kept(layer, "attn_output", shape.width)])?;
+    b.norm(&format!("{out}.attn.q_norm"), &block(layer, "attn_q_norm"), shape.head_width)?;
+    b.norm(&format!("{out}.attn.k_norm"), &block(layer, "attn_k_norm"), shape.head_width)
+}
+
+/// What follows the attention of either kind of layer.
+fn gated_rest(b: &mut Builder<'_>, shape: &Gated, layer: usize, out: &str) -> Result<(), String> {
+    b.norm(&format!("{out}.input_layernorm"), &block(layer, "attn_norm"), shape.width)?;
+    b.norm(&format!("{out}.post_attention_layernorm"), &block(layer, "post_attention_norm"), shape.width)?;
+    let gate_up = [kept(layer, "ffn_gate", shape.ff), kept(layer, "ffn_up", shape.ff)];
+    b.tiled(&format!("{out}.mlp.gate_up"), shape.width, &gate_up)?;
+    b.tiled(&format!("{out}.mlp.down"), shape.ff, &[kept(layer, "ffn_down", shape.width)])
+}
+
+/// Which layers are gated delta ones. The tensors say so, and the metadata has to agree.
+fn delta_layers(meta: &Metadata<'_>, layers: usize) -> Result<Vec<bool>, String> {
+    let found: Vec<bool> = (0..layers).map(|it| meta.gguf.tensor(&format!("blk.{it}.ssm_a")).is_some()).collect();
+    let agrees = match (meta.integers("attention.recurrent_layers"), meta.integer("full_attention_interval")) {
+        (Some(listed), _) => listed.len() >= layers && listed.iter().zip(&found).all(|(&it, &is_delta)| (it != 0) == is_delta),
+        (None, Ok(0)) => false,
+        (None, Ok(step)) => found.iter().enumerate().all(|(layer, &it)| it == ((layer + 1) % step != 0)),
+        (None, Err(_)) => true,
+    };
+    if !agrees {
+        return Err(String::from("the metadata names other gated delta layers than the file has"));
+    }
+    Ok(found)
+}
+
+fn gated_target(meta: &Metadata<'_>) -> Result<Plan, String> {
+    let gguf = meta.gguf;
+    if meta.integer("expert_count").is_ok_and(|it| it > 0) {
+        return Err(format!("the engine has no mixture of experts, which this `{}` model is", meta.arch));
+    }
+    // Its other parts are refused by name when the plan is finished, but these are what a whole family has.
+    for (part, what) in [("ple_", "n-gram tables"), ("per_layer_token_embd", "n-gram tables"), ("hc_", "hyper-connections")] {
+        if let Some(tensor) = gguf.tensors.iter().find(|it| it.name.contains(part)) {
+            return Err(format!("the container has no place for {what}, such as `{}`", tensor.name));
+        }
+    }
+    let scaling = gguf.text(meta.file, &meta.key("rope.scaling.type")).unwrap_or("none");
+    if scaling != "none" {
+        return Err(format!("the engine has no `{scaling}` scaling of rotary positions"));
+    }
+    let shape = Gated::of(meta)?;
+    let blocks = meta.integer("block_count")?;
+    let drafts = meta.integer("nextn_predict_layers").unwrap_or(0);
+    if drafts > 1 || blocks <= drafts || blocks > MOST {
+        return Err(format!("the engine has no model of {blocks} layers of which {drafts} predict further tokens"));
+    }
+    let layers = blocks - drafts;
+    let is_delta = delta_layers(meta, layers)?;
+    let vocab = gguf.tensor("token_embd.weight").and_then(|it| it.shape.get(1).copied()).unwrap_or(0) as usize;
+
+    let mut b = Builder::new(Some(gguf), Style::Gated);
+    let embedding = whole("token_embd.weight", vocab, Order::AsStored);
+    b.weights("embed", shape.width, vocab, false, &[embedding.clone()])?;
+    for (layer, &is_delta) in is_delta.iter().enumerate() {
+        let out = format!("layers.{layer}");
+        if is_delta {
+            delta_layer(&mut b, gguf, &shape, layer)?;
+        } else {
+            full_layer(&mut b, &shape, layer, &out)?;
+        }
+        gated_rest(&mut b, &shape, layer, &out)?;
+    }
+    b.norm("norm", "output_norm.weight", shape.width)?;
+    let is_tied = gguf.tensor("output.weight").is_none();
+    b.tiled("lm_head", shape.width, &[if is_tied { embedding } else { whole("output.weight", vocab, Order::AsStored) }])?;
+    if drafts == 1 {
+        b.section = Some("mtp");
+        let nextn = |name: &str| block(layers, &format!("nextn.{name}"));
+        b.tiled("mtp.fc", 2 * shape.width, &[whole(&nextn("eh_proj"), shape.width, Order::AsStored)])?;
+        b.norm("mtp.pre_fc_norm_embedding", &nextn("enorm"), shape.width)?;
+        b.norm("mtp.pre_fc_norm_hidden", &nextn("hnorm"), shape.width)?;
+        b.norm("mtp.norm", &nextn("shared_head_norm"), shape.width)?;
+        full_layer(&mut b, &shape, layers, "mtp.layers.0")?;
+        gated_rest(&mut b, &shape, layers, "mtp.layers.0")?;
+    }
+    let members = gated_members(meta, &shape, &is_delta, vocab, is_tied, &b.blobs)?;
+    b.finish(GATED_MAGIC, members)
+}
+
+fn gated_members(
+    meta: &Metadata<'_>,
+    shape: &Gated,
+    is_delta: &[bool],
+    vocab: usize,
+    is_tied: bool,
+    blobs: &[Blob],
+) -> Result<Vec<(&'static str, Json)>, String> {
+    let mut stops = Vec::new();
+    for name in ["eos", "eot", "eom"] {
+        if let Some(id) = meta.token(name).filter(|it| *it < vocab).map(count) {
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+    }
+    let attention = object(vec![
+        ("nq", count(shape.heads)),
+        ("nkv", count(shape.kv)),
+        ("head_dim", count(shape.head_width)),
+        ("rotary_dims", count(meta.integer("rope.dimension_count")?)),
+        ("rope_theta", Json::Number(meta.float("rope.freq_base")?)),
+        ("output_gate", text("sigmoid")),
+        ("q_proj_layout", text("per_head_q_then_gate")),
+    ]);
+    let delta = object(vec![
+        ("key_heads", count(shape.key_heads)),
+        ("value_heads", count(shape.value_heads)),
+        ("key_dim", count(shape.key_width)),
+        ("value_dim", count(shape.value_width)),
+        ("conv_kernel", count(shape.kernel)),
+        ("gate_act", text("silu")),
+        ("ba_codec", text("f32")),
+    ]);
+    let section = |name: &str| {
+        let inside = || blobs.iter().filter(|it| it.section == Some(name));
+        match (inside().next(), inside().last()) {
+            (Some(first), Some(last)) => {
+                let size = last.offset + last.size - first.offset;
+                object(vec![("offset", count(first.offset)), ("nbytes", count(size))])
+            }
+            _ => Json::Null,
+        }
+    };
+    let further = match section("mtp") {
+        Json::Null => Json::Null,
+        _ => object(vec![("layers", count(1)), ("norm_form", text("one_plus_assumed"))]),
+    };
+    Ok(vec![
+        ("format", text("glim4-hybrid")),
+        ("schema", count(1)),
+        ("arch_family", text(if meta.arch.starts_with("qwen4") { "qwen4" } else { "qwen3_5" })),
+        ("vocab_size", count(vocab)),
+        ("padded_vocab", count(vocab)),
+        ("hidden_size", count(shape.width)),
+        ("intermediate_size", count(shape.ff)),
+        ("num_layers", count(is_delta.len())),
+        ("layer_types", Json::List(is_delta.iter().map(|&it| text(if it { "gdn" } else { "full_attn" })).collect())),
+        ("max_position_embeddings", count(meta.integer("context_length")?)),
+        ("rms_norm_eps", Json::Number(meta.float("attention.layer_norm_rms_epsilon")?)),
+        ("norm_weight_form", text("effective")),
+        ("tie_word_embeddings", Json::Bool(is_tied)),
+        ("attn", attention),
+        ("gdn", delta),
+        ("qsa", Json::Null),
+        ("hc", Json::Null),
+        ("engram", Json::Null),
+        ("mtp", further),
+        ("eos_token_ids", Json::List(stops)),
+        ("sections", object(vec![("gpu", section("gpu")), ("mtp", section("mtp"))])),
+    ])
+}
+
+// ---- Drafts
+
+fn draft(meta: &Metadata<'_>) -> Result<Plan, String> {
+    let shape = meta.shape()?;
+    if meta.integer("block_size")? != DRAFT_BLOCK {
+        return Err(format!("the engine needs a draft that proposes blocks of {DRAFT_BLOCK}"));
+    }
+    // The file counts the embeddings as layer 0, and the engine starts from the first layer's output.
+    let mut taps = Vec::new();
+    for &layer in meta.integers("target_layers").unwrap_or(&[]) {
+        match usize::try_from(layer).ok().and_then(|it| it.checked_sub(1)) {
+            Some(layer) => taps.push(layer),
+            None => return Err(String::from("the draft reads its target's embeddings, which the engine can't give it")),
+        }
+    }
+    let mask = meta.token("mask").ok_or_else(|| String::from("the draft has no `tokenizer.ggml.mask_token_id`"))?;
+
+    let Some(selector) = meta.gguf.tensor("selector_predecessor.weight") else {
+        if taps.is_empty() {
+            return Err(String::from("the draft has no valid `dflash.target_layers`"));
+        }
+        return dense_draft(Some(meta.gguf), &shape, &taps, mask);
+    };
+    check_hybrid(&shape)?;
+    if taps != HYBRID_TAPS || mask != HYBRID_MASK {
+        return Err(String::from("the engine is built for another draft of this hybrid model"));
+    }
+    let vocab = selector.shape.get(1).copied().unwrap_or(0) as usize;
+    hybrid_draft(Some(meta.gguf), &shape, vocab)
+}
+
+/// Plans the container for a GGUF file, of which `file` is the start.
+pub fn plan(file: &[u8], gguf: &Gguf) -> Result<Plan, String> {
+    let arch = gguf.text(file, "general.architecture").unwrap_or("none");
+    let meta = Metadata { file, gguf, arch };
+    match arch {
+        "qwen3" | "llama" | "mistral" => dense_target(&meta),
+        "muse-glimmer" => hybrid_target(&meta),
+        "qwen35" | "qwen38" | "qwen3next" | "qwen4" | "qwen4exp" => gated_target(&meta),
+        "dflash" => draft(&meta),
+        _ => Err(format!("the CUDA engine has no model for the architecture `{arch}`")),
+    }
+}
+
+/// A draft of zeros for a target container. The engine can't start without a draft, so this one fills its place, for
+/// a caller that generates one token at a time and so never runs it.
+pub fn placeholder_draft(target: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(header) = parse_w4a8_header(target, target.len() as u64) else {
+        return Err(String::from("the target isn't a W4A8 container"));
+    };
+    let table = json::parse(&target[16..header.data_offset as usize])?;
+    let (config, is_hybrid) = match header.kind {
+        W4A8Kind::TargetHybrid => (table.get("config"), true),
+        W4A8Kind::TargetDense => (Some(&table), false),
+        _ => return Err(String::from("the target is a draft")),
+    };
+    let missing = || String::from("the target's metadata is incomplete");
+    let config = config.ok_or_else(missing)?;
+    let size = |name: &str| config.get(name).and_then(|it| it.as_usize()).ok_or_else(missing);
+    let number = |name: &str| config.get(name).and_then(|it| it.as_f64()).ok_or_else(missing);
+    let shape = Shape {
+        layers: DRAFT_LAYERS,
+        width: size("hidden_size")?,
+        ff: size("intermediate_size")?,
+        heads: size("num_attention_heads")?,
+        kv: if is_hybrid { HYBRID_DRAFT_KV } else { size("num_key_value_heads")? },
+        eps: number("rms_norm_eps")?,
+        theta: number("rope_theta")?,
+    };
+    let plan = if is_hybrid {
+        hybrid_draft(None, &shape, size("vocab_size")?)?
+    } else {
+        let taps: Vec<usize> = (0..size("num_hidden_layers")?.min(DRAFT_LAYERS)).collect();
+        dense_draft(None, &shape, &taps, 0)?
+    };
+    let start = plan.header()?;
+    let mut draft = vec![0; plan.size];
+    draft[..start.len()].copy_from_slice(&start);
+    Ok(draft)
+}

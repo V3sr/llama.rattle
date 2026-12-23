@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ℕ, ◌*◌
+from RattleGenerated.Prelude use ◌≡◌
+
+-- A row of packed blocks, 32 activations and one scale for each block, and the half-precision table.
+abbrev pub row_sizes : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+row_sizes block row x d lut = (row ≡ block * d) × (x ≡ 32 * d) × (lut ≡ 65536)

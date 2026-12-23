@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Safety
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.ptx_verify.crate.proofs.Safety use
+    aligned-mul, aligned-sum, cp-async-parity-disjoint, global-access-physical,
+    grid-1d-bounds-and-disjoint, host-separation-non-aliasing, linear-tid-bound,
+    linear-tid-injective, mixed-radix-2d-disjoint, mixed-radix-3d-disjoint,
+    nat-ne-order, nat-trichotomy, parity-split, quotient-uniformity,
+    quotient-uniformity-mod, single-writer-race-free, step-mul, stride-disjoint-1d,
+    taint-join-uniform, two-thread-safety-meta
+from native.List use get_elem?, get_elem?-eq-get_or, lengths
+
+-- Default tactic available to every function contract in crates/ptx_verify/src/.
+pub ruleset default_tactic = (
+    auto, with_lists, lengths, at_bound,
+    aligned-sum, aligned-mul, step-mul,
+    stride-disjoint-1d, mixed-radix-2d-disjoint, mixed-radix-3d-disjoint,
+    cp-async-parity-disjoint, taint-join-uniform, quotient-uniformity-mod
+)

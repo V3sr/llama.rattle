@@ -1,0 +1,130 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.state.types use SpecState
+
+-- ---------------------------------------------------------------------------
+-- Key-value geometry
+-- ---------------------------------------------------------------------------
+
+-- The next chunk of a prompt: all that is left if that is less than 64
+-- tokens, else 128 tokens if as many are left and they end within the 64
+-- slots after the window, else 64.
+abbrev pub prefill_chunk_spec : ℕ → ℕ → ℕ → ℕ
+prefill_chunk_spec off left swa_win =
+  cond (ltb left 64) left
+    (cond (ltb left 128 || ltb swa_win (off + 64)) 64 128)
+
+-- Where a position of a layer starts, in a table of n_layers * max_ctx rows
+-- of stride elements. `space` is one more than the greatest usize, so the
+-- last two tests say that the table's size is a usize.
+abbrev pub kv_slot_spec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+kv_slot_spec space layer position n_layers max_ctx stride =
+  cond (ltb layer n_layers && ltb position max_ctx
+        && ltb (n_layers * max_ctx) space && ltb (n_layers * max_ctx * stride) space)
+    (Some ((layer * max_ctx + position) * stride)) None
+
+-- The packed bytes of a position's keys, for the three widths of a quantized
+-- cache, rounded up to a whole byte.
+abbrev pub kv_quant_row_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+kv_quant_row_spec space head_dim kv_heads bits =
+  cond ((eqb bits 16 || eqb bits 8 || eqb bits 4)
+        && ltb (head_dim * kv_heads) space && ltb (head_dim * kv_heads * bits) space)
+    (Some ((head_dim * kv_heads * bits + 7) / 8)) None
+
+-- Where a layer's recurrent state starts, in a buffer with a live state and
+-- a rollback snapshot of each layer. The last two tests say that the
+-- buffer's size is a usize.
+abbrev pub gdn_state_spec : ℕ → ℕ → ℕ → ℕ → Option ℕ
+gdn_state_spec space layer n_gdn_layers state_bytes =
+  cond (ltb layer n_gdn_layers && ltb 0 state_bytes
+        && ltb (n_gdn_layers * state_bytes) space && ltb (n_gdn_layers * state_bytes * 2) space)
+    (Some (layer * state_bytes)) None
+
+-- ---------------------------------------------------------------------------
+-- Speculative decoding
+-- ---------------------------------------------------------------------------
+
+-- The token that the target model adds after the accepted ones.
+abbrev pub bonus : Bool → ℕ
+bonus bonus_token = cond bonus_token 1 0
+
+-- A commit moves committed_len on by the accepted tokens and the bonus
+-- token, if that stays within max_ctx.
+abbrev pub commit_spec : SpecState → ℕ → Bool → Option SpecState
+commit_spec st accepted bonus_token =
+  let committed = st.committed_len + accepted + bonus bonus_token in
+  let next : SpecState = record { committed_len = committed; max_ctx = st.max_ctx } in
+  cond (leb committed st.max_ctx) (Some next) None
+
+-- How much of the key-value cache holds final tokens. This is the model of a
+-- rollback: what a draft wrote past committed_len is not counted, so it is
+-- as if it were never written.
+abbrev pub valid_kv_len : SpecState → ℕ
+valid_kv_len st = st.committed_len
+
+-- ---------------------------------------------------------------------------
+-- Greedy decoding, one token at a time and with drafts
+-- ---------------------------------------------------------------------------
+
+-- A model is any pair of functions: `step` puts one token into a state, and
+-- `pick` is the token that greedy decoding takes next. Nothing else is
+-- assumed of it, so what is proved here holds for every deterministic model.
+
+-- The first n tokens of ordinary greedy decoding from the state s.
+abbrev pub greedy : {S : Type 0} → (S → ℕ → S) → (S → ℕ) → S → ℕ → List ℕ
+greedy step pick s zero = []
+greedy step pick s (suc n) = pick s ∷ greedy step pick (step s (pick s)) n
+
+-- The state after some tokens.
+abbrev pub feed : {S : Type 0} → (S → ℕ → S) → S → List ℕ → S
+feed step s [] = s
+feed step s (t ∷ ts) = feed step (step s t) ts
+
+-- The picks of a batched pass over a draft, if each row is what the model
+-- picks when it is fed the tokens before that row one by one: one pick for
+-- the state s, then one after each token of the draft. That a real batched
+-- pass gives these picks is the premise `rows_exact` of the theorems. It is
+-- about floating-point kernels, and it is tested, not proved.
+abbrev pub rows : {S : Type 0} → (S → ℕ → S) → (S → ℕ) → S → List ℕ → List ℕ
+rows step pick s [] = pick s ∷ []
+rows step pick s (d ∷ ds) = pick s ∷ rows step pick (step s d) ds
+
+-- The length of the longest prefix on which a draft and the picks agree.
+abbrev pub agreed : List ℕ → List ℕ → ℕ
+agreed [] _ = 0
+agreed (_ ∷ _) [] = 0
+agreed (d ∷ ds) (y ∷ ys) = cond (eqb d y) (suc (agreed ds ys)) 0
+
+-- What one round adds, from a draft and the picks of its rows: the agreed
+-- tokens, and one more that the model picks.
+abbrev pub round : List ℕ → List ℕ → List ℕ
+round ds ys = take (suc (agreed ds ys)) ys
+
+-- All tokens of r rounds. `verify` is the batched pass: the picks for a
+-- state and a draft. The drafter is any function of the rounds left and the
+-- state, so it may be as clever or as wrong as it likes.
+abbrev pub speculate : {S : Type 0} → (S → ℕ → S) → (S → List ℕ → List ℕ) → (ℕ → S → List ℕ) → ℕ → S → List ℕ
+speculate step verify drafter zero s = []
+speculate step verify drafter (suc r) s =
+  round (drafter r s) (verify s (drafter r s))
+    ++ speculate step verify drafter r (feed step s (round (drafter r s) (verify s (drafter r s))))
+
+-- The same for a model whose state is the list of all tokens so far, which
+-- is what a decoder with an exact key-value cache is. `next` is its greedy
+-- pick after a list of tokens.
+abbrev pub snoc : List ℕ → ℕ → List ℕ
+snoc h t = h ++ [ t ]
+
+abbrev pub greedy_after : (List ℕ → ℕ) → List ℕ → ℕ → List ℕ
+greedy_after next h n = greedy snoc next h n
+
+abbrev pub rows_after : (List ℕ → ℕ) → List ℕ → List ℕ → List ℕ
+rows_after next h ds = rows snoc next h ds

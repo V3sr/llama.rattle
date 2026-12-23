@@ -1,0 +1,21 @@
+{
+  "model":"NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-MXFP4.gguf", "moe":{"live":true}, "np":1, "sampling":"greedy",
+  "warmup_pass":{"prefill_tokens":6, "prefill_ns":9036285322, "prefill_tokens_per_second":0.6639896579396655,
+  "decode_tokens":31, "decode_ns":16326863005, "decode_tokens_per_second":1.8987113440289445,
+  "mixed_rows":0, "mixed_ns":0, "padded_rows":0,
+  "route_reads":1036,
+  "cache_hits":7412, "cache_misses":2948, "cache_hit_rate":0.7154440154440155,
+  "host_cache_hits":0, "demotions":0, "disk_reads":2948,
+  "tier1_hit_rate":0.7154440154440155, "tier2_hit_rate":0, "tier3_miss_rate":0.2845559845559846},
+  "prefill_tokens":6, "prefill_ns":122409677, "prefill_tokens_per_second":49.01573263688948,
+  "decode_tokens":31, "decode_ns":583350338, "decode_tokens_per_second":53.14130802817843,
+  "mixed_rows":0, "mixed_ns":0, "padded_rows":0,
+  "route_reads":0,
+  "cache_hits":10360, "cache_misses":0, "cache_hit_rate":1,
+  "host_cache_hits":0, "demotions":0, "disk_reads":0,
+  "tier1_hit_rate":1, "tier2_hit_rate":0, "tier3_miss_rate":0,
+  "cache_bytes":16915562496, "host_cache_bytes":0,
+  "cached_before_kib":522880, "cached_after_kib":636852, "cached_delta_kib":113972,
+  "peak_rss_mib":329.2109375, "vram_delta_mib":19206, "pin_bytes":66846720,
+  "sequences":[{"prompt":"The capital of France is","prompt_ids":[1, 2599, 9056, 1398, 10188, 1460],"output":" Paris. It is the largest city in France and one of the most visited cities in the world. Paris is known for its iconic landmarks such as the Eiffel Tower","output_ids":[13125, 1046, 3339, 1460, 1327, 24996, 11205, 1320, 10188, 1413, 2906, 1398, 1327, 4633, 39062, 31052, 1320, 1327, 7451, 1046, 13125, 1460, 10540, 1476, 3644, 140680, 182055, 4078, 1569, 1327, 208758, 62802],"top1_logits":[17.533825, 16.5424, 16.203352, 21.086956, 18.394032, 18.31188, 20.496618, 22.441826, 21.059837, 19.187809, 19.857626, 23.060629, 22.849703, 21.770767, 20.15916, 22.269453, 23.279179, 24.071917, 23.766432, 19.56371, 20.22266, 21.395895, 21.481901, 23.44677, 24.299335, 19.378174, 24.428455, 22.852741, 24.064587, 23.512001, 23.330328, 24.644314]}]
+}

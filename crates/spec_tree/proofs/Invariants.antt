@@ -1,0 +1,204 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.spec_tree.crate.given use mask-impl-TreePlan-from_parents-given, mask-impl-TreeStep-bytes-given, mask-is_valid_tree-given, mask-put-given,
+    suffix-chain-given, suffix-impl-SuffixIndex-agreement-given,
+    suffix-impl-SuffixIndex-find-given, suffix-impl-SuffixIndex-observe-given, suffix-impl-SuffixIndex-run_from-given,
+    suffix-keep-given, suffix-leaves_at-given, suffix-shared-given, suffix-spine_for-given, tree-branching-given, tree-build-given,
+    tree-expand-given, tree-fork_at-given, tree-is_flat-given, tree-merge-given, tree-rise-given, tree-sink-given,
+    verify-couple-given, verify-draw_children-given, verify-find_child-given, verify-load-given,
+    verify-pick-given, verify-residual-given, verify-shift_for-given, verify-verify_coupled-given,
+    verify-verify_greedy-given
+from Rattle.spec_tree.specs use all_under, no_child, path_down, path_follows, rising, sinking, survival_falls, total, valid_tree
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, false, length, min, true, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌^◌, ◌⊎◌
+from native.List use get_elem?, take
+from std.List use Perm
+
+abbrev pub mask-is_valid_tree {𝓁} : mask-is_valid_tree-given {𝓁, _}
+mask-is_valid_tree = record {
+    loop-i = λ now. (1 ≤ now.i) × (now.i ≤ now.n_nodes) × (now.n_nodes ≤ 64) × (now.n_nodes ≤ length now.parents.now)
+        × (get_elem? now.parents.now 0 ≡ Some 0)
+        × ((j p : ℕ) → 0 < j → j < now.i → get_elem? now.parents.now j ≡ Some p → p < j);
+    loop-i-measure = λ now. now.n_nodes - now.i;
+}
+
+-- The first i nodes are the ones asked for.
+abbrev pub mask-impl-TreePlan-from_parents {𝓁} : mask-impl-TreePlan-from_parents-given {𝓁, _}
+mask-impl-TreePlan-from_parents = record {
+    loop-i = λ now. (1 ≤ now.i) × (now.i ≤ now.n_nodes) × (now.plan.n_nodes ≡ now.i)
+        × valid_tree now.parents.now now.n_nodes × (now.n_nodes ≤ length now.tokens.now)
+        × ((j : ℕ) → j < now.i → get_elem? now.plan.parents j ≡ get_elem? now.parents.now j)
+        × ((j : ℕ) → j < now.i → get_elem? now.plan.tokens j ≡ get_elem? now.tokens.now j);
+    loop-i-measure = λ now. now.n_nodes - now.i;
+}
+
+abbrev pub tree-branching {𝓁} : tree-branching-given {𝓁, _}
+tree-branching = record {
+    rank = λ now. (1 ≤ now.ranks) × (now.ranks ≤ 4) × (now.mass ≤ 2 ^ 30);
+    rank-measure = λ now. 4 - now.ranks;
+}
+
+-- The key at `at` is the only one that may be out of its place.
+abbrev pub tree-rise {𝓁} : tree-rise-given {𝓁, _}
+tree-rise = record {
+    loop-at = λ now. rising now.keys.old now.at × (now.at < length now.keys.old)
+        × Perm now.keys.old now.args.keys.old
+        × ((top : ℕ) → all_under top now.args.keys.old → all_under top now.keys.old);
+    loop-at-measure = λ now. now.at;
+}
+
+abbrev pub tree-sink {𝓁} : tree-sink-given {𝓁, _}
+tree-sink = record {
+    loop-at = λ now. sinking now.keys.old now.at × Perm now.keys.old now.args.keys.old
+        × ((top : ℕ) → all_under top now.args.keys.old → all_under top now.keys.old);
+    loop-at-measure = λ now. length now.keys - now.at;
+}
+
+abbrev pub tree-merge {𝓁} : tree-merge-given {𝓁, _}
+tree-merge = record { same = λ now. now.i ≤ now.n; same-measure = λ now. now.n - now.i; }
+
+abbrev pub tree-expand {𝓁} : tree-expand-given {𝓁, _}
+tree-expand = record {
+    ranks = λ now. (now.n ≤ 8) × (now.rank ≤ 4);
+    ranks-measure = λ now. 4 - now.rank;
+    branches = λ now. (now.n ≤ 8) × (now.b ≤ 4);
+    branches-measure = λ now. 4 - now.b;
+    offers = λ now. (now.n ≤ 8) × (now.i ≤ now.n);
+    offers-measure = λ now. now.n - now.i;
+}
+
+abbrev pub tree-is_flat {𝓁} : tree-is_flat-given {𝓁, _}
+tree-is_flat = record {
+    levels = λ now. (now.low ≤ now.high) × (now.i ≤ length now.levels.now);
+    levels-measure = λ now. length now.levels - now.i;
+}
+
+abbrev pub tree-build {𝓁} : tree-build-given {𝓁, _}
+tree-build = record {
+    grow = λ now. survival_falls now.plan.parents now.survival now.plan.n_nodes × (now.budget ≤ 64)
+        × (now.plan.n_nodes ≤ now.budget ⊎ now.plan.n_nodes ≡ 1);
+    grow-measure = λ now. now.budget - now.plan.n_nodes;
+}
+
+abbrev pub verify-find_child {𝓁} : verify-find_child-given {𝓁, _}
+verify-find_child = record {
+    scan = λ now. (now.parent < now.i) × (now.i ≤ now.n)
+        × no_child now.plan.now.parents now.plan.now.tokens now.parent now.token now.i;
+    scan-measure = λ now. now.n - now.i;
+}
+
+-- The path so far ends at `at`.
+abbrev pub verify-verify_greedy {𝓁} : verify-verify_greedy-given {𝓁, _}
+verify-verify_greedy = record {
+    walk = λ now. path_down now.plan.now.parents now.plan.now.n_nodes now.nodes now.len
+        × path_follows now.plan.now.tokens now.target.now now.nodes now.len
+        × (get_elem? now.nodes (now.len - 1) ≡ Some now.at) × (now.at < now.plan.now.n_nodes);
+    walk-measure = λ now. now.plan.n_nodes - now.at;
+}
+
+abbrev pub verify-pick {𝓁} : verify-pick-given {𝓁, _}
+verify-pick = record {
+    scan = λ now. (now.i ≤ length now.weights.now) × (now.left + total (take now.i now.weights.now) ≡ now.ticket);
+    scan-measure = λ now. length now.weights - now.i;
+}
+
+abbrev pub verify-shift_for {𝓁} : verify-shift_for-given {𝓁, _}
+verify-shift_for = record { fit = λ now. now.shift ≤ 88; fit-measure = λ now. 88 - now.shift; }
+
+abbrev pub verify-load {𝓁} : verify-load-given {𝓁, _}
+verify-load = record {
+    sum = λ now. now.i ≤ length now.row.now;
+    sum-measure = λ now. length now.row - now.i;
+    copy = λ now. (now.i ≤ length now.row.now) × (now.total ≤ 2 ^ 40);
+    copy-measure = λ now. length now.row - now.i;
+}
+
+abbrev pub verify-residual {𝓁} : verify-residual-given {𝓁, _}
+verify-residual = record {
+    sum = λ now. now.i ≤ length now.p.old;
+    sum-measure = λ now. length now.p - now.i;
+    write = λ now. (length now.p.old ≡ length now.args.p.old) × (now.total ≤ 2 ^ 40);
+    write-measure = λ now. length now.p - now.i;
+}
+
+abbrev pub verify-couple {𝓁} : verify-couple-given {𝓁, _}
+verify-couple = record {
+    children = λ now. (now.p_total ≤ 2 ^ 40) × (now.q_total ≤ 2 ^ 40);
+    children-measure = λ now. length now.children - now.i;
+}
+
+abbrev pub verify-draw_children {𝓁} : verify-draw_children-given {𝓁, _}
+verify-draw_children = record { draws = λ now. now.n ≤ 4; draws-measure = λ now. 4 - now.n; }
+
+abbrev pub verify-verify_coupled {𝓁} : verify-verify_coupled-given {𝓁, _}
+verify-verify_coupled = record {
+    walk = λ now. path_down now.plan.now.parents now.plan.now.n_nodes now.nodes now.len
+        × (get_elem? now.nodes (now.len - 1) ≡ Some now.at) × (now.at < now.plan.now.n_nodes);
+    walk-measure = λ now. now.plan.n_nodes - now.at;
+    scan = λ now. (now.at < now.i) × (now.i ≤ now.n);
+    scan-measure = λ now. now.n - now.i;
+}
+
+abbrev pub mask-impl-TreeStep-bytes {𝓁} : mask-impl-TreeStep-bytes-given {𝓁, _}
+mask-impl-TreeStep-bytes = record { loop-i = λ now. now.i ≤ 64; loop-i-measure = λ now. 64 - now.i; }
+
+abbrev pub mask-put {𝓁} : mask-put-given {𝓁, _}
+mask-put = record { loop-i = λ now. now.i ≤ now.n; loop-i-measure = λ now. now.n - now.i; }
+
+abbrev pub suffix-impl-SuffixIndex-agreement {𝓁} : suffix-impl-SuffixIndex-agreement-given {𝓁, _}
+suffix-impl-SuffixIndex-agreement = record {
+    back = λ now. (now.n ≤ 64) × (now.n ≤ now.end)
+        × ((k : ℕ) → k < now.n →
+             get_elem? now.self.now.ring ((now.end - 1 - k) % 8192) ≡ get_elem? now.self.now.ring ((now.last - 1 - k) % 8192));
+    back-measure = λ now. 64 - now.n;
+}
+
+abbrev pub suffix-impl-SuffixIndex-run_from {𝓁} : suffix-impl-SuffixIndex-run_from-given {𝓁, _}
+suffix-impl-SuffixIndex-run_from = record { run = λ now. now.n ≤ 64; run-measure = λ now. 64 - now.n; }
+
+abbrev pub suffix-impl-SuffixIndex-find {𝓁} : suffix-impl-SuffixIndex-find-given {𝓁, _}
+suffix-impl-SuffixIndex-find = record {
+    look = λ now. (now.found.n ≤ 4) × (now.looks ≤ 64);
+    look-measure = λ now. 64 - now.looks;
+    rates = λ now. (now.found.n ≤ 4) × (now.i ≤ 4);
+    rates-measure = λ now. 4 - now.i;
+}
+
+abbrev pub suffix-impl-SuffixIndex-observe {𝓁} : suffix-impl-SuffixIndex-observe-given {𝓁, _}
+suffix-impl-SuffixIndex-observe = record {
+    lead = λ now. now.d ≤ 64;
+    lead-measure = λ now. 64 - now.d;
+    others = λ now. now.b ≤ 4;
+    others-measure = λ now. 4 - now.b;
+}
+
+abbrev pub suffix-shared {𝓁} : suffix-shared-given {𝓁, _}
+suffix-shared = record { same = λ now. now.n ≤ 64; same-measure = λ now. 64 - now.n; }
+
+abbrev pub suffix-keep {𝓁} : suffix-keep-given {𝓁, _}
+suffix-keep = record {
+    known = λ now. (now.i ≤ 4) × (now.found.old.n ≤ 4);
+    known-measure = λ now. 4 - now.i;
+    close = λ now. (now.j ≤ 4) × (1 ≤ now.found.old.n) × (now.found.old.n ≤ 4);
+    close-measure = λ now. 4 - now.j;
+    spot = λ now. (now.spot ≤ 4) × (now.found.old.n ≤ 4);
+    spot-measure = λ now. 4 - now.spot;
+    shift = λ now. (now.j ≤ 3) × (now.found.old.n ≤ 4);
+    shift-measure = λ now. now.j;
+}
+
+abbrev pub suffix-spine_for {𝓁} : suffix-spine_for-given {𝓁, _}
+suffix-spine_for = record { others = λ now. now.b ≤ 4; others-measure = λ now. 4 - now.b; }
+
+abbrev pub suffix-chain {𝓁} : suffix-chain-given {𝓁, _}
+suffix-chain = record {
+    nodes = λ now. (now.i ≤ 64) × (now.plan.n_nodes ≡ now.i + 1) × (now.plan.n_nodes ≤ now.rows ⊎ now.plan.n_nodes ≡ 1);
+    nodes-measure = λ now. 64 - now.i;
+}
+
+abbrev pub suffix-leaves_at {𝓁} : suffix-leaves_at-given {𝓁, _}
+suffix-leaves_at = record { others = λ now. now.b ≤ 4; others-measure = λ now. 4 - now.b; }
+
+abbrev pub tree-fork_at {𝓁} : tree-fork_at-given {𝓁, _}
+tree-fork_at = record { look = λ now. (now.b ≤ 4) × (now.rival ≤ 2 ^ 30); look-measure = λ now. 4 - now.b; }

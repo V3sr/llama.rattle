@@ -1,0 +1,26 @@
+-- Sums of weights, for the draws of verify.rt.
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_at
+from Rattle.spec_tree.specs use total
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], length, refl, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, take
+from std.Path use ap, ◌∙◌
+
+total-last : (weights : List ℕ) (x : ℕ) → total (weights ++ [ x ]) ≡ total weights + x
+total-last [] x = omega
+total-last (w ∷ rest) x = omega (total-last rest x)
+
+-- One weight more in a sum.
+pub total-step : (weights : List ℕ) (i x : ℕ) → get_elem? weights i ≡ Some x →
+    total (take (i + 1) weights) ≡ total (take i weights) + x
+total-step weights i x is =
+    ap total (ap (λ n. take n weights) (one_more i) ∙ take_at weights i is) ∙ total-last (take i weights) x
+  where
+    one_more : (n : ℕ) → n + 1 ≡ suc n
+    one_more n = omega
+
+pub total-all : (weights : List ℕ) (i : ℕ) → length weights ≤ i → total (take i weights) ≡ total weights
+total-all [] zero _ = refl
+total-all [] (suc _) _ = refl
+total-all (_ ∷ _) zero short = absurd (omega only short)
+total-all (w ∷ rest) (suc i) short = omega (total-all rest i (omega (short)))

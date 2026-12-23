@@ -1,0 +1,14 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], false, true, ℕ, ◌∷◌
+from RattleIeee.Float use Float
+from Rattle.core.specs.Numbers.Bits use to_f32
+
+-- Minus infinity, by its encoding: a sign, eight ones and a zero fraction.
+abbrev pub masked : Float
+masked = to_f32 4286578688
+
+-- How many of a mask's tokens are allowed.
+abbrev pub count_allowed : List Bool → ℕ
+count_allowed [] = zero
+count_allowed (true ∷ rest) = suc (count_allowed rest)
+count_allowed (false ∷ rest) = count_allowed rest

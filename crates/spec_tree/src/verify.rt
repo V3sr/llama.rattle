@@ -1,0 +1,397 @@
+//! What the target keeps of a drafted tree.
+//!
+//! The target scores every node in one pass. `verify_greedy` then walks down
+//! from the root for as long as the drafted child is what the target chose.
+//! That holds for sampling too if each choice is one draw from the target's
+//! own distribution at that node: the output is then those very draws, so it
+//! has the target's distribution whatever the tree is.
+//!
+//! `verify_coupled` does sequential rejection instead, which keeps more nodes
+//! if the children were *sampled* from the drafter. For children that were
+//! chosen, as the heap does, the rule min(1, p/q) would be biased: they are
+//! not draws from q. `Proposal::Fixed` is the rule for those.
+//!
+//! Distributions are integer weights, and the residual is exact until a sum
+//! passes 2^40, so all machines agree on every draw.
+
+use crate::mask::TreePlan;
+
+ghost { from native.List use get_elem? as item_at, take };
+
+/// The path that the target keeps, and the token that it adds after it.
+#[derive(Copy, Clone)]
+pub struct Accepted {
+    /// The nodes of the path, root first.
+    pub nodes: [u8; 64],
+    pub len: usize,
+    /// What the target itself emits after the last node of the path.
+    pub bonus: u32,
+}
+
+/// The first child of a node that has this token.
+pub fn find_child(plan: &TreePlan, parent: usize, token: u32) -> Option<usize>
+    requires { parent < plan.now.n_nodes }
+    ensures hit {
+        (c : ℕ) → result ≡ Some c →
+          (parent < c) × (c < plan.now.n_nodes) × (item_at plan.now.parents c ≡ Some parent)
+          × (item_at plan.now.tokens c ≡ Some token)
+    }
+    ensures miss { result ≡ None → specs.no_child plan.now.parents plan.now.tokens parent token plan.now.n_nodes }
+{
+    let n = plan.n_nodes as usize;
+    let mut i = parent + 1;
+    'scan: while i < n {
+        if plan.parents[i] as usize == parent && plan.tokens[i] == token {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The longest path whose every token is what the target chose after the
+/// node above it, and the target's choice after the last node.
+///
+/// `target[i]` is the target's choice after node i: its argmax, or one draw
+/// from its distribution there.
+pub fn verify_greedy(plan: &TreePlan, target: &[u32]) -> Accepted
+    requires { plan.now.n_nodes ≤ length target.now }
+    ensures path { specs.path_down plan.now.parents plan.now.n_nodes result.nodes result.len }
+    ensures follows { specs.path_follows plan.now.tokens target.now result.nodes result.len }
+    ensures ends { specs.path_ends plan.now.parents plan.now.tokens target.now plan.now.n_nodes result.nodes result.len result.bonus }
+{
+    let mut nodes = [0u8; 64];
+    let mut len = 1usize;
+    let mut at = 0usize;
+    'walk: loop {
+        let bonus = target[at];
+        let Some(child) = find_child(plan, at, bonus) else {
+            return Accepted { nodes, len, bonus };
+        };
+        nodes[len] = child as u8;
+        len += 1;
+        at = child;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draws
+// ---------------------------------------------------------------------------
+
+/// A fixed sequence of random words from a seed (splitmix64).
+#[derive(Copy, Clone)]
+pub struct Draws {
+    state: u64,
+}
+
+impl Draws {
+    pub fn new(seed: u64) -> Draws {
+        Draws { state: seed }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    // A number below `end`, each as likely to within one part in 2^64.
+    fn below(&mut self, end: u64) -> u64
+        ensures { 0 < end → result < end }
+    {
+        let word = self.next();
+        ((word as u128 * end as u128) >> 64) as u64
+    }
+
+    // Whether an event of chance part / whole happens. Always if they are equal.
+    fn happens(&mut self, part: u128, whole: u128) -> bool
+        requires { part ≤ 2 ^ 80 × whole ≤ 2 ^ 80 }
+    {
+        let ticket = (self.next() >> 17) as u128;
+        ticket * whole < part * (1u128 << 47)
+    }
+}
+
+/// The index that a ticket falls on: weight i has the tickets from the sum of
+/// the weights before it up to that sum and its own. None if the ticket is
+/// not below the sum of all.
+pub fn pick(weights: &[u64], ticket: u64) -> Option<usize>
+    ensures hit {
+        (i : ℕ) → result ≡ Some i →
+          (i < length weights.now) × (specs.total (take i weights.now) ≤ ticket)
+          × (ticket < specs.total (take (i + 1) weights.now))
+    }
+    ensures miss { result ≡ None → specs.total weights.now ≤ ticket }
+{
+    let mut left = ticket;
+    let mut i = 0usize;
+    'scan: while i < weights.len() {
+        let weight = weights[i];
+        if left < weight {
+            return Some(i);
+        }
+        left -= weight;
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Coupling
+// ---------------------------------------------------------------------------
+
+/// The most that the weights of a loaded distribution sum to, 2^40.
+pub const MASS: u64 = 1 << 40;
+
+#[inline(always)]
+fn at_most_mass(weight: u128) -> u64
+    ensures small { result ≤ 2 ^ 40 }
+    ensures same { weight ≤ 2 ^ 40 → result ≡ weight }
+{
+    if weight > MASS as u128 { MASS } else { weight as u64 }
+}
+
+/// The weight of a probability, in units of 2^-40 and rounded down. It reads
+/// the bits of the float, so it is the same on every machine. Negative
+/// numbers and NaN weigh nothing.
+pub fn weight_of(probability: f32) -> u64
+    ensures { result ≤ 2 ^ 40 }
+{
+    let bits = probability.to_bits();
+    let exponent = (bits >> 23) & 255;
+    if bits >> 31 == 1 || exponent == 0 || exponent == 255 {
+        return 0;
+    }
+    if exponent >= 127 {
+        return MASS;
+    }
+    let digits = ((bits & 0x7f_ffff) | 0x80_0000) as u128;
+    if exponent >= 110 {
+        at_most_mass(digits << (exponent - 110))
+    } else {
+        at_most_mass(digits >> (110 - exponent))
+    }
+}
+
+/// Parts the target's weight for one token into what the drafter's proposal
+/// covers and what is left over, both in units of 1 / (p_total * q_total).
+/// Nothing is lost: over all proposals the token is emitted exactly as often
+/// as the target would.
+pub fn part(p: u64, p_total: u64, q: u64, q_total: u64) -> (u128, u128)
+    requires { p ≤ 2 ^ 40 × p_total ≤ 2 ^ 40 × q ≤ 2 ^ 40 × q_total ≤ 2 ^ 40 }
+    ensures conserved { result.0 + result.1 ≡ p * q_total }
+    ensures covered { result.0 ≤ q * p_total }
+    ensures maximal { result.0 ≡ p * q_total ⊎ result.0 ≡ q * p_total }
+    ensures small { result.0 ≤ 2 ^ 80 × result.1 ≤ 2 ^ 80 }
+{
+    let wanted = p as u128 * q_total as u128;
+    let offered = q as u128 * p_total as u128;
+    if wanted <= offered { (wanted, 0) } else { (offered, wanted - offered) }
+}
+
+// By how many bits to shift so that this sum is at most MASS.
+fn shift_for(sum: u128) -> u32
+    ensures { result ≤ 88 }
+{
+    let mut shift = 0u32;
+    'fit: while shift < 88 && (sum >> shift) > MASS as u128 {
+        shift += 1;
+    }
+    shift
+}
+
+// Weights that sum to at most MASS, and their sum.
+pub(crate) fn load(row: &[u64]) -> (Vec<u64>, u64)
+    ensures { result.1 ≤ 2 ^ 40 }
+{
+    let mut sum = 0u128;
+    let mut i = 0usize;
+    'sum: while i < row.len() {
+        sum = sum.saturating_add(row[i] as u128);
+        i += 1;
+    }
+    let shift = shift_for(sum);
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    let mut i = 0usize;
+    'copy: while i < row.len() {
+        let weight = at_most_mass(row[i] as u128 >> shift);
+        out.push(weight);
+        total = at_most_mass(total as u128 + weight as u128);
+        i += 1;
+    }
+    (out, total)
+}
+
+// Takes what the proposal covered out of the target's weights: what is left
+// is max(p - q, 0), up to a factor. The new sum is given.
+pub(crate) fn residual(p: &mut Vec<u64>, p_total: u64, q: &[u64], q_total: u64) -> u64
+    requires { p_total ≤ 2 ^ 40 × q_total ≤ 2 ^ 40 }
+    ensures sum { result ≤ 2 ^ 40 }
+    ensures size { length p.new ≡ length p.old }
+{
+    let mut sum = 0u128;
+    let mut i = 0usize;
+    'sum: while i < p.len() {
+        let drafted = if i < q.len() { q[i] } else { 0 };
+        let (_, left) = part(at_most_mass(p[i] as u128), p_total, at_most_mass(drafted as u128), q_total);
+        sum = sum.saturating_add(left);
+        i += 1;
+    }
+    let shift = shift_for(sum);
+    let mut total = 0u64;
+    let mut i = 0usize;
+    'write: while i < p.len() {
+        let drafted = if i < q.len() { q[i] } else { 0 };
+        let (_, left) = part(at_most_mass(p[i] as u128), p_total, at_most_mass(drafted as u128), q_total);
+        let weight = at_most_mass(left >> shift);
+        p[i] = weight;
+        total = at_most_mass(total as u128 + weight as u128);
+        i += 1;
+    }
+    total
+}
+
+/// Where the children of a node came from.
+#[derive(Copy, Clone)]
+pub enum Proposal<'a> {
+    /// They were chosen, not drawn: the heap's, or a suffix match's. Child i
+    /// is kept as often as the target emits it, given that it emitted none
+    /// of the children before it.
+    Fixed,
+    /// They were drawn from these weights one after the other, without
+    /// putting any back, and are in the order of the draws.
+    Sampled(&'a [u64]),
+}
+
+/// How a node goes on.
+#[derive(Copy, Clone)]
+pub enum Coupled {
+    /// The target keeps this child.
+    Child(usize),
+    /// It keeps none, and emits this token.
+    Own(u32),
+}
+
+/// Tries the children of a node in order, so that the token which follows has
+/// exactly the target's distribution. `target` has the target's weight for
+/// each token. None if it has no weight at all.
+pub fn couple(target: &[u64], proposal: Proposal<'_>, children: &[u32], draws: &mut Draws) -> Option<Coupled>
+    ensures {
+        (c : ℕ) → result ≡ Some (types.Child c) → c < length children.now
+    }
+{
+    let (mut p, mut p_total) = load(target);
+    if p_total == 0 {
+        return None;
+    }
+    let (sampled, (mut q, mut q_total)) = match proposal {
+        Proposal::Fixed => (false, (Vec::new(), 0)),
+        Proposal::Sampled(row) => (true, load(row)),
+    };
+    let mut i = 0usize;
+    'children: while i < children.len() {
+        let token = children[i] as usize;
+        if token < p.len() {
+            let wanted = at_most_mass(p[token] as u128);
+            if !sampled {
+                if draws.happens(wanted as u128, p_total as u128) {
+                    return Some(Coupled::Child(i));
+                }
+                p[token] = 0;
+                p_total = p_total.saturating_sub(wanted);
+            } else if token < q.len() && q[token] > 0 {
+                let drafted = at_most_mass(q[token] as u128);
+                let (covered, _) = part(wanted, p_total, drafted, q_total);
+                if draws.happens(covered, drafted as u128 * p_total as u128) {
+                    return Some(Coupled::Child(i));
+                }
+                p_total = residual(&mut p, p_total, &q, q_total);
+                q[token] = 0;
+                q_total = q_total.saturating_sub(drafted);
+            }
+        }
+        i += 1;
+    }
+    let token = pick(&p, draws.below(p_total))?;
+    if token > u32::MAX as usize {
+        return None;
+    }
+    Some(Coupled::Own(token as u32))
+}
+
+/// Draws up to `k` children of a node from the drafter's weights, without
+/// putting any back. Gives them and how many there are. How many to ask for
+/// may depend on the weights, but not on what was drawn.
+pub fn draw_children(drafter: &[u64], k: usize, draws: &mut Draws) -> ([u32; 4], usize)
+    ensures { result.1 ≤ 4 }
+{
+    let (mut q, mut total) = load(drafter);
+    let mut out = [0u32; 4];
+    let mut n = 0usize;
+    'draws: while n < 4 && n < k && total > 0 {
+        let Some(token) = pick(&q, draws.below(total)) else { break };
+        if token > u32::MAX as usize {
+            break;
+        }
+        out[n] = token as u32;
+        n += 1;
+        total = total.saturating_sub(q[token]);
+        q[token] = 0;
+    }
+    (out, n)
+}
+
+// The weights of one node.
+fn row_of(all: &[u64], node: usize, vocab: usize) -> Option<&[u64]> {
+    let start = node.checked_mul(vocab)?;
+    let end = start.checked_add(vocab)?;
+    all.get(start..end)
+}
+
+/// Walks down the tree by `couple`. Row i of `target` has the target's
+/// weights after node i, and row i of `drafter`, if the children were drawn,
+/// the weights that node i's were drawn from. None if a row that is needed is
+/// missing, or has no weight.
+pub fn verify_coupled(
+    plan: &TreePlan,
+    target: &[u64],
+    drafter: Option<&[u64]>,
+    vocab: usize,
+    draws: &mut Draws,
+) -> Option<Accepted>
+    ensures path {
+        (it : _) → result ≡ Some it → specs.path_down plan.now.parents plan.now.n_nodes it.nodes it.len
+    }
+{
+    let n = plan.n_nodes as usize;
+    let mut nodes = [0u8; 64];
+    let mut len = 1usize;
+    let mut at = 0usize;
+    'walk: loop {
+        let row = row_of(target, at, vocab)?;
+        let proposal = match drafter {
+            None => Proposal::Fixed,
+            Some(all) => Proposal::Sampled(row_of(all, at, vocab)?),
+        };
+        let mut children = Vec::new();
+        let mut i = at + 1;
+        'scan: while i < n {
+            if plan.parents[i] as usize == at {
+                children.push(plan.tokens[i]);
+            }
+            i += 1;
+        }
+        match couple(row, proposal, &children, draws)? {
+            Coupled::Own(bonus) => return Some(Accepted { nodes, len, bonus }),
+            Coupled::Child(c) => {
+                let child = find_child(plan, at, children[c])?;
+                nodes[len] = child as u8;
+                len += 1;
+                at = child;
+            }
+        }
+    }
+}

@@ -1,0 +1,81 @@
+//! How many weights and bytes a block, a row and a matrix hold.
+
+use crate::types::QuantKind;
+
+/// The weights in a block: 1, 32 or 256.
+#[total]
+pub fn quant_block_elems(kind: QuantKind) -> usize
+    ensures value { result ≡ specs.block_elems kind }
+    ensures positive { 0 < result }
+{
+    match kind {
+        QuantKind::F32 | QuantKind::F16 | QuantKind::BF16 => 1,
+        QuantKind::Q4_0
+        | QuantKind::Q4_1
+        | QuantKind::Q5_0
+        | QuantKind::Q5_1
+        | QuantKind::Q8_0
+        | QuantKind::IQ4_NL
+        | QuantKind::MXFP4 => 32,
+        QuantKind::Q2_K
+        | QuantKind::Q3_K
+        | QuantKind::Q4_K
+        | QuantKind::Q5_K
+        | QuantKind::Q6_K
+        | QuantKind::IQ2_XXS
+        | QuantKind::IQ2_XS
+        | QuantKind::IQ3_XXS
+        | QuantKind::IQ3_S
+        | QuantKind::IQ4_XS => 256,
+    }
+}
+
+/// The bytes in a block.
+#[total]
+pub fn quant_block_bytes(kind: QuantKind) -> usize
+    ensures value { result ≡ specs.block_bytes kind }
+    ensures positive { 0 < result }
+{
+    match kind {
+        QuantKind::F32 => 4,
+        QuantKind::F16 | QuantKind::BF16 => 2,
+        QuantKind::Q4_0 | QuantKind::IQ4_NL => 18,
+        QuantKind::Q4_1 => 20,
+        QuantKind::Q5_0 => 22,
+        QuantKind::Q5_1 => 24,
+        QuantKind::Q8_0 => 34,
+        QuantKind::Q2_K => 84,
+        QuantKind::Q3_K | QuantKind::IQ3_S => 110,
+        QuantKind::Q4_K => 144,
+        QuantKind::Q5_K => 176,
+        QuantKind::Q6_K => 210,
+        QuantKind::IQ2_XXS => 66,
+        QuantKind::IQ2_XS => 74,
+        QuantKind::IQ3_XXS => 98,
+        QuantKind::IQ4_XS => 136,
+        QuantKind::MXFP4 => 17,
+    }
+}
+
+/// The bytes of a row of `n_elems` weights. It is `None` if they aren't whole
+/// blocks, or if the size doesn't fit a `usize`, and for no other reason.
+#[total]
+pub fn quant_row_bytes(kind: QuantKind, n_elems: usize) -> Option<usize>
+    ensures { result ≡ specs.row_bytes (2 ^ usize_bits) kind n_elems }
+{
+    let elems = quant_block_elems(kind);
+    if n_elems % elems != 0 {
+        return None;
+    }
+    (n_elems / elems).checked_mul(quant_block_bytes(kind))
+}
+
+/// The bytes of a matrix whose rows each start at a new block. It is `None` if
+/// a row has no size, or if the total doesn't fit a `usize`.
+#[total]
+pub fn quant_matrix_bytes(kind: QuantKind, n_rows: usize, n_cols: usize) -> Option<usize>
+    ensures { result ≡ specs.matrix_bytes (2 ^ usize_bits) kind n_rows n_cols }
+{
+    let Some(row) = quant_row_bytes(kind, n_cols) else { return None };
+    n_rows.checked_mul(row)
+}

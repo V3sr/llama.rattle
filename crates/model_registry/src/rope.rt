@@ -1,0 +1,167 @@
+//! Rotary position embeddings: which part of a head turns, and how fast.
+//!
+//! The formulas are ggml's, computed in `f64` and rounded once.
+#![dialect(Rust)]
+
+use std::f64::consts::PI;
+
+/// Which head values make a pair that turns together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RopeLayout {
+    /// Neighbours, ggml's `NORM`.
+    Neighbours,
+    /// A value and the one half the rotated part further on, ggml's `NEOX`.
+    Halves,
+    /// As `Halves`, with the pairs shared out over time, height and width. In
+    /// text all three positions are equal, so it's the same as `Halves` there.
+    Sections { sections: [usize; 4], interleaved: bool },
+}
+
+/// How a layer's frequencies differ from `base ^ (-2i / n)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RopeMode {
+    Standard,
+    /// Every position is divided by `factor`.
+    Linear { factor: f64 },
+    /// Slow pairs are divided by `factor`, fast ones are kept, with a ramp between.
+    Yarn { factor: f64, original_context: usize, beta_fast: f64, beta_slow: f64, ext_factor: f64 },
+    /// Llama 3.1's bands. GGUF files hold the result as `rope_freqs.weight`.
+    Llama3Scaled { factor: f64, low_freq_factor: f64, high_freq_factor: f64, original_context: usize },
+    /// `Standard`, over fewer dimensions than the head has.
+    PartialRope,
+    /// The layer has no rotary positions.
+    NoPE,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RopeConfig {
+    pub mode: RopeMode,
+    pub layout: RopeLayout,
+    /// The width of a head's key.
+    pub head_dims: usize,
+    /// How many of them turn. It is 0 for `NoPE`.
+    pub rotated_dims: usize,
+    pub freq_base: f64,
+    /// What the sines and cosines are multiplied by. Only YaRN and LongRoPE
+    /// have something other than 1.
+    pub magnitude: f64,
+}
+
+impl RopeConfig {
+    pub fn nope(head_dims: usize) -> RopeConfig {
+        RopeConfig {
+            mode: RopeMode::NoPE,
+            layout: RopeLayout::Neighbours,
+            head_dims,
+            rotated_dims: 0,
+            freq_base: 0.0,
+            magnitude: 1.0,
+        }
+    }
+
+    /// Checks that the frequencies are defined: an even number of dimensions
+    /// within the head, a base above 1 and positive factors.
+    pub fn is_valid(&self) -> bool {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        let mode = match self.mode {
+            RopeMode::NoPE => return self.rotated_dims == 0,
+            RopeMode::Standard => self.rotated_dims == self.head_dims,
+            RopeMode::PartialRope => self.rotated_dims < self.head_dims,
+            RopeMode::Linear { factor } => positive(factor),
+            RopeMode::Yarn { factor, original_context, beta_fast, beta_slow, ext_factor } => {
+                positive(factor)
+                    && original_context > 0
+                    && positive(beta_fast)
+                    && positive(beta_slow)
+                    && ext_factor.is_finite()
+            }
+            RopeMode::Llama3Scaled { factor, low_freq_factor, high_freq_factor, original_context } => {
+                positive(factor)
+                    && positive(low_freq_factor)
+                    && high_freq_factor.is_finite()
+                    && high_freq_factor > low_freq_factor
+                    && original_context > 0
+            }
+        };
+        mode && self.rotated_dims > 0
+            && self.rotated_dims % 2 == 0
+            && self.rotated_dims <= self.head_dims
+            && self.freq_base.is_finite()
+            && self.freq_base > 1.0
+            && positive(self.magnitude)
+    }
+
+    /// The angle that each pair turns by per position. It is empty for `NoPE`,
+    /// and `None` if the configuration isn't valid.
+    pub fn inverse_frequencies(&self) -> Option<Vec<f32>> {
+        Some(self.frequencies()?.iter().map(|&frequency| frequency as f32).collect())
+    }
+
+    /// As `inverse_frequencies`, with each one divided by the file's own factor:
+    /// the tensor `rope_freqs.weight`, `rope_factors_long.weight` or
+    /// `rope_factors_short.weight`. A `Llama3Scaled` configuration describes
+    /// that same tensor, so then only the tensor is used.
+    pub fn inverse_frequencies_with(&self, factors: &[f32]) -> Option<Vec<f32>> {
+        let plain = match self.mode {
+            RopeMode::NoPE => return None,
+            RopeMode::Llama3Scaled { .. } => {
+                self.is_valid().then(|| base_frequencies(self.rotated_dims, self.freq_base))?
+            }
+            _ => self.frequencies()?,
+        };
+        let usable = factors.iter().all(|factor| factor.is_finite() && *factor > 0.0);
+        if factors.len() != plain.len() || !usable {
+            return None;
+        }
+        Some(plain.iter().zip(factors).map(|(&frequency, &factor)| (frequency / factor as f64) as f32).collect())
+    }
+
+    fn frequencies(&self) -> Option<Vec<f64>> {
+        if !self.is_valid() {
+            return None;
+        }
+        let mut frequencies = base_frequencies(self.rotated_dims, self.freq_base);
+        match self.mode {
+            RopeMode::NoPE | RopeMode::Standard | RopeMode::PartialRope => {}
+            RopeMode::Linear { factor } => frequencies.iter_mut().for_each(|frequency| *frequency /= factor),
+            RopeMode::Yarn { factor, original_context, beta_fast, beta_slow, ext_factor } => {
+                // The pair that makes `turns` turns over the original context.
+                let pair_of = |turns: f64| {
+                    self.rotated_dims as f64 * (original_context as f64 / (turns * 2.0 * PI)).ln()
+                        / (2.0 * self.freq_base.ln())
+                };
+                let low = pair_of(beta_fast).floor().max(0.0);
+                let high = pair_of(beta_slow).ceil().min(self.rotated_dims as f64 - 1.0);
+                for (pair, frequency) in frequencies.iter_mut().enumerate() {
+                    let ramp = ((pair as f64 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+                    let kept = (1.0 - ramp) * ext_factor;
+                    *frequency = *frequency / factor * (1.0 - kept) + *frequency * kept;
+                }
+            }
+            RopeMode::Llama3Scaled { factor, low_freq_factor, high_freq_factor, original_context } => {
+                for frequency in &mut frequencies {
+                    // How often the pair turns over the original context.
+                    let turns = original_context as f64 * *frequency / (2.0 * PI);
+                    if turns < low_freq_factor {
+                        *frequency /= factor;
+                    } else if turns <= high_freq_factor {
+                        let kept = (turns - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                        *frequency = (1.0 - kept) * *frequency / factor + kept * *frequency;
+                    }
+                }
+            }
+        }
+        Some(frequencies)
+    }
+}
+
+fn base_frequencies(rotated_dims: usize, freq_base: f64) -> Vec<f64> {
+    (0..rotated_dims / 2).map(|pair| freq_base.powf(-2.0 * pair as f64 / rotated_dims as f64)).collect()
+}
+
+/// What YaRN multiplies the sines and cosines by. `log_multiplier` is
+/// `mscale_all_dim`, or 0 if the model has none.
+pub fn yarn_magnitude(factor: f64, log_multiplier: f64) -> f64 {
+    let scale = |multiplier: f64| if factor <= 1.0 { 1.0 } else { 0.1 * multiplier * factor.ln() + 1.0 };
+    if log_multiplier == 0.0 { scale(1.0) } else { scale(1.0) / scale(log_multiplier) }
+}

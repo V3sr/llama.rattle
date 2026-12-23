@@ -1,0 +1,191 @@
+//! Both functions against plain loops, and against `meet` and `meet_six` where those take the factors.
+
+#![dialect(Rust)]
+
+use crate::*;
+
+type Weights = [u8; 256];
+type Activations = [u8; 512];
+type Sums = [u32; 128];
+
+const EDGES: [i32; 9] = [0, 1, -1, 255, -32768, 32767, 65536, i32::MIN, i32::MAX];
+const STARTS: [u32; 3] = [0, 0x8000_0000, u32::MAX];
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        let mut all = [0u8; N];
+        for it in &mut all {
+            *it = (self.next() >> 32) as u8;
+        }
+        all
+    }
+
+    fn sums(&mut self) -> Sums {
+        let mut all = [0u32; 128];
+        for it in &mut all {
+            *it = (self.next() >> 32) as u32;
+        }
+        all
+    }
+}
+
+/// What the weights of `r` in the groups from `first` to `last` and a token's activations add up to.
+fn dot(w: &Weights, x: &Activations, r: usize, t: usize, first: usize, last: usize, limit: u8, less: i64) -> i64 {
+    let mut sum = 0i64;
+    for j in first..last {
+        for b in 0..4 {
+            let weight = w[32 * j + 4 * r + b].min(limit) as i64 - less;
+            sum += weight * x[32 * t + 4 * j + b] as i64;
+        }
+    }
+    sum
+}
+
+fn plain(w: &Weights, x: &Activations, s: &[i32; 8], out: &Sums) -> Sums {
+    let mut new = *out;
+    for t in 0..16 {
+        for r in 0..8 {
+            let more = dot(w, x, r, t, 0, 8, 15, 0) * s[r] as i64;
+            new[8 * t + r] = (new[8 * t + r] as i64 + more).rem_euclid(1 << 32) as u32;
+        }
+    }
+    new
+}
+
+fn plain_six(w: &Weights, x: &Activations, s: &[i32; 16], out: &Sums) -> Sums {
+    let mut new = *out;
+    for t in 0..16 {
+        for r in 0..8 {
+            let more = dot(w, x, r, t, 0, 4, 63, 32) * s[r] as i64 + dot(w, x, r, t, 4, 8, 63, 32) * s[r + 8] as i64;
+            new[8 * t + r] = (new[8 * t + r] as i64 + more).rem_euclid(1 << 32) as u32;
+        }
+    }
+    new
+}
+
+fn check(w: &Weights, x: &Activations, s: &[i32; 8], out: &Sums) {
+    let mut own = *out;
+    meet_vnni8(w, x, s, &mut own);
+    assert!(own == plain(w, x, s, out));
+    if s.iter().all(|&it| (0..256).contains(&it)) {
+        let mut twice = [0u8; 16];
+        for i in 0..16 {
+            twice[i] = s[i / 2] as u8;
+        }
+        let mut other = *out;
+        meet::meet(w, x, &twice, &mut other);
+        assert!(own == other);
+    }
+}
+
+fn check_six(w: &Weights, x: &Activations, s: &[i32; 16], out: &Sums) {
+    let mut own = *out;
+    meet_six_vnni8(w, x, s, &mut own);
+    assert!(own == plain_six(w, x, s, out));
+    if s.iter().all(|&it| (-32768..32768).contains(&it)) {
+        let mut twice = [0u16; 32];
+        for i in 0..32 {
+            twice[i] = s[i / 2] as i16 as u16;
+        }
+        let mut other = *out;
+        meet::meet_six(w, x, &twice, &mut other);
+        assert!(own == other);
+    }
+}
+
+// 5 weights, 4 activations, 9 factors and 3 sums to add to.
+#[test]
+fn four_bits_at_the_edges() {
+    let mut cases = 0;
+    for w in [0u8, 14, 15, 16, 255] {
+        for x in [0u8, 1, 128, 255] {
+            for s in EDGES {
+                for out in STARTS {
+                    check(&[w; 256], &[x; 512], &[s; 8], &[out; 128]);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 540);
+}
+
+#[test]
+fn six_bits_at_the_edges() {
+    let mut cases = 0;
+    for w in [0u8, 31, 32, 63, 64, 255] {
+        for x in [0u8, 1, 128, 255] {
+            for s in EDGES {
+                for out in STARTS {
+                    let mut factors = [s; 16];
+                    factors[8..].fill(s.wrapping_neg());
+                    check_six(&[w; 256], &[x; 512], &factors, &[out; 128]);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 648);
+}
+
+// With one weight, or one activation, a product in the wrong place shows.
+#[test]
+fn each_place_alone() {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let factors = [3, 5, 7, 11, 13, 17, 19, 23];
+    let six_factors = [3, -5, 7, -11, 13, -17, 19, -23, 29, -31, 37, -41, 43, -47, 53, -59];
+    for i in 0..256 {
+        let mut w = [0u8; 256];
+        w[i] = 9;
+        let x = random.bytes();
+        check(&w, &x, &factors, &[0; 128]);
+        w = [32; 256];
+        w[i] = 41;
+        check_six(&w, &x, &six_factors, &[0; 128]);
+    }
+    for k in 0..512 {
+        let mut x = [0u8; 512];
+        x[k] = 201;
+        let w = random.bytes();
+        check(&w, &x, &factors, &[0; 128]);
+        check_six(&w, &x, &six_factors, &[0; 128]);
+    }
+}
+
+// Every other case has factors that `meet` takes, and the rest have any 32 bits.
+#[test]
+fn four_bits_at_random() {
+    let mut random = Random(0x1234_5678_9abc_def1);
+    for case in 0..4096 {
+        let (w, x, out) = (random.bytes(), random.bytes(), random.sums());
+        let mut s = [0i32; 8];
+        for it in &mut s {
+            let bits = (random.next() >> 32) as u32 as i32;
+            *it = if case % 2 == 0 { bits & 255 } else { bits };
+        }
+        check(&w, &x, &s, &out);
+    }
+}
+
+#[test]
+fn six_bits_at_random() {
+    let mut random = Random(0xfedc_ba98_7654_3211);
+    for case in 0..4096 {
+        let (w, x, out) = (random.bytes(), random.bytes(), random.sums());
+        let mut s = [0i32; 16];
+        for it in &mut s {
+            let bits = (random.next() >> 32) as u32 as i32;
+            *it = if case % 2 == 0 { bits >> 16 } else { bits };
+        }
+        check_six(&w, &x, &s, &out);
+    }
+}

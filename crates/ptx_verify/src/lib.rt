@@ -1,0 +1,39 @@
+#![targets("x86_64-linux")]
+
+//! Machine-checked GPU PTX 9.0 safety verifier in pure safe Rattle + AnTT.
+//!
+//! `kernel_check` is plain Rattle with `#[total]` functions and machine-checked AnTT
+//! contracts (`specs/Lib.antt`, `proofs/Safety.antt`, `proofs/Invariants.antt`).
+//! `parser`, `analyzer`, and `certs` are safe Rust-dialect Rattle modules with
+//! zero `unsafe`, zero FFI, and zero axioms.
+
+/// Device buffer capability supplied at kernel launch.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct BufCap {
+    pub base: u64,
+    pub len: u64,
+    pub mode: u8,
+}
+
+pub mod analyzer;
+pub mod certs;
+pub mod kernel_check;
+pub mod parser;
+
+#[cfg(test)]
+mod tests;
+
+pub use analyzer::{IndexPattern, KernelCert, KernelReport, ParamKind, verify_kernel_static};
+pub use certs::{
+    DEFERRED_PRODUCTION_CERTS, INLINE_SMOKE_CERTS, LaunchSpec, ModuleVerifySummary,
+    PRODUCTION_CERTS, find_deferred_cert, find_production_cert, verify_launch_residual,
+    verify_module_with_certs, verify_production_module_bytes,
+};
+pub use kernel_check::{
+    MODE_RO, MODE_RW, TAINT_UNIFORM, TAINT_VARYING, TAINT_WARP,
+    check_barrier_uniform, check_cp_async_double_buf, check_global_access,
+    check_launch_non_aliasing, check_linear_1d_grid, check_mixed_radix_2d,
+    check_mixed_radix_3d, check_quotient_uniform, check_shared_access,
+    intervals_disjoint, taint_join,
+};
+pub use parser::{PtxInstr, PtxKernel, PtxMemDecl, PtxModule, PtxParam, PtxStmt, VerifyError, parse_ptx_module};

@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use List, Some, ℕ, ◌<◌, ◌≡◌
+from native.List use get_elem?
+
+-- Every token of a window is in the vocabulary.
+abbrev pub tokens_exist : ℕ → List ℕ → Type 0
+tokens_exist vocab_size ring = (i t : ℕ) → get_elem? ring i ≡ Some t → t < vocab_size

@@ -1,0 +1,385 @@
+//! JSON, as much as the API and the receipts need.
+
+use crate::budget::hex_value;
+
+const MAX_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// A member of an object. If a name is repeated, the last one counts.
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => members.iter().rev().find(|it| it.0 == name).map(|it| &it.1),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Number(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// A whole number of at most 2^53, up to which `f64` is exact.
+    pub fn as_usize(&self) -> Option<usize> {
+        match self {
+            Json::Number(it) if *it >= 0.0 && *it <= 9007199254740992.0 && it.trunc() == *it => Some(*it as usize),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(it) => Some(*it),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Json]> {
+        match self {
+            Json::List(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn write_to(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(it) => out.push_str(if *it { "true" } else { "false" }),
+            Json::Number(it) => write_number(*it, out),
+            Json::Text(text) => write_text(text, out),
+            Json::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write_to(out);
+                }
+                out.push(']');
+            }
+            Json::Object(members) => {
+                out.push('{');
+                for (index, member) in members.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_text(&member.0, out);
+                    out.push(':');
+                    member.1.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+}
+
+pub fn text(value: &str) -> Json {
+    Json::Text(String::from(value))
+}
+
+pub fn count(value: usize) -> Json {
+    Json::Number(value as f64)
+}
+
+pub fn object(members: Vec<(&str, Json)>) -> Json {
+    Json::Object(members.into_iter().map(|it| (String::from(it.0), it.1)).collect())
+}
+
+/// JSON has no infinities or NaNs, so those are written as `null`.
+fn write_number(value: f64, out: &mut String) {
+    if !value.is_finite() {
+        out.push_str("null");
+    } else if value.trunc() == value && value.abs() < 9007199254740992.0 {
+        out.push_str(&format!("{}", value as i64));
+    } else {
+        out.push_str(&format!("{value}"));
+    }
+}
+
+fn write_text(value: &str, out: &mut String) {
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Json, String> {
+    let mut parser = Parser { bytes, at: 0 };
+    let value = parser.value(0)?;
+    parser.skip_space();
+    if parser.at < bytes.len() {
+        return parser.fail("text after the value");
+    }
+    Ok(value)
+}
+
+impl<'a> Parser<'a> {
+    fn fail<T>(&self, what: &str) -> Result<T, String> {
+        Err(format!("invalid JSON at byte {}: {what}", self.at))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+            self.at += 1;
+        }
+    }
+
+    fn accept(&mut self, byte: u8) -> bool {
+        let is_next = self.peek() == Some(byte);
+        if is_next {
+            self.at += 1;
+        }
+        is_next
+    }
+
+    fn word(&mut self, word: &str, value: Json) -> Result<Json, String> {
+        if self.bytes[self.at..].starts_with(word.as_bytes()) {
+            self.at += word.len();
+            Ok(value)
+        } else {
+            self.fail("an unknown word")
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return self.fail("it nests too deeply");
+        }
+        self.skip_space();
+        match self.peek() {
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.list(depth),
+            Some(b'"') => Ok(Json::Text(self.string()?)),
+            Some(b't') => self.word("true", Json::Bool(true)),
+            Some(b'f') => self.word("false", Json::Bool(false)),
+            Some(b'n') => self.word("null", Json::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(_) => self.fail("an unexpected character"),
+            None => self.fail("it ends too early"),
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Json, String> {
+        self.at += 1;
+        let mut members = Vec::new();
+        self.skip_space();
+        if self.accept(b'}') {
+            return Ok(Json::Object(members));
+        }
+        loop {
+            self.skip_space();
+            if self.peek() != Some(b'"') {
+                return self.fail("expected a name");
+            }
+            let name = self.string()?;
+            self.skip_space();
+            if !self.accept(b':') {
+                return self.fail("expected `:`");
+            }
+            let value = self.value(depth + 1)?;
+            members.push((name, value));
+            self.skip_space();
+            if self.accept(b'}') {
+                return Ok(Json::Object(members));
+            }
+            if !self.accept(b',') {
+                return self.fail("expected `,` or `}`");
+            }
+        }
+    }
+
+    fn list(&mut self, depth: usize) -> Result<Json, String> {
+        self.at += 1;
+        let mut items = Vec::new();
+        self.skip_space();
+        if self.accept(b']') {
+            return Ok(Json::List(items));
+        }
+        loop {
+            items.push(self.value(depth + 1)?);
+            self.skip_space();
+            if self.accept(b']') {
+                return Ok(Json::List(items));
+            }
+            if !self.accept(b',') {
+                return self.fail("expected `,` or `]`");
+            }
+        }
+    }
+
+    /// Passes a run of digits, and says whether there were any.
+    fn digits(&mut self) -> bool {
+        let start = self.at;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.at += 1;
+        }
+        self.at > start
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        self.accept(b'-');
+        let has_leading_zero = self.peek() == Some(b'0');
+        let first = self.at;
+        if !self.digits() || (has_leading_zero && self.at > first + 1) {
+            return self.fail("a malformed number");
+        }
+        if self.accept(b'.') && !self.digits() {
+            return self.fail("a malformed number");
+        }
+        if let Some(b'e' | b'E') = self.peek() {
+            self.at += 1;
+            if let Some(b'+' | b'-') = self.peek() {
+                self.at += 1;
+            }
+            if !self.digits() {
+                return self.fail("a malformed number");
+            }
+        }
+        let Ok(digits) = std::str::from_utf8(&self.bytes[start..self.at]) else {
+            return self.fail("a malformed number");
+        };
+        match digits.parse::<f64>() {
+            Ok(number) => Ok(Json::Number(number)),
+            Err(_) => self.fail("a malformed number"),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.at += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let Some(byte) = self.peek() else {
+                return self.fail("a string has no end");
+            };
+            self.at += 1;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let c = self.escape()?;
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                0..=0x1f => return self.fail("a control character in a string"),
+                _ => out.push(byte),
+            }
+        }
+        match String::from_utf8(out) {
+            Ok(value) => Ok(value),
+            Err(_) => self.fail("a string isn't UTF-8"),
+        }
+    }
+
+    fn escape(&mut self) -> Result<char, String> {
+        let Some(byte) = self.peek() else {
+            return self.fail("a string has no end");
+        };
+        self.at += 1;
+        match byte {
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'/' => Ok('/'),
+            b'b' => Ok('\u{8}'),
+            b'f' => Ok('\u{c}'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => self.unicode_escape(),
+            _ => self.fail("an unknown escape"),
+        }
+    }
+
+    /// A lone surrogate becomes U+FFFD, since text can't hold it.
+    fn unicode_escape(&mut self) -> Result<char, String> {
+        let first = self.four_digits()?;
+        if (0xd800..0xdc00).contains(&first) && self.bytes[self.at..].starts_with(b"\\u") {
+            let before = self.at;
+            self.at += 2;
+            let second = self.four_digits()?;
+            if (0xdc00..0xe000).contains(&second) {
+                let code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                return Ok(char::from_u32(code).unwrap_or('\u{fffd}'));
+            }
+            self.at = before;
+        }
+        Ok(char::from_u32(first).unwrap_or('\u{fffd}'))
+    }
+
+    fn four_digits(&mut self) -> Result<u32, String> {
+        let mut code = 0;
+        for _ in 0..4 {
+            let Some(digit) = self.peek().and_then(|it| hex_value(it)) else {
+                return self.fail("expected four hex digits");
+            };
+            self.at += 1;
+            code = code * 16 + digit as u32;
+        }
+        Ok(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips() {
+        let source = "{\"a\":[1,-2.5,true,null],\"b\":\"x\\n\\\"\\\\\"}";
+        assert!(parse(source.as_bytes()).unwrap().to_text() == source);
+    }
+
+    #[test]
+    fn joins_surrogates() {
+        assert!(parse(b"\"\\ud83d\\ude00\"") == Ok(text("\u{1f600}")));
+        assert!(parse(b"\"\\ud83dx\"") == Ok(text("\u{fffd}x")));
+    }
+
+    #[test]
+    fn refuses_malformed_text() {
+        for source in ["", "01", "1.", "[1,]", "{\"a\"}", "\"\\x\"", "tru", "1 2", "\"a"] {
+            assert!(parse(source.as_bytes()).is_err());
+        }
+        assert!(parse("[".repeat(100_000).as_bytes()).is_err());
+    }
+}

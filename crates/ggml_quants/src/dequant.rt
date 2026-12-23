@@ -1,0 +1,415 @@
+//! Reads the weights of each format.
+//!
+//! Every block format comes down to small integers and two factors: weight `i`
+//! is `scale * factors[i / 16] * codes[i] - min_scale * mins[i / 16]`. A block is
+//! read into that form once, by `decode_block`. The weights as `f32`, the dot
+//! products and a repacker for another device can then share it.
+
+#![dialect(Rust)]
+
+use std::simd::prelude::*;
+
+use crate::geometry::{quant_block_bytes, quant_block_elems, quant_row_bytes};
+use crate::grids::{
+    IQ2_LEVELS, IQ2_XS_GRID, IQ2_XXS_GRID, IQ3_S_GRID, IQ3_S_LEVELS, IQ3_XXS_GRID, IQ3_XXS_LEVELS,
+};
+use crate::types::QuantKind;
+
+/// The most weights that a block has.
+pub const MAX_BLOCK_ELEMS: usize = 256;
+/// The weights that share a factor and a minimum in a `BlockCodes`.
+pub const RUN: usize = 16;
+
+/// The 16 levels that both IQ4 formats share.
+pub const IQ4_LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+/// Twice the value of each 4-bit float of MXFP4: a sign, 2 bits of exponent and 1 of mantissa.
+pub const MXFP4_LEVELS: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Why a row can't be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuantError {
+    /// The number of weights isn't a whole number of blocks, or its size doesn't fit a `usize`.
+    PartialBlock { elems: usize },
+    /// The row has another number of bytes than its weights need.
+    RowBytes { expected: usize, found: usize },
+    /// The activations were prepared for another number of weights, or for blocks of another size.
+    Activations,
+}
+
+/// A block's weights as integers. Only the first `len` codes count, and one factor and one minimum for each run of 16.
+#[derive(Clone, Debug)]
+pub struct BlockCodes {
+    pub len: usize,
+    pub scale: f32,
+    pub min_scale: f32,
+    pub codes: [i8; MAX_BLOCK_ELEMS],
+    pub factors: [i32; MAX_BLOCK_ELEMS / RUN],
+    pub mins: [i32; MAX_BLOCK_ELEMS / RUN],
+}
+
+type Bytes = Simd<u8, 16>;
+
+/// Where each weight of a run starts in its codebook entry, for entries of 8 weights and of 4.
+const TWO_BIT_SHIFTS: [u16; RUN] = [0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14];
+const THREE_BIT_SHIFTS: [u16; RUN] = [0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9];
+const LANES: [u16; RUN] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// The number that a binary16 stands for.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exponent = ((bits >> 10) & 31) as u32;
+    let fraction = (bits & 1023) as u32;
+    let magnitude = match exponent {
+        // A subnormal counts steps of 2^-24.
+        0 => (fraction as f32 / 16777216.0).to_bits(),
+        31 => 0x7f80_0000 | (fraction << 13),
+        _ => ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(sign | magnitude)
+}
+
+/// The number that a bfloat16 stands for, which is the upper half of an `f32`.
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Half of the power of two that an MXFP4 block's first byte names, to go with levels that are twice their value.
+pub fn mxfp4_half_scale(exponent: u8) -> f32 {
+    // The two smallest are subnormal: 2^-128 and 2^-127.
+    f32::from_bits(if exponent < 2 { 0x0020_0000 << exponent } else { (exponent as u32 - 1) << 23 })
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn half_at(bytes: &[u8], at: usize) -> f32 {
+    f16_to_f32(u16_at(bytes, at))
+}
+
+fn load(bytes: &[u8], at: usize) -> Bytes {
+    Bytes::from_slice(&bytes[at..at + 16])
+}
+
+/// The `width` bits of each byte that start at bit `shift`.
+fn field(bytes: Bytes, shift: usize, width: usize) -> Bytes {
+    (bytes >> Bytes::splat(shift as u8)) & Bytes::splat((1u8 << width) - 1)
+}
+
+/// Each of 16 bits as a byte of its own.
+fn lane_bits(bits: u16) -> Bytes {
+    ((Simd::splat(bits) >> Simd::from_array(LANES)) & Simd::splat(1)).cast::<u8>()
+}
+
+/// Each of 16 bits as the fifth bit of its own byte.
+fn fifth_bits(bits: u16) -> Bytes {
+    lane_bits(bits) << Bytes::splat(4)
+}
+
+fn table(levels: [i8; 16]) -> Bytes {
+    Simd::<i8, 16>::from_array(levels).cast_unsigned()
+}
+
+/// The 7 bits that upstream stores for 8 signs. The eighth makes the number of minus signs even.
+fn signs_of(index: u32) -> u8 {
+    let low = (index & 127) as u8;
+    low | (((low.count_ones() & 1) as u8) << 7)
+}
+
+impl BlockCodes {
+    /// A block of zeros, whose factors are 1 and whose minimums are 0.
+    pub fn new() -> BlockCodes {
+        BlockCodes { len: 0, scale: 0.0, min_scale: 0.0, codes: [0; 256], factors: [1; 16], mins: [0; 16] }
+    }
+
+    fn put(&mut self, run: usize, codes: Bytes, bias: u8) {
+        let at = run * RUN;
+        (codes - Bytes::splat(bias)).cast_signed().copy_to_slice(&mut self.codes[at..at + RUN]);
+    }
+
+    /// Two runs from 16 bytes: the low halves, and then the high ones.
+    fn put_nibbles(&mut self, run: usize, pairs: Bytes, bias: u8) {
+        self.put(run, field(pairs, 0, 4), bias);
+        self.put(run + 1, field(pairs, 4, 4), bias);
+    }
+
+    /// The same, for codes that name one of 16 levels.
+    fn put_levels(&mut self, run: usize, pairs: Bytes, levels: Bytes) {
+        self.put(run, levels.swizzle_dyn(field(pairs, 0, 4)), 0);
+        self.put(run + 1, levels.swizzle_dyn(field(pairs, 4, 4)), 0);
+    }
+
+    /// 32 codes of 5 bits, whose upper bits stand apart.
+    fn put_fives(&mut self, upper: u32, pairs: Bytes, bias: u8) {
+        self.put(0, field(pairs, 0, 4) | fifth_bits(upper as u16), bias);
+        self.put(1, field(pairs, 4, 4) | fifth_bits((upper >> 16) as u16), bias);
+    }
+
+    /// A run from two codebook entries of 8 weights with 2 bits each, or from four of 4 weights with 3 bits each.
+    /// `signs` has a bit for each weight, and those that are set are minus signs.
+    fn put_entries<const N: usize>(&mut self, run: usize, entries: [u16; N], levels: Bytes, signs: u16) {
+        let lanes = RUN / N;
+        let width = if N == 2 { 2 } else { 3 };
+        let mut words = [0u16; RUN];
+        for (words, entry) in words.chunks_exact_mut(lanes).zip(entries) {
+            words.copy_from_slice(&[entry; RUN][..lanes]);
+        }
+        let shifts = if N == 2 { TWO_BIT_SHIFTS } else { THREE_BIT_SHIFTS };
+        let fields = Simd::from_array(words) >> Simd::from_array(shifts);
+        let indices = fields & Simd::splat((1u16 << width) - 1);
+        let values = levels.swizzle_dyn(indices.cast::<u8>());
+        // All ones where there is a minus sign, and `(v ^ -1) + 1` is `-v`.
+        let minus = Bytes::splat(0) - lane_bits(signs);
+        self.put(run, (values ^ minus) - minus, 0);
+    }
+
+    /// The factors and minimums that Q4_K and Q5_K pack in 12 bytes, 6 bits each, for 8 parts of 32 weights.
+    fn put_parts(&mut self, packed: &[u8]) {
+        for part in 0..4 {
+            let (low, middle, high) = (packed[part], packed[part + 4], packed[part + 8]);
+            let near = (low & 63, middle & 63);
+            let far = ((high & 15) | ((low >> 6) << 4), (high >> 4) | ((middle >> 6) << 4));
+            for (part, (factor, min)) in [(part, near), (part + 4, far)] {
+                for run in [part * 2, part * 2 + 1] {
+                    self.factors[run] = factor as i32;
+                    self.mins[run] = min as i32;
+                }
+            }
+        }
+    }
+
+    /// Writes the first `len` weights.
+    pub fn write_f32(&self, out: &mut [f32]) {
+        for (run, out) in out[..self.len].chunks_exact_mut(RUN).enumerate() {
+            let codes = Simd::<i8, 16>::from_slice(&self.codes[run * RUN..run * RUN + RUN]);
+            let factor = Simd::<f32, 16>::splat(self.scale * self.factors[run] as f32);
+            let min = Simd::<f32, 16>::splat(self.min_scale * self.mins[run] as f32);
+            (factor * codes.cast::<f32>() - min).copy_to_slice(out);
+        }
+    }
+}
+
+/// Reads one block. It is false for F32, F16 and BF16, which have no codes, and then `out` is left as it was.
+pub fn decode_block(kind: QuantKind, block: &[u8], out: &mut BlockCodes) -> bool {
+    if quant_block_elems(kind) == 1 {
+        return false;
+    }
+    assert!(block.len() == quant_block_bytes(kind));
+    out.len = quant_block_elems(kind);
+    out.min_scale = 0.0;
+    out.factors = [1; 16];
+    out.mins = [0; 16];
+    match kind {
+        QuantKind::F32 | QuantKind::F16 | QuantKind::BF16 => return false,
+        QuantKind::Q4_0 => {
+            out.scale = half_at(block, 0);
+            out.put_nibbles(0, load(block, 2), 8);
+        }
+        QuantKind::Q4_1 => {
+            out.scale = half_at(block, 0);
+            out.min_scale = -half_at(block, 2);
+            out.mins = [1; 16];
+            out.put_nibbles(0, load(block, 4), 0);
+        }
+        QuantKind::Q5_0 => {
+            out.scale = half_at(block, 0);
+            out.put_fives(u32_at(block, 2), load(block, 6), 16);
+        }
+        QuantKind::Q5_1 => {
+            out.scale = half_at(block, 0);
+            out.min_scale = -half_at(block, 2);
+            out.mins = [1; 16];
+            out.put_fives(u32_at(block, 4), load(block, 8), 0);
+        }
+        QuantKind::Q8_0 => {
+            out.scale = half_at(block, 0);
+            out.put(0, load(block, 2), 0);
+            out.put(1, load(block, 18), 0);
+        }
+        QuantKind::Q2_K => {
+            out.scale = half_at(block, 80);
+            out.min_scale = half_at(block, 82);
+            for run in 0..16 {
+                out.factors[run] = (block[run] & 15) as i32;
+                out.mins[run] = (block[run] >> 4) as i32;
+                // A half of the block has 32 bytes, for 4 pairs of runs.
+                let (half, pair, side) = (run / 8, run / 2 % 4, run % 2);
+                out.put(run, field(load(block, 16 + half * 32 + side * 16), pair * 2, 2), 0);
+            }
+        }
+        QuantKind::Q3_K => {
+            out.scale = half_at(block, 108);
+            for run in 0..16 {
+                let low = (block[96 + run % 8] >> (run / 8 * 4)) & 15;
+                let high = (block[104 + run % 4] >> (run / 4 * 2)) & 3;
+                out.factors[run] = (low | (high << 4)) as i32 - 32;
+                let (half, pair, side) = (run / 8, run / 2 % 4, run % 2);
+                let codes = field(load(block, 32 + half * 32 + side * 16), pair * 2, 2);
+                let upper = field(load(block, side * 16), half * 4 + pair, 1);
+                // An upper bit that isn't set takes 4 away.
+                out.put(run, codes | (upper << Bytes::splat(2)), 4);
+            }
+        }
+        QuantKind::Q4_K => {
+            out.scale = half_at(block, 0);
+            out.min_scale = half_at(block, 2);
+            out.put_parts(&block[4..16]);
+            for run in 0..16 {
+                let (part, side) = (run / 2, run % 2);
+                out.put(run, field(load(block, 16 + part / 2 * 32 + side * 16), part % 2 * 4, 4), 0);
+            }
+        }
+        QuantKind::Q5_K => {
+            out.scale = half_at(block, 0);
+            out.min_scale = half_at(block, 2);
+            out.put_parts(&block[4..16]);
+            for run in 0..16 {
+                let (part, side) = (run / 2, run % 2);
+                let codes = field(load(block, 48 + part / 2 * 32 + side * 16), part % 2 * 4, 4);
+                let upper = field(load(block, 16 + side * 16), part, 1);
+                out.put(run, codes | (upper << Bytes::splat(4)), 0);
+            }
+        }
+        QuantKind::Q6_K => {
+            out.scale = half_at(block, 208);
+            for run in 0..16 {
+                out.factors[run] = (block[192 + run] as i8) as i32;
+                // A half has 64 bytes of low bits and 32 of upper ones, for 4 pairs of runs.
+                let (half, pair, side) = (run / 8, run / 2 % 4, run % 2);
+                let codes = field(load(block, half * 64 + pair % 2 * 32 + side * 16), pair / 2 * 4, 4);
+                let upper = field(load(block, 128 + half * 32 + side * 16), pair * 2, 2);
+                out.put(run, codes | (upper << Bytes::splat(4)), 32);
+            }
+        }
+        QuantKind::IQ2_XXS => {
+            // Upstream's factor is (0.5 + n) / 4, which is (2 n + 1) / 8.
+            out.scale = half_at(block, 0) * 0.125;
+            for part in 0..8 {
+                let (entries, packed) = (u32_at(block, 2 + part * 8), u32_at(block, 6 + part * 8));
+                let factor = 2 * (packed >> 28) as i32 + 1;
+                out.factors[part * 2] = factor;
+                out.factors[part * 2 + 1] = factor;
+                for side in 0..2 {
+                    let entry = |group: usize| IQ2_XXS_GRID[(entries >> (group * 8)) as usize & 255];
+                    let signs = |group: usize| signs_of(packed >> (group * 7));
+                    let (first, second) = (side * 2, side * 2 + 1);
+                    let signs = u16::from_le_bytes([signs(first), signs(second)]);
+                    out.put_entries(part * 2 + side, [entry(first), entry(second)], table(IQ2_LEVELS), signs);
+                }
+            }
+        }
+        QuantKind::IQ2_XS => {
+            out.scale = half_at(block, 0) * 0.125;
+            for run in 0..16 {
+                out.factors[run] = 2 * ((block[66 + run / 2] >> (run % 2 * 4)) & 15) as i32 + 1;
+            }
+            for run in 0..16 {
+                let (first, second) = (u16_at(block, 2 + run * 4), u16_at(block, 4 + run * 4));
+                let entries = [IQ2_XS_GRID[(first & 511) as usize], IQ2_XS_GRID[(second & 511) as usize]];
+                let signs = u16::from_le_bytes([signs_of((first >> 9) as u32), signs_of((second >> 9) as u32)]);
+                out.put_entries(run, entries, table(IQ2_LEVELS), signs);
+            }
+        }
+        QuantKind::IQ3_XXS => {
+            // Here it is (0.5 + n) / 2, which is (2 n + 1) / 4.
+            out.scale = half_at(block, 0) * 0.25;
+            for part in 0..8 {
+                let packed = u32_at(block, 66 + part * 4);
+                let factor = 2 * (packed >> 28) as i32 + 1;
+                out.factors[part * 2] = factor;
+                out.factors[part * 2 + 1] = factor;
+                for side in 0..2 {
+                    let at = 2 + part * 8 + side * 4;
+                    let entry = |index: usize| IQ3_XXS_GRID[block[at + index] as usize];
+                    let signs = |group: usize| signs_of(packed >> (group * 7));
+                    let signs = u16::from_le_bytes([signs(side * 2), signs(side * 2 + 1)]);
+                    let entries = [entry(0), entry(1), entry(2), entry(3)];
+                    out.put_entries(part * 2 + side, entries, table(IQ3_XXS_LEVELS), signs);
+                }
+            }
+        }
+        QuantKind::IQ3_S => {
+            out.scale = half_at(block, 0);
+            for part in 0..8 {
+                let factor = 2 * ((block[106 + part / 2] >> (part % 2 * 4)) & 15) as i32 + 1;
+                out.factors[part * 2] = factor;
+                out.factors[part * 2 + 1] = factor;
+                for side in 0..2 {
+                    let at = 2 + part * 8 + side * 4;
+                    let upper = (block[66 + part] >> (side * 4)) as usize;
+                    let entry = |index: usize| {
+                        IQ3_S_GRID[block[at + index] as usize | (((upper >> index) & 1) << 8)]
+                    };
+                    let entries = [entry(0), entry(1), entry(2), entry(3)];
+                    let signs = u16_at(block, 74 + part * 4 + side * 2);
+                    out.put_entries(part * 2 + side, entries, table(IQ3_S_LEVELS), signs);
+                }
+            }
+        }
+        QuantKind::IQ4_NL => {
+            out.scale = half_at(block, 0);
+            out.put_levels(0, load(block, 2), table(IQ4_LEVELS));
+        }
+        QuantKind::IQ4_XS => {
+            out.scale = half_at(block, 0);
+            let upper = u16_at(block, 2);
+            let levels = table(IQ4_LEVELS);
+            for part in 0..8 {
+                let low = ((block[4 + part / 2] >> (part % 2 * 4)) & 15) as i32;
+                let factor = (low | ((((upper >> (part * 2)) & 3) as i32) << 4)) - 32;
+                out.factors[part * 2] = factor;
+                out.factors[part * 2 + 1] = factor;
+                out.put_levels(part * 2, load(block, 8 + part * 16), levels);
+            }
+        }
+        QuantKind::MXFP4 => {
+            out.scale = mxfp4_half_scale(block[0]);
+            out.put_levels(0, load(block, 1), table(MXFP4_LEVELS));
+        }
+    }
+    true
+}
+
+/// Checks that a row of bytes holds `elems` weights.
+pub(crate) fn check_row(kind: QuantKind, row: &[u8], elems: usize) -> Result<(), QuantError> {
+    match quant_row_bytes(kind, elems) {
+        None => Err(QuantError::PartialBlock { elems }),
+        Some(expected) if expected != row.len() => Err(QuantError::RowBytes { expected, found: row.len() }),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Reads as many weights as `out` holds, bit for bit as upstream's `dequantize_row` functions do.
+pub fn dequantize_row(kind: QuantKind, row: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
+    check_row(kind, row, out.len())?;
+    match kind {
+        QuantKind::F32 => {
+            for (out, bytes) in out.iter_mut().zip(row.chunks_exact(4)) {
+                *out = f32::from_bits(u32_at(bytes, 0));
+            }
+        }
+        QuantKind::F16 => {
+            for (out, bytes) in out.iter_mut().zip(row.chunks_exact(2)) {
+                *out = half_at(bytes, 0);
+            }
+        }
+        QuantKind::BF16 => {
+            for (out, bytes) in out.iter_mut().zip(row.chunks_exact(2)) {
+                *out = bf16_to_f32(u16_at(bytes, 0));
+            }
+        }
+        _ => {
+            let mut codes = BlockCodes::new();
+            let blocks = row.chunks_exact(quant_block_bytes(kind));
+            for (block, out) in blocks.zip(out.chunks_exact_mut(quant_block_elems(kind))) {
+                decode_block(kind, block, &mut codes);
+                codes.write_f32(out);
+            }
+        }
+    }
+    Ok(())
+}

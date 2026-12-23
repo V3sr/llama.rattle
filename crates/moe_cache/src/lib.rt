@@ -1,0 +1,19 @@
+#![targets("x86_64-linux")]
+
+//! Mixture-of-experts offload: which experts a token needs, which of them are
+//! in VRAM, and what has to be copied there. The experts live in pinned host
+//! memory, and a fixed table of VRAM slots caches the ones used last.
+//!
+//! This crate moves no bytes. It decides slots and byte offsets, and proves
+//! them in range, for a backend that does the copies.
+
+pub mod cache;
+pub mod prefetch;
+pub mod router;
+
+pub use cache::{ExpertCache, Placement, slot_offset};
+pub use prefetch::{LayerPlan, OffloadConfig, Transfer, plan_layer_prefetch};
+pub use router::{MAX_EXPERTS, MAX_TOP_K, Route, route_topk};
+
+#[cfg(test)]
+mod tests;

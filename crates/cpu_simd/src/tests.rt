@@ -1,0 +1,520 @@
+#![dialect(Rust)]
+
+use core::simd::prelude::*;
+
+use crate::super_blocks::{Bytes, Shared, round_bytes};
+use crate::lanes::small_floats;
+use crate::q8_avx::TILED_BYTES;
+use crate::wide::*;
+use crate::*;
+
+// The kernels ask their callers for proofs of these sizes, which the assertions give.
+
+fn q8(row: &[u8], x: &[i8], d: &[f32], lut: &[f32]) -> f32 {
+    assert!(row.len() == 34 * d.len() && x.len() == 32 * d.len() && lut.len() == 65536);
+    dot_q8_0_q8_0_fast(row, x, d, lut)
+}
+
+fn q4(row: &[u8], x: &[i8], d: &[f32], lut: &[f32]) -> f32 {
+    assert!(row.len() == 18 * d.len() && x.len() == 32 * d.len() && lut.len() == 65536);
+    dot_q4_0_q8_0_fast(row, x, d, lut)
+}
+
+fn q4k(row: &[u8], q: &[i8], d: &[f32], sums: &[i16], lut: &[f32]) -> f32 {
+    assert!(row.len() == 144 * d.len() && q.len() == 256 * d.len());
+    assert!(sums.len() == 16 * d.len() && lut.len() == 65536);
+    dot_q4_k_q8_k_fast(row, q, d, sums, lut)
+}
+
+fn four_rows(tile: &[u8], x: &[i8], d: &[f32], lut: &[f32]) -> f32x4 {
+    let stride = 34 * d.len();
+    assert!(tile.len() == 4 * stride && x.len() == 32 * d.len() && lut.len() == 65536);
+    gemv_4row_q8_0(tile, stride, x, d, lut)
+}
+
+fn eight_rows(tile: &[u8], x: &[i8], d: &[f32], lut: &[f32]) -> f32x8 {
+    let stride = 34 * d.len();
+    assert!(tile.len() == 8 * stride && x.len() == 32 * d.len() && lut.len() == 65536);
+    gemv_8row_q8_0(tile, stride, x, d, lut)
+}
+
+/// The scalar meaning of a half-precision number.
+fn half(bits: u16) -> f32 {
+    let sign = if bits >> 15 == 1 { -1.0 } else { 1.0 };
+    let fraction = (bits & 1023) as f32;
+    match bits >> 10 & 31 {
+        0 => sign * fraction / 16777216.0,
+        31 => if fraction == 0.0 { sign * f32::INFINITY } else { f32::NAN },
+        e => {
+            let mut value = sign * (1.0 + fraction / 1024.0) / 32768.0;
+            for _ in 0..e {
+                value *= 2.0;
+            }
+            value
+        }
+    }
+}
+
+fn table() -> Vec<f32> {
+    (0..=65535u16).map(half).collect()
+}
+
+struct Random(u32);
+
+impl Random {
+    fn byte(&mut self) -> u8 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.0 >> 24) as u8
+    }
+
+    /// Blocks with any contents after scales of about 0.001 to 0.02, of either sign.
+    fn rows(&mut self, blocks: usize, block: usize, scales: usize) -> Vec<u8> {
+        let mut w = Vec::new();
+        for _ in 0..blocks {
+            for _ in 0..scales {
+                w.push(self.byte());
+                w.push(0x14 + self.byte() % 16 + (self.byte() & 128));
+            }
+            for _ in 2 * scales..block {
+                w.push(self.byte());
+            }
+        }
+        w
+    }
+
+    fn bytes(&mut self, count: usize) -> Vec<i8> {
+        (0..count).map(|_| self.byte() as i8).collect()
+    }
+
+    fn scales(&mut self, count: usize) -> Vec<f32> {
+        (0..count).map(|_| 0.001 + self.byte() as f32 * 0.0001).collect()
+    }
+}
+
+/// A sum of exact block sums, and the sum of every product's magnitude, which limits the error
+/// even when a block's lanes cancel.
+struct Reference {
+    sum: f64,
+    size: f64,
+}
+
+impl Reference {
+    fn new() -> Reference {
+        Reference { sum: 0.0, size: 0.0 }
+    }
+
+    fn add(&mut self, products: &[i32], scale: f64) {
+        self.sum += products.iter().sum::<i32>() as f64 * scale;
+        self.size += products.iter().map(|p| p.abs()).sum::<i32>() as f64 * scale.abs();
+    }
+
+    #[track_caller]
+    fn check(&self, fast: f32) {
+        let error = (fast as f64 - self.sum).abs();
+        assert!(error <= self.size * 3e-7, "{fast} is not {} within {}", self.sum, self.size * 3e-7);
+    }
+}
+
+fn scale_at(b: &[u8], at: usize) -> f64 {
+    half(u16::from_le_bytes([b[at], b[at + 1]])) as f64
+}
+
+fn scalar_q8(row: &[u8], x: &[i8], d: &[f32]) -> Reference {
+    let mut r = Reference::new();
+    for (i, b) in row.chunks_exact(34).enumerate() {
+        let products: Vec<i32> = (0..32).map(|j| b[2 + j] as i8 as i32 * x[i * 32 + j] as i32).collect();
+        r.add(&products, scale_at(b, 0) * d[i] as f64);
+    }
+    r
+}
+
+fn scalar_q4(row: &[u8], x: &[i8], d: &[f32]) -> Reference {
+    let mut r = Reference::new();
+    for (i, b) in row.chunks_exact(18).enumerate() {
+        let mut products = Vec::new();
+        for j in 0..16 {
+            products.push(((b[2 + j] & 15) as i32 - 8) * x[i * 32 + j] as i32);
+            products.push(((b[2 + j] >> 4) as i32 - 8) * x[i * 32 + 16 + j] as i32);
+        }
+        r.add(&products, scale_at(b, 0) * d[i] as f64);
+    }
+    r
+}
+
+/// Group `g`'s scale and minimum, as `cpu_kernels` decodes them.
+fn params(b: &[u8], g: usize) -> (i32, i32) {
+    let (s, m) = if g < 4 {
+        (b[4 + g] & 63, b[8 + g] & 63)
+    } else {
+        let both = b[8 + g];
+        ((both & 15) | ((b[g] >> 6) << 4), (both >> 4) | ((b[4 + g] >> 6) << 4))
+    };
+    (s as i32, m as i32)
+}
+
+fn scalar_q4k(row: &[u8], q: &[i8], d: &[f32]) -> Reference {
+    let mut r = Reference::new();
+    for (i, b) in row.chunks_exact(144).enumerate() {
+        let (mut products, mut offsets) = (Vec::new(), Vec::new());
+        for g in 0..8 {
+            let (s, m) = params(b, g);
+            for j in 0..32 {
+                let packed = b[16 + g / 2 * 32 + j];
+                let nibble = if g % 2 == 0 { packed & 15 } else { packed >> 4 };
+                let x = q[i * 256 + g * 32 + j] as i32;
+                products.push(s * nibble as i32 * x);
+                offsets.push(m * x);
+            }
+        }
+        r.add(&products, scale_at(b, 0) * d[i] as f64);
+        r.add(&offsets, -scale_at(b, 2) * d[i] as f64);
+    }
+    r
+}
+
+fn sums_of(q: &[i8]) -> Vec<i16> {
+    q.chunks_exact(16).map(|c| c.iter().map(|v| *v as i16).sum()).collect()
+}
+
+#[test]
+fn small_floats_are_exact_over_their_whole_range() {
+    let mut n = -4194304i32;
+    while n < 4194304 {
+        let ints: [i32; 8] = core::array::from_fn(|k| n + k as i32);
+        let floats = small_floats(i32x8::from_array(ints)).to_array();
+        for k in 0..8 {
+            assert!(floats[k] as i32 == ints[k] && floats[k].fract() == 0.0);
+        }
+        n += 8;
+    }
+}
+
+// Block counts on both sides of each unrolled loop's step.
+#[test]
+fn q8_rows_match_scalar() {
+    let (lut, mut random) = (table(), Random(1));
+    for n in 0..14 {
+        let (w, x, d) = (random.rows(n, 34, 1), random.bytes(n * 32), random.scales(n));
+        scalar_q8(&w, &x, &d).check(q8(&w, &x, &d, &lut));
+    }
+}
+
+#[test]
+fn q4_rows_match_scalar() {
+    let (lut, mut random) = (table(), Random(2));
+    for n in 0..14 {
+        let (w, x, d) = (random.rows(n, 18, 1), random.bytes(n * 32), random.scales(n));
+        scalar_q4(&w, &x, &d).check(q4(&w, &x, &d, &lut));
+    }
+}
+
+#[test]
+fn q4k_rows_match_scalar() {
+    let (lut, mut random) = (table(), Random(3));
+    for n in 0..9 {
+        let (w, q, d) = (random.rows(n, 144, 2), random.bytes(n * 256), random.scales(n));
+        scalar_q4k(&w, &q, &d).check(q4k(&w, &q, &d, &sums_of(&q), &lut));
+    }
+}
+
+// One group at a time, so a scale or a minimum that's decoded from the wrong bits can't hide.
+#[test]
+fn each_q4k_group_has_its_own_scale_and_minimum() {
+    let (lut, mut random) = (table(), Random(4));
+    let mut w = random.rows(1, 144, 2);
+    w[1] = 0x3c;
+    w[3] = 0x38;
+    for g in 0..8 {
+        let mut q = [0i8; 256];
+        for j in 0..32 {
+            q[g * 32 + j] = j as i8 - 9;
+        }
+        scalar_q4k(&w, &q, &[1.0]).check(q4k(&w, &q, &[1.0], &sums_of(&q), &lut));
+    }
+}
+
+// The largest sums that the bytes allow, where an intermediate that's too narrow would wrap.
+#[test]
+fn extremes_do_not_wrap() {
+    let lut = table();
+    for (byte, input) in [(0x80u8, -128i8), (0x80, 127), (0x7f, -128), (0x7f, 127)] {
+        let mut w = vec![byte; 5 * 34];
+        for b in w.chunks_exact_mut(34) {
+            b[0] = 0;
+            b[1] = 0x3c;
+        }
+        let x = [input; 160];
+        let expected = byte as i8 as f32 * input as f32 * 160.0;
+        assert_eq!(q8(&w, &x, &[1.0; 5], &lut), expected);
+    }
+    for (byte, weight) in [(0x00u8, -8.0f32), (0xff, 7.0)] {
+        let mut w = vec![byte; 18];
+        w[0] = 0;
+        w[1] = 0x3c;
+        assert_eq!(q4(&w, &[-128; 32], &[1.0], &lut), weight * -128.0 * 32.0);
+    }
+    let mut w = vec![0xffu8; 144];
+    for (at, byte) in [0u8, 0x3c, 0, 0x3c].iter().enumerate() {
+        w[at] = *byte;
+    }
+    let q = [-128i8; 256];
+    // Every weight is 63 * 15 - 63.
+    assert_eq!(q4k(&w, &q, &[1.0], &sums_of(&q), &lut), -882.0 * 128.0 * 256.0);
+}
+
+#[test]
+fn tiles_match_scalar_rows() {
+    let (lut, mut random) = (table(), Random(5));
+    for n in 0..6 {
+        let stride = n * 34;
+        let (w, x, d) = (random.rows(8 * n, 34, 1), random.bytes(n * 32), random.scales(n));
+        let eight = eight_rows(&w, &x, &d, &lut).to_array();
+        let four = four_rows(&w[..4 * stride], &x, &d, &lut).to_array();
+        for r in 0..8 {
+            let expected = scalar_q8(&w[r * stride..(r + 1) * stride], &x, &d);
+            expected.check(eight[r]);
+            if r < 4 {
+                expected.check(four[r]);
+            }
+        }
+    }
+}
+
+// Rows left over after tiles of eight and four, and a matrix that's too large for tiles.
+#[test]
+fn whole_matrices_match_scalar() {
+    let (lut, mut random) = (table(), Random(6));
+    let streamed = TILED_BYTES / (34 * 1024) + 3;
+    for (rows, n) in [(0, 3), (1, 3), (15, 3), (streamed, 1024)] {
+        let mut w = random.rows(n * rows.min(16), 34, 1);
+        while w.len() < rows * n * 34 {
+            let more = w[..(rows * n * 34 - w.len()).min(16 * n * 34)].to_vec();
+            w.extend_from_slice(&more);
+        }
+        let (x, d) = (random.bytes(n * 32), random.scales(n));
+        let mut out = vec![f32::NAN; rows];
+        gemv_q8_0_fast(&mut out, &w, &x, &d, &lut);
+        for (r, y) in out.iter().enumerate().take(20) {
+            scalar_q8(&w[r * n * 34..(r + 1) * n * 34], &x, &d).check(*y);
+        }
+        assert!(out.iter().all(|y| y.is_finite()));
+    }
+    let mut out = [f32::NAN; 3];
+    gemv_q8_0_fast(&mut out, &[], &[], &[], &lut);
+    assert_eq!(out, [0.0; 3]);
+}
+
+#[test]
+#[should_panic]
+fn a_matrix_of_the_wrong_size_panics() {
+    gemv_q8_0_fast(&mut [0.0; 2], &[0; 34], &[0; 32], &[1.0], &table());
+}
+
+#[test]
+fn quantized_activations_are_close_and_have_right_sums() {
+    let mut random = Random(7);
+    let mut x: Vec<f32> = (0..768).map(|_| random.byte() as f32 * 0.03 - 4.0).collect();
+    // A block of zeros, and one whose largest magnitude is negative.
+    x[256..512].fill(0.0);
+    x[600] = -9.0;
+    let (mut q, mut d, mut sums) = (vec![1i8; 768], vec![1.0f32; 3], vec![1i16; 48]);
+    quantize_row_q8_k(&x, &mut q, &mut d, &mut sums);
+    for (i, v) in x.iter().enumerate() {
+        let step = d[i / 256];
+        assert!((q[i] as f32 * step - v).abs() <= step.abs() * 0.5001);
+    }
+    assert_eq!(d[1], 0.0);
+    assert_eq!(q[600], -127);
+    assert_eq!(sums, sums_of(&q));
+}
+
+// The kernels of `wide`, against sums in f64 of the weights that the bytes stand for.
+
+fn next(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    *state >> 24
+}
+
+fn halves() -> Vec<f32> {
+    (0u32..65536).map(|bits| {
+        let (sign, e, f) = (bits >> 15 << 31, bits >> 10 & 31, bits & 1023);
+        let size = if e == 0 { f as f32 / 16777216.0 } else { f32::from_bits((e + 112) << 23 | f << 13) };
+        f32::from_bits(size.to_bits() | sign)
+    }).collect()
+}
+
+fn wide_rows(kind: Packed, rows: usize, cols: usize, seed: &mut u32) -> Vec<u8> {
+    let mut w: Vec<u8> = (0..rows * kind.stride(cols)).map(|_| next(seed) as u8).collect();
+    if kind == Packed::Q4_K {
+        for b in w.chunks_exact_mut(144) {
+            b[1] = 4 + b[1] % 5;
+            b[3] = 4 + b[3] % 5;
+        }
+    } else if kind == Packed::Q6_K {
+        for b in w.chunks_exact_mut(210) {
+            b[209] = 4 + b[209] % 5;
+        }
+    } else {
+        for b in w.chunks_exact_mut(if kind == Packed::Q8_0 { 34 } else { 18 }) {
+            b[1] = b[1] & 128 | 24 + b[1] % 12;
+        }
+    }
+    w
+}
+
+fn weights(kind: Packed, row: &[u8], lut: &[f32]) -> Vec<f64> {
+    let half = |b: &[u8]| lut[u16::from_le_bytes([b[0], b[1]]) as usize] as f64;
+    let mut out = Vec::new();
+    match kind {
+        Packed::Q8_0 => for b in row.chunks_exact(34) {
+            out.extend(b[2..].iter().map(|&q| half(b) * (q as i8) as f64));
+        },
+        Packed::Q4_0 => for b in row.chunks_exact(18) {
+            out.extend(b[2..].iter().map(|&q| half(b) * ((q & 15) as f64 - 8.0)));
+            out.extend(b[2..].iter().map(|&q| half(b) * ((q >> 4) as f64 - 8.0)));
+        },
+        Packed::Q4_K => for b in row.chunks_exact(144) {
+            for g in 0usize..8 {
+                let (s, m) = if g < 4 {
+                    (b[4 + g] & 63, b[8 + g] & 63)
+                } else {
+                    (b[8 + g] & 15 | b[g] >> 6 << 4, b[8 + g] >> 4 | b[4 + g] >> 6 << 4)
+                };
+                for j in 0usize..32 {
+                    let q = b[16 + g / 2 * 32 + j] >> (g % 2 * 4) & 15;
+                    out.push(half(b) * s as f64 * q as f64 - half(&b[2..]) * m as f64);
+                }
+            }
+        },
+        Packed::Q6_K => for b in row.chunks_exact(210) {
+            for i in 0usize..256 {
+                let (j, k, l) = (i / 128, i / 32 % 4, i % 32);
+                let low = b[j * 64 + k % 2 * 32 + l] >> (k / 2 * 4) & 15;
+                let high = b[128 + j * 32 + l] >> (k * 2) & 3;
+                let q = (low | high << 4) as f64 - 32.0;
+                out.push(half(&b[208..]) * (b[192 + i / 16] as i8) as f64 * q);
+            }
+        },
+    }
+    out
+}
+
+struct Vector {
+    x: Vec<i16x16>,
+    scale: f32,
+    // The same for Q4_K and Q6_K, whose columns are a multiple of 256.
+    bytes: Vec<u8>,
+    blocks: Vec<Shared>,
+}
+
+impl Vector {
+    fn new(cols: usize, seed: &mut u32) -> Vector {
+        let x: Vec<f32> = (0..cols).map(|_| (next(seed) as f32 - 127.0) / 40.0).collect();
+        let blocks = if cols % 256 == 0 { cols / 256 } else { 0 };
+        let mut out = Vector {
+            x: vec![i16x16::splat(0); cols / 16], scale: 0.0,
+            bytes: vec![0; blocks * 256], blocks: vec![Shared::none(); blocks],
+        };
+        out.scale = round_wide(&x, &mut out.x);
+        round_bytes(&x[..blocks * 256], &mut out.bytes, &mut out.blocks);
+        // Half a step off at most, and as much for the zero of the bytes, and the sums are those of the integers.
+        for (q, x) in out.values(Packed::Q8_0).iter().zip(&x) {
+            assert!((*q - *x as f64).abs() <= out.scale as f64 * 0.501);
+        }
+        for (i, (q, x)) in out.values(Packed::Q4_K).iter().zip(&x).enumerate() {
+            assert!((*q - *x as f64).abs() <= out.blocks[i / 256].scale as f64 * 1.001);
+        }
+        for (i, q) in out.bytes.chunks_exact(32).enumerate() {
+            let own = &out.blocks[i / 8];
+            assert_eq!(q.iter().map(|q| *q as i32 - own.zero).sum::<i32>(), own.sums.to_array()[i % 8] as i32);
+        }
+        out
+    }
+
+    // What the kernels of a format take the activations for.
+    fn values(&self, kind: Packed) -> Vec<f64> {
+        if kind.is_super() {
+            let all = self.bytes.iter().enumerate();
+            return all.map(|(i, q)| (*q as i32 - self.blocks[i / 256].zero) as f64 * self.blocks[i / 256].scale as f64).collect();
+        }
+        self.x.iter().flat_map(|it| it.to_array()).map(|it| it as f64 * self.scale as f64).collect()
+    }
+
+    fn get(&self) -> Rounded {
+        let bytes = Bytes { x: &self.bytes, blocks: &self.blocks };
+        Rounded { x: &self.x, scale: self.scale, bytes }
+    }
+}
+
+// Alone, next to other rows, in four far streams and in a panel, a row has the same bits.
+#[test]
+fn wide_rows_have_the_same_bits_in_every_kernel() {
+    let table = halves();
+    let lut: &Halves = table.as_slice().try_into().unwrap();
+    let mut seed = 7u32;
+    let mut tile = Tile::new();
+    for (kind, rows, cols) in [
+        (Packed::Q8_0, 2055usize, 256usize), (Packed::Q4_0, 3646, 256), (Packed::Q4_K, 71, 512), (Packed::Q4_K, 1829, 512),
+        (Packed::Q8_0, 7, 32), (Packed::Q4_0, 5, 96), (Packed::Q4_K, 3, 256),
+        (Packed::Q8_0, 3, 2080), (Packed::Q4_0, 2, 1056), (Packed::Q4_K, 3, 2304),
+        (Packed::Q6_K, 9, 256), (Packed::Q6_K, 3, 2304), (Packed::Q6_K, 1829, 512),
+    ] {
+        let w = wide_rows(kind, rows, cols, &mut seed);
+        let vectors: Vec<Vector> = (0usize..PANEL).map(|_| Vector::new(cols, &mut seed)).collect();
+        let mut panel = Panel::new();
+        for (t, it) in vectors.iter().enumerate() {
+            panel.set(t, it.get());
+        }
+        let mut lanes = vec![0.0f32; rows * PANEL];
+        panel.project(kind, &mut lanes, &w, lut);
+        // A tile that has seen other sizes, and takes two panels at once.
+        let mut turned = Panel::new();
+        for (t, it) in vectors.iter().enumerate() {
+            turned.set(PANEL - 1 - t, it.get());
+        }
+        let mut both = vec![0.0f32; rows * PANEL * 2];
+        tile.renew();
+        tile.project(kind, &mut both, &w, &[&turned, &panel], lut);
+        assert!(both[rows * PANEL..].iter().zip(&lanes).all(|(a, b)| a.to_bits() == b.to_bits()));
+        for (a, b) in both.chunks_exact(PANEL).zip(lanes.chunks_exact(PANEL)) {
+            assert!((0..PANEL).all(|t| a[PANEL - 1 - t].to_bits() == b[t].to_bits()));
+        }
+        for (t, it) in vectors.iter().enumerate() {
+            let mut all = vec![0.0f32; rows];
+            project(kind, &mut all, &w, it.get(), lut);
+            let q = it.values(kind);
+            for (i, row) in w.chunks_exact(kind.stride(cols)).enumerate() {
+                let mut one = [0.0f32];
+                project(kind, &mut one, row, it.get(), lut);
+                assert_eq!(one[0].to_bits(), all[i].to_bits());
+                assert_eq!(one[0].to_bits(), lanes[i * PANEL + t].to_bits());
+                if t == 0 {
+                    let (mut exact, mut size) = (0.0f64, 0.0f64);
+                    for (w, q) in weights(kind, row, lut).iter().zip(&q) {
+                        exact += w * q;
+                        size += (w * q).abs();
+                    }
+                    assert!((one[0] as f64 - exact).abs() <= size * 1e-5);
+                }
+            }
+        }
+    }
+}
+
+// The largest lanes that Q8_0 can have, which still have to be exact.
+#[test]
+fn wide_extremes_and_zeros() {
+    let table = halves();
+    let lut: &Halves = table.as_slice().try_into().unwrap();
+    let mut row = vec![128u8; 34];
+    row[0] = 0;
+    row[1] = 0x3C;
+    for (x, expected) in [(vec![-2.0f32; 32], 8192.0f32), (vec![2.0; 32], -8192.0), (vec![0.0; 32], 0.0)] {
+        let mut q = [i16x16::splat(0); 2];
+        let scale = round_wide(&x, &mut q);
+        let bytes = Bytes { x: &[], blocks: &[] };
+        let mut out = [1.0f32];
+        project(Packed::Q8_0, &mut out, &row, Rounded { x: &q, scale, bytes }, lut);
+        assert!((out[0] - expected).abs() <= 0.01);
+    }
+}

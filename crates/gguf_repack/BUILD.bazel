@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "gguf_repack",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/cli:cli_core",
+        "//crates/format",
+        "//crates/ggml_quants",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "gguf_repack_test",
+    size = "small",
+    crate = ":gguf_repack",
+)

@@ -1,0 +1,89 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.cpu_kernels.specs use fits_sum, inside, k_byte, kv_end, pick, prefix, signed_byte, tail_fits, widen
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from native.List use get_or
+from native.Nat use div-mul-le_self, mul-le-mul, mul-le-mul_right
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Path use ap, ◌≡◌
+
+pub prefix-step : (a b : List ℤ) (i : ℕ) →
+    prefix a b (i + 1) ≡ prefix a b i +ℤ (get_or a i (pos 0) *ℤ get_or b i (pos 0))
+prefix-step a b i = let step : i + 1 ≡ suc i = omega in ap (prefix a b) step
+
+pub product-room : (x y : ℤ) →
+    pos 0 -ℤ pos 128 ≤ℤ x → x ≤ℤ pos 127 →
+    pos 0 -ℤ pos 128 ≤ℤ y → y ≤ℤ pos 127 → fits_sum 1 (x *ℤ y)
+product-room (pos m) (pos n) a b c d =
+    let bound : m * n ≤ 128 * 128 = mul-le-mul {n₂ = 128} {m₂ = 128} (omega integers) (omega integers) in grind integers
+product-room (pos m) (negsuc n) a b c d =
+    let bound : m * suc n ≤ 128 * 128 = mul-le-mul {n₂ = 128} {m₂ = 128} (omega integers) (omega integers) in grind integers
+product-room (negsuc m) (pos n) a b c d =
+    let bound : suc m * n ≤ 128 * 128 = mul-le-mul {n₂ = 128} {m₂ = 128} (omega integers) (omega integers) in grind integers
+product-room (negsuc m) (negsuc n) a b c d =
+    let bound : suc m * suc n ≤ 128 * 128 = mul-le-mul {n₂ = 128} {m₂ = 128} (omega integers) (omega integers) in grind integers
+
+pub sum-step : (n : ℕ) (s p : ℤ) → fits_sum n s → fits_sum 1 p → fits_sum (n + 1) (s +ℤ p)
+sum-step n s p a b = grind integers
+
+pub i32-room : (n : ℕ) (s : ℤ) → n ≤ 32 → fits_sum n s →
+    (pos 0 -ℤ pos 2147483648 ≤ℤ s) × (s ≤ℤ pos 2147483647)
+i32-room n s limit bound = grind integers
+
+pub block-room : (size width i : ℕ) → i < size / width → inside size width i
+block-room size width i below =
+    let next : i + 1 ≤ size / width = omega in
+    omega (mul-le-mul_right width next, div-mul-le_self size width)
+
+pub q8-byte : (size i lane : ℕ) → i < size / 34 → lane < 32 → i * 34 + 2 + lane < size
+q8-byte size i lane h l = omega (block-room size 34 i h)
+
+pub q4-byte : (size i lane : ℕ) → i < size / 18 → lane < 16 → i * 18 + 2 + lane < size
+q4-byte size i lane h l = omega (block-room size 18 i h)
+
+pub k-payload : (g lane : ℕ) → g < 8 → lane < 32 → k_byte g lane < 144
+k-payload g lane h l = omega
+
+pub k-header : (g : ℕ) → g < 8 → (4 + g < 16) × (8 + g < 16)
+k-header g h = (omega, omega)
+
+pub k-offset : (size i g lane : ℕ) → i < size / 144 → g < 8 → lane < 32 →
+    i * 144 + k_byte g lane < size
+k-offset size i g lane h a b = omega (block-room size 144 i h, k-payload g lane a b)
+
+pub tail-room : (rows stride size : ℕ) → rows * stride ≡ size → tail_fits rows stride size
+tail-room rows stride size whole =
+    omega (mul-le-mul_right stride (div-mul-le_self rows 4))
+
+pub kv-room : (size width p : ℕ) → p < size / width → kv_end p width ≤ size
+kv-room size width p h = block-room size width p h
+
+-- Induct on the same left-to-right accumulation order as the code.
+pub prefix-safe : (a b : List ℤ) (n : ℕ) → n ≤ 32 →
+    ((i : ℕ) → i < n → signed_byte (get_or a i (pos 0))) →
+    ((i : ℕ) → i < n → signed_byte (get_or b i (pos 0))) →
+    fits_sum n (prefix a b n)
+prefix-safe a b zero small left right = grind integers
+prefix-safe a b (suc n) small left right =
+    let prev = prefix-safe a b n omega (λ i h. left i omega) (λ i h. right i omega) in
+    let x = left n omega in
+    let y = right n omega in
+    let room = product-room _ _ x.0 x.1 y.0 y.1 in
+    let step = sum-step n _ _ prev room in
+    grind integers
+
+pub argmax-step : (better : Bool) (old candidate size : ℕ) →
+    old < size → candidate < size → pick better old candidate < size
+argmax-step true old candidate size h k = k
+argmax-step false old candidate size h k = h
+
+pub widen-fits : (bits : ℕ) → bits < 65536 → widen bits < 4294967296
+widen-fits bits h = grind
+
+pub ruleset default_tactic = (auto, with_elements, prefix-step, product-room, sum-step,
+    i32-room, block-room, q8-byte, q4-byte, k-payload, k-header, k-offset, kv-room, tail-room, argmax-step, widen-fits)

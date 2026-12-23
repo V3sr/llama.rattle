@@ -1,0 +1,427 @@
+//! Greedy and speculative GLIM4003 inference for the 5120-wide, 64-layer model.
+//! Full attention is append-only. A checkpoint saves the position and
+//! every bit of the 48 recurrent matrices and causal convolution histories.
+use crate::{Images, Package, Status};
+use crate::runtime::{HybridFunctions, Runtime};
+use crate::model::{Config, Matrix, Model, Shape, Weights};
+use crate::dense_gpu::{panel, Pass, Work};
+use crate::driver::Reply;
+
+const RECORD: usize = 10240+2048+6144+48;
+const RING_WORDS: usize = (2048+64)*1024/2;
+
+struct Draft {
+    graph: u64,
+    journal: u64,
+    work: Work,
+    config: Config,
+    model: Model,
+    target: Model,
+    rings: u64,
+}
+
+const WORDS: usize = 48*128*128 + 3*10240;
+const TOTAL: usize = 48*WORDS;
+const VOCAB: u32 = 248320;
+
+pub struct Hybrid {
+    rt: Runtime,
+    draft: Option<Draft>,
+    f: HybridFunctions,
+    graph: u64,
+    step: u64,
+    reply: u64,
+    state: u64,
+    backup: u64,
+    saved: Option<u32>,
+    pos: u32,
+    capacity: u32,
+}
+
+impl Hybrid {
+    fn copy_state(&self, from: u64, to: u64) -> Status<()> {
+        self.rt.launch(self.f.gdn_checkpoint, (TOTAL/256) as u32, 1, 256,
+            &[from, to, TOTAL as u64])?;
+        self.rt.sync()
+    }
+
+    // Append-only target KV survives rollback by position alone. The draft
+    // rings can wrap while a public checkpoint is held, so save them too.
+    fn checkpoint_rings(&self, save: bool) -> Status<()> {
+        if let Some(d) = &self.draft {
+            let mut addr = d.rings;
+            for layer in &d.model.layers {
+                for ptr in [layer.k, layer.v] {
+                    let (from,to) = if save { (ptr,addr) } else { (addr,ptr) };
+                    self.rt.launch(self.f.gdn_checkpoint, (RING_WORDS/256) as u32, 1, 256,
+                        &[from, to, RING_WORDS as u64])?;
+                    addr += 4*RING_WORDS as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self) -> Status<()> {
+        self.saved = None;
+        self.checkpoint_rings(true)?;
+        self.copy_state(self.state, self.backup)?;
+        self.saved = Some(self.pos);
+        Ok(())
+    }
+
+    pub fn rollback(&mut self) -> Status<()> {
+        let pos = self.saved.ok_or(-8)?;
+        self.checkpoint_rings(false)?;
+        self.copy_state(self.backup, self.state)?;
+        self.pos = pos;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) -> Status<()> {
+        self.saved = None;
+        self.copy_state(0, self.state)?;
+        self.pos = 0;
+        Ok(())
+    }
+
+    pub fn committed(&self) -> u32 { self.pos }
+
+    pub fn step(&mut self, token: u32) -> Status<u32> {
+        if token >= VOCAB || self.pos >= self.capacity { return Err(-8); }
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&token.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.pos.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(self.pos%2112).to_le_bytes());
+        bytes[12] = 1;
+        Runtime::write(self.step, &bytes)?;
+        let v = self.rt.replay(self.graph, self.reply)?;
+        if v.count != 1 || v.targets[0] >= VOCAB { return Err(-9); }
+        self.pos += 1;
+        Ok(v.targets[0])
+    }
+
+    /// Consume the pending anchor and emit at most limit greedy predictions.
+    /// A short tail masks writes past capacity, even inside the last tile.
+    pub fn step_dflash(&mut self, token: u32, limit: usize) -> Status<Reply> {
+        if token >= VOCAB || self.pos >= self.capacity || limit == 0 { return Err(-8); }
+        let d = self.draft.as_ref().ok_or(-8)?;
+        let rows = limit.min(d.model.packed_rows.min(self.capacity-self.pos) as usize) as u32;
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&token.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.pos.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(self.pos%2112).to_le_bytes());
+        bytes[12] = rows as u8;
+        Runtime::write(self.step, &bytes)?;
+        let v = self.rt.replay(d.graph, self.reply)?;
+        crate::checked_prefix(&v, rows, token, VOCAB)?;
+        self.pos += v.count;
+        Ok(Reply { count: v.count, tokens: v.targets })
+    }
+
+    /// Sparse attention for a device-resident query. Index Q and pooled K
+    /// must already include normalization and rotation. The caller supplies
+    /// [heads,dim] index Q, [length/4,dim] index K, length/4 scores and
+    /// budget/4 selected IDs. The main attention buffers use the same layout
+    /// as hybrid_rope. All pointers must be live in this CUDA context.
+    pub unsafe fn sparse_attention(&self, query: u64, keys: u64, values: u64, projection: u64,
+        index_q: u64, index_k: u64, heads: u32, dim: u32, budget: u32,
+        scores: u64, selected: u64, out: u64) -> Status<()> {
+        if heads == 0 || heads > 256 || (dim != 128 && dim != 256) ||
+           budget < 4 || budget%4 != 0 || self.pos >= self.capacity ||
+           [query,keys,values,projection,index_q,index_k,scores,selected,out].contains(&0) {
+            return Err(-8);
+        }
+        let mut bytes = [0u8; 16];
+        bytes[4..8].copy_from_slice(&self.pos.to_le_bytes());
+        bytes[12] = 1;
+        Runtime::write(self.step, &bytes)?;
+        let groups = (self.pos+1)/4;
+        let keep = groups.min(budget/4);
+        if groups > 0 {
+            self.rt.launch(self.f.qsa_rank, groups, 1, dim,
+                &[index_q, index_k, heads as u64, dim as u64, scores])?;
+            self.rt.launch(self.f.qsa_select, 1, 1, 32,
+                &[scores, groups as u64, keep as u64, selected])?;
+        }
+        self.rt.launch(self.f.hybrid_qsa, 4, 1, 192,
+            &[query, keys, values, projection, self.step, selected, keep as u64, out])?;
+        self.rt.sync()
+    }
+
+    /// Compute the hyper-connection input and write gates. All pointers
+    /// are device buffers. W = streams*5120. Norm, residual and normalized
+    /// are W floats, low is rank floats and out is 5120 floats. The three
+    /// BF16 matrices have shapes [rank,W], [streams,W] and [W,rank].
+    pub unsafe fn mix_hc(&self, residual: u64, norm: u64, down: u64, inject: u64,
+        up: u64, streams: u32, rank: u32, normalized: u64, low: u64, gates: u64,
+        out: u64) -> Status<()> {
+        if streams < 2 || streams > 64 || rank == 0 || rank > 4096 ||
+           [residual,norm,down,inject,up,normalized,low,gates,out].contains(&0) {
+            return Err(-8);
+        }
+        self.rt.launch(self.f.hc_normalize, streams, 1, 256, &[residual, norm, normalized])?;
+        self.rt.launch(self.f.hc_project, rank+streams, 1, 256,
+            &[normalized, down, inject, streams as u64, rank as u64, low, gates])?;
+        self.rt.launch(self.f.hc_mix, 5120, 1, 32,
+            &[normalized, low, up, streams as u64, rank as u64, out])?;
+        self.rt.sync()
+    }
+
+    /// Optional BF16 residual primitive for callers with device-resident
+    /// branch, stream gates and FP32 residual buffers in this context.
+    /// The caller guarantees sizes [5120], [streams] and [streams,5120].
+    pub unsafe fn add_hc(&self, residual: u64, branch: u64, gates: u64, streams: u32) -> Status<()> {
+        if streams == 0 || streams > 64 || residual == 0 || branch == 0 || gates == 0 {
+            return Err(-8);
+        }
+        self.rt.launch(self.f.hc_residual, 20, streams, 256, &[residual, branch, gates, 5120])?;
+        self.rt.sync()
+    }
+
+    pub fn close(mut self) -> Status<()> { self.rt.close() }
+}
+
+struct Scratch {
+    res: u64, branch: u64, proj: u64, mixed: u64, ba: u64, query: u64,
+    codes: u64, scales: u64, sums: u64, scores: u64, indices: u64, ids: u64,
+    cache: u64, rows: u32,
+}
+
+impl Scratch {
+    fn alloc(rt: &mut Runtime, capacity: u32, m: usize) -> Status<Self> {
+        Ok(Self {
+            res: rt.alloc(m*5120*4)?, branch: rt.alloc(m*5120*4)?, proj: rt.alloc(m*34816*4)?,
+            mixed: rt.alloc(m*6144*4)?, ba: rt.alloc(m*96*4)?, query: rt.alloc(m*6144*2)?,
+            codes: rt.alloc(m*17408)?, scales: rt.alloc(m*136)?, sums: rt.alloc(m*272)?,
+            scores: rt.alloc(m*31040*4)?, indices: rt.alloc(m*31040*4)?, ids: rt.alloc(m*4)?,
+            rows: 1,
+            cache: rt.alloc(16*4096*capacity as usize)?,
+        })
+    }
+
+    fn project(&self, rt: &Runtime, b: Matrix, dst: u64, n: u32, k: u64) -> Status<()> {
+        if self.rows == 16 {
+            // Match the unsplit group order of the original AR projections.
+            let (grid,threads) = panel(n,rt.sms,1);
+            return rt.launch(rt.f.w4a8_imma, grid, 1, threads,
+                &[self.codes, self.scales, self.sums, b.data, b.so, dst, n as u64, k]);
+        }
+        rt.launch(rt.f.w4a8_gemv, (n+31)/32, 1, 128,
+            &[self.codes, self.scales, self.sums, b.data, b.so, dst, n as u64, k])
+    }
+
+    fn norm(&self, rt: &Runtime, branch: u64, weight: u64, tap: u64) -> Status<()> {
+        rt.launch(rt.f.res_rms_quant, self.rows, 1, 256,
+            &[self.res, branch, weight, tap, 0, 25600, self.rows as u64, 5120, 1e-6f32.to_bits() as u64,
+              self.codes, self.scales, self.sums])
+    }
+
+    fn record(&self, e: &Hybrid, mut w: Weights) -> Status<()> {
+        let rt = &e.rt;
+        let f = &rt.f;
+        let embed = w.matrix("embed", 248320, 5120)?;
+        let pass = e.draft.as_ref().map(|d| Pass {
+            rt, w: &d.work, c: &d.config, target: &d.target, draft: &d.model,
+            rows: self.rows, external: false, direct: false,
+        });
+        let mut tokens = e.step;
+        let mut journal = 0;
+        let mut live = 1;
+        if self.rows == 16 {
+            let d = e.draft.as_ref().ok_or(-8)?;
+            pass.as_ref().ok_or(-8)?.proposal()?;
+            tokens = d.work.tokens;
+            journal = d.journal;
+            live = d.model.packed_rows;
+        }
+        // The attention kernels ignore inactive rows. Initialize the padding
+        // so every 16-row quantization reads defined values, including tails.
+        if self.rows == 16 {
+            rt.launch(e.f.gdn_checkpoint, 384, 1, 256, &[0, self.mixed, 16*6144])?;
+        }
+        rt.launch(f.embed_lookup, 20, self.rows, 256,
+            &[tokens, embed.data, embed.so, 5120, 248320, self.res])?;
+        let mut recurrent = e.state;
+        let span = e.capacity as u64*2048;
+        let mut cache = self.cache;
+        for i in 0..64 {
+            let p = format!("layers.{}.", i);
+            let pre = w.get(&format!("{}input_layernorm",p),20480)?;
+            let mut tap = 0;
+            if let Some(d) = &e.draft {
+                for (index,layer) in d.config.taps.iter().enumerate() {
+                    if i == *layer+1 { tap = d.work.taps+index as u64*5120*4; }
+                }
+            }
+            self.norm(rt, if i == 0 { 0 } else { self.branch }, pre, tap)?;
+            let output;
+            if i%4 != 3 {
+                let g = format!("{}gdn.",p);
+                let b = w.matrix(&format!("{}qkvz",g),16384,5120)?;
+                self.project(rt,b,self.proj,16384,5120)?;
+                let ba = w.get(&format!("{}ba",g),96*5120*4)?;
+                let conv = w.get(&format!("{}conv1d",g),10240*16)?;
+                let a = w.get(&format!("{}A_log",g),192)?;
+                let bias = w.get(&format!("{}dt_bias",g),192)?;
+                let norm = w.get(&format!("{}norm",g),512)?;
+                rt.launch(e.f.gdn_ba, 96, live, 256, &[self.codes, self.scales, ba, self.ba])?;
+                if self.rows == 16 {
+                    rt.launch(e.f.gdn_filter, 80, 1, 128,
+                        &[self.proj, conv, recurrent, journal, live as u64])?;
+                    rt.launch(e.f.gdn_verify, 192, 1, 32,
+                        &[self.proj, self.ba, a, bias, recurrent, journal, self.mixed, live as u64])?;
+                    rt.launch(e.f.gdn_gate, 48, live, 128, &[self.proj, norm, self.mixed])?;
+                    journal += 4*RECORD as u64*live as u64;
+                } else {
+                    rt.launch(e.f.gdn_conv, 80, 1, 128,
+                        &[self.proj, conv, recurrent+48*128*128*4])?;
+                    rt.launch(e.f.gdn_delta, 48, 1, 128,
+                        &[self.proj, self.ba, a, bias, norm, recurrent, self.mixed])?;
+                }
+                recurrent += 4*WORDS as u64;
+                output = w.matrix(&format!("{}out",g),5120,6144)?;
+            } else {
+                let a = format!("{}attn.",p);
+                let b = w.matrix(&format!("{}qgkv",a),14336,5120)?;
+                self.project(rt,b,self.proj,14336,5120)?;
+                let qw = w.get(&format!("{}q_norm",a),1024)?;
+                let kw = w.get(&format!("{}k_norm",a),1024)?;
+                rt.launch(e.f.hybrid_rope, 28, live, 256,
+                    &[self.proj, qw, kw, e.step, self.query, cache, cache+span])?;
+                rt.launch(e.f.hybrid_qsa, 4, live, 192,
+                    &[self.query, cache, cache+span, self.proj, e.step, 0, 0, self.mixed])?;
+                cache += 2*span;
+                output = w.matrix(&format!("{}o",a),5120,6144)?;
+            }
+            rt.launch(f.quantize_act_int8, 24, self.rows, 256,
+                &[self.mixed, 6144, self.codes, self.scales, self.sums])?;
+            self.project(rt,output,self.branch,5120,6144)?;
+            let mid = w.get(&format!("{}post_attention_layernorm",p),20480)?;
+            self.norm(rt,self.branch,mid,0)?;
+            let gu = w.matrix(&format!("{}mlp.gate_up",p),34816,5120)?;
+            self.project(rt,gu,self.proj,34816,5120)?;
+            rt.launch(f.swiglu_quant, 68, self.rows, 256,
+                &[self.proj, self.rows as u64, 17408, self.codes, self.scales, self.sums])?;
+            let down = w.matrix(&format!("{}mlp.down",p),5120,17408)?;
+            self.project(rt,down,self.branch,5120,17408)?;
+        }
+        self.norm(rt,self.branch,w.get("norm",20480)?,0)?;
+        let head = w.matrix("lm_head",248320,5120)?;
+        if !w.tensors.is_empty() { return Err(-6); }
+        if self.rows == 16 {
+            let (grid,threads) = panel(VOCAB,rt.sms,2);
+            rt.launch(f.lm_head_block, grid, 1, threads,
+                &[self.codes, self.scales, self.sums, head.data, head.so, self.scores,
+                  248320, 5120, self.indices, 0, 0])?;
+            rt.launch(f.lm_head_reduce, live, 1, 256,
+                &[self.scores, self.indices, grid as u64, self.ids])?;
+        } else {
+            rt.launch(f.lm_head_one, 7760, 1, 128,
+                &[self.codes, self.scales, self.sums, head.data, head.so, self.scores,
+                  248320, 5120, self.indices, 0, e.step, 0])?;
+            rt.launch(f.lm_head_reduce, 1, 1, 256, &[self.scores, self.indices, 31040, self.ids])?;
+        }
+        rt.launch(f.verify_greedy, 1, 1, 32, &[self.ids, tokens, live as u64, 248320, e.reply, e.step])?;
+        if let Some(d) = &e.draft {
+            if self.rows == 16 {
+                rt.launch(e.f.gdn_commit, 3112, 48, 256, &[e.state, d.journal, e.reply, live as u64])?;
+            }
+            pass.as_ref().ok_or(-8)?.inject()?;
+        }
+        Ok(())
+    }
+}
+
+/// All images must be trusted PTX matching the packaged ABI.
+pub unsafe fn open(ordinal: i32, images: Images<'_>, hybrid_image: &[u8],
+                   package: Package<'_>, capacity: u32) -> Status<Hybrid> {
+    build(ordinal,images,hybrid_image,package,None,capacity)
+}
+
+/// As for open, all images must be trusted and match the packaged ABI.
+/// The draft must be a compatible GLIM4D03 checkpoint.
+pub unsafe fn open_with_draft(ordinal: i32, images: Images<'_>, hybrid_image: &[u8],
+    package: Package<'_>, draft: Package<'_>, capacity: u32) -> Status<Hybrid> {
+    build(ordinal,images,hybrid_image,package,Some(draft),capacity)
+}
+
+fn build(ordinal: i32, images: Images<'_>, hybrid_image: &[u8],
+         package: Package<'_>, draft: Option<Package<'_>>, capacity: u32) -> Status<Hybrid> {
+    if capacity == 0 || capacity > 262144 { return Err(-5); }
+    let weights = package.hybrid_weights(package.bytes.len() as u64)?;
+    let prepared = if let Some(d) = draft {
+        let (weights,block) = d.hybrid_draft()?;
+        Some((d,weights,block))
+    } else { None };
+    let mut rt = Runtime::default();
+    rt.init(ordinal, images)?;
+    let f = rt.hybrid_functions(hybrid_image)?;
+    let weights = package.upload(&mut rt, weights)?;
+    capture(rt,f,weights,prepared,capacity)
+}
+
+/// Open a sequential target after read_header, with an optional in-memory
+/// draft. The same trusted image and package requirements apply as in open.
+pub unsafe fn open_stream<R: std::io::Read>(ordinal: i32, images: Images<'_>, hybrid_image: &[u8],
+    header: Package<'_>, reader: &mut R, len: u64, draft: Option<Package<'_>>,
+    capacity: u32) -> Status<Hybrid> {
+    if capacity == 0 || capacity > 262144 { return Err(-5); }
+    let weights = header.hybrid_weights(len)?;
+    let prepared = if let Some(d) = draft {
+        let (weights,block) = d.hybrid_draft()?;
+        Some((d,weights,block))
+    } else { None };
+    let mut rt = Runtime::default();
+    rt.init(ordinal,images)?;
+    let f = rt.hybrid_functions(hybrid_image)?;
+    let weights = crate::container::stream_weights(&mut rt,reader,weights,header.bytes.len() as u64,len)?;
+    capture(rt,f,weights,prepared,capacity)
+}
+
+fn capture(mut rt: Runtime, f: HybridFunctions, weights: Weights,
+           prepared: Option<(Package<'_>,Weights,u32)>, capacity: u32) -> Status<Hybrid> {
+    let mut scratch = Scratch::alloc(&mut rt, capacity, if prepared.is_some() { 16 } else { 1 })?;
+    let step;
+    let reply;
+    let draft = if let Some((package,d,block)) = prepared {
+        let shape = Shape { layers: 5, width: 5120, ff: 17408, heads: 32, kv: 8,
+                            eps: 1e-6, theta: 10000000.0 };
+        let config = Config { has_qk_norm: true, serial_kv: false, target: Shape { layers: 64, ..shape }, draft: shape,
+            hybrid: true, quant: crate::KvQuant::Fp16, vocab: VOCAB, padded: VOCAB,
+            mask: 248070, taps: vec![5,19,33,47,61], capacity };
+        config.check()?;
+        let mut model = package.upload(&mut rt,d)?.bind(&mut rt,&config,true)?;
+        model.packed_rows = block;
+        let mut shared = Weights { tensors: weights.tensors.clone() };
+        let mut target = Model::default();
+        target.embed = shared.matrix("embed",248320,5120)?;
+        target.head = shared.matrix("lm_head",248320,5120)?;
+        let work = Work::allocate(&mut rt,&config)?;
+        step = work.step;
+        reply = work.reply;
+        Some(Draft { graph: 0, journal: rt.alloc(48*RECORD*block as usize*4)?,
+            rings: rt.alloc(10*RING_WORDS*4)?, config, work, model, target })
+    } else {
+        step = rt.alloc(16)?;
+        reply = rt.alloc(132)?;
+        None
+    };
+    let mut e = Hybrid {
+        step, reply, draft, state: rt.alloc(TOTAL*4)?,
+        backup: rt.alloc(TOTAL*4)?, rt, f, graph: 0, saved: None, pos: 0, capacity,
+    };
+    e.reset()?;
+    if e.draft.is_some() {
+        scratch.rows = 16;
+        e.rt.begin()?;
+        let result = scratch.record(&e, Weights { tensors: weights.tensors.clone() });
+        let graph = e.rt.finish(result)?;
+        e.draft.as_mut().ok_or(-8)?.graph = graph;
+        scratch.rows = 1;
+    }
+    e.rt.begin()?;
+    let result = scratch.record(&e, weights);
+    e.graph = e.rt.finish(result)?;
+    Ok(e)
+}

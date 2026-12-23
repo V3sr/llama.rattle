@@ -1,0 +1,6 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+fn main() -> std::process::ExitCode {
+    cli_cpu::run()
+}

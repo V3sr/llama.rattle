@@ -1,0 +1,92 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.format.specs use
+    align_up_spec, byte, gguf_string_bounds, is_w4a8_magic, le16, le32, le64, le_u16, le_u32, le_u64,
+    parse_gguf_spec, parse_w4a8_spec, span_fits, tensor_range_spec, w4a8_kind, w4a8_toc_fits
+from Rattle.format.types use DraftDense, DraftHybrid, TargetDense, TargetHybrid
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from native.Nat use div-add-mod', mod-lt, mul-mod_left
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---------------------------------------------------------------------------
+-- Lemmas
+-- ---------------------------------------------------------------------------
+
+-- Rounding up. With val = q * align + rem, adding align - rem gives
+-- (q + 1) * align. It is the one fact of the crate that is not linear, so
+-- align_up gets it as a rule.
+pub align-up-multiple : (val align : ℕ) → 0 < align → (val + (align - val % align)) % align ≡ 0
+align-up-multiple val align positive =
+    let split : val / align * align + val % align ≡ val = div-add-mod' val align in
+    let below : val % align < align = mod-lt val positive in
+    let whole : val + (align - val % align) ≡ (val / align + 1) * align = grind (split, below) in
+    rw whole (mul-mod_left (val / align + 1) align)
+
+-- What span_fits says, as sums of ℕ: no word of 64 bits is in sight.
+pub span-fits-inside : (base off len limit : ℕ) →
+    span_fits base off len limit ≡ true → base + off + len ≤ limit
+span-fits-inside base off len limit fits = grind
+
+pub span-fits-outside : (base off len limit : ℕ) →
+    span_fits base off len limit ≡ false → limit < base + off + len
+span-fits-outside base off len limit fits = grind
+
+-- A table of contents that fits is not empty, is at most 2 MiB, and ends
+-- inside the file.
+pub toc-fits-sound : (json file : ℕ) → w4a8_toc_fits json file ≡ true →
+    (0 < json) × (json ≤ 2097152) × (16 + json ≤ file)
+toc-fits-sound json file fits = grind
+
+-- The magic of parse_gguf_spec is a word. For four bytes, that word is
+-- 1179993927 exactly when they are 0x47 0x47 0x55 0x46: "GGUF".
+pub gguf-magic-word : le32 71 71 85 70 ≡ 1179993927
+gguf-magic-word = refl
+
+pub gguf-magic-bytes : (b0 b1 b2 b3 : ℕ) → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256 →
+    le32 b0 b1 b2 b3 ≡ 1179993927 → (b0 ≡ 71) × (b1 ≡ 71) × (b2 ≡ 85) × (b3 ≡ 70)
+gguf-magic-bytes b0 b1 b2 b3 small0 small1 small2 small3 same = omega
+
+-- The four magics of the W4A8 container, from their ASCII bytes:
+-- G 71, L 76, I 73, M 77, 4 52, D 68, 0 48, 1 49, 2 50.
+pub magic-glim4001 : le64 (le32 71 76 73 77) (le32 52 48 48 49) ≡ 3544385907933662279
+magic-glim4001 = refl
+
+pub magic-glim4002 : le64 (le32 71 76 73 77) (le32 52 48 48 50) ≡ 3616443501971590215
+magic-glim4002 = refl
+
+pub magic-glim4d01 : le64 (le32 71 76 73 77) (le32 52 68 48 49) ≡ 3544407898166217799
+magic-glim4d01 = refl
+
+pub magic-glim4d02 : le64 (le32 71 76 73 77) (le32 52 68 48 50) ≡ 3616465492204145735
+magic-glim4d02 = refl
+
+-- Each magic names its kind.
+pub kind-glim4001 : w4a8_kind 3544385907933662279 ≡ TargetHybrid
+kind-glim4001 = refl
+
+pub kind-glim4002 : w4a8_kind 3616443501971590215 ≡ TargetDense
+kind-glim4002 = refl
+
+pub kind-glim4d01 : w4a8_kind 3544407898166217799 ≡ DraftHybrid
+kind-glim4d01 = refl
+
+pub kind-glim4d02 : w4a8_kind 3616465492204145735 ≡ DraftDense
+kind-glim4d02 = refl
+
+-- ---------------------------------------------------------------------------
+-- The default tactic
+-- ---------------------------------------------------------------------------
+
+-- `with_elements` has `auto`, and reads an index's `get_elem? xs i ≡ Some v`
+-- as `get_or xs i 0 ≡ v`, which is what specs.byte is.
+pub ruleset default_tactic = (with_elements, align-up-multiple)

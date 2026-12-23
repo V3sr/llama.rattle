@@ -1,0 +1,1422 @@
+//! The tokenizer of a GGUF file: byte-level BPE, greedy longest match for a vocabulary with no merges, and
+//! SentencePiece's merging by score.
+//!
+//! Text is cut at special tokens, then into words by the rules of the vocabulary's `tokenizer.ggml.pre`, and
+//! each word is merged by rank. A `HashMap` here has random keys, since a server's prompts are untrusted.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::RandomState;
+
+use grammar::gbnf::Vocabulary;
+use grammar::tool_call::ToolStyle;
+use model_registry::{
+    Message, MetaValue, Metadata, RenderOptions, Role, TemplateKind, choose_template, detect_family, detect_template, render,
+};
+
+use crate::gguf::{Gguf, Span, Value};
+use crate::marks::is_mark;
+
+const UNKNOWN: i64 = 2;
+const CONTROL: i64 = 3;
+const USER_DEFINED: i64 = 4;
+const BYTE: i64 = 6;
+/// What SentencePiece writes for a space.
+const SPACE_MARK: &str = "\u{2581}";
+const NONE: usize = usize::MAX;
+
+/// How a vocabulary cuts text into words.
+#[derive(Clone, Copy, PartialEq)]
+enum Words {
+    /// `llama-bpe`: up to three digits form a word.
+    Llama3,
+    /// `qwen2`: each digit is its own word.
+    Qwen2,
+    /// `qwen35`: as `qwen2`, but a combining mark is part of a word.
+    Qwen35,
+    /// `inkling2`: a word also ends where a small letter is followed by a capital one, and keeps its contraction.
+    CaseSplit,
+    /// `tekken`, Mistral's: as `CaseSplit`, but each digit is its own word, and so is a contraction.
+    Tekken,
+}
+
+/// How a model writes a tool call.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CallStyle {
+    Tagged(ToolStyle),
+    /// Between control tokens such as `[TOOL_CALLS]`.
+    Mistral(MistralStyle),
+}
+
+/// What differs between Mistral's models, by their own templates.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MistralStyle {
+    /// `[TOOL_CALLS]name[ARGS]{...}` for each call, and not one `[TOOL_CALLS][{"name": ..., "arguments": ...}]`.
+    pub names_first: bool,
+    /// Whether `[CALL_ID]` and an id come between such a name and `[ARGS]`.
+    pub has_call_id: bool,
+    pub result: MistralResult,
+    /// Whether the system message is a part of the user's turn.
+    pub joins_system: bool,
+}
+
+/// What `[TOOL_RESULTS]` and `[/TOOL_RESULTS]` have between them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MistralResult {
+    /// `{"content": ..., "call_id": ...}`
+    Json,
+    /// The id, `[TOOL_CONTENT]` and the text.
+    AfterId,
+    Text,
+}
+
+/// The role of a turn that is encoded as its parts are, with nothing around them. Only Mistral's templates have such
+/// turns: for the tools, for calls and for their results.
+pub const BARE_TURN: &str = "bare";
+
+/// What a SentencePiece vocabulary has instead of words and ranked merges.
+struct Sentence {
+    /// Each token's place among all scores, with the best one first.
+    ranks: Vec<u32>,
+    /// The tokens for single bytes, for characters that have none of their own.
+    bytes: Vec<Option<u32>>,
+    unknown: Option<u32>,
+    /// Whether text at the start or after a control token gets a space in front.
+    adds_space: bool,
+    /// Whether blanks after a special token belong to it, as in Phi-3's files.
+    strips_blanks: bool,
+}
+
+/// How a conversation becomes a prompt.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ChatFormat {
+    Llama3,
+    ChatMl,
+    /// The turns of Muse Glimmer, which name the channel that a message goes to.
+    Muse,
+}
+
+/// A part of a message.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Part {
+    /// Only text, whatever marks it has.
+    Plain(String),
+    /// Text whose marks for tools or reasoning become their tokens. The marks of a turn never do.
+    Marked(String),
+    /// The name of a control token. It is only for what this program writes itself, and never for a client's text.
+    Control(&'static str),
+}
+
+impl Part {
+    fn text(&self) -> &str {
+        match self {
+            Part::Plain(text) | Part::Marked(text) => text,
+            Part::Control(name) => name,
+        }
+    }
+
+    fn marks(&self) -> Marks {
+        match self {
+            Part::Plain(_) => Marks::None,
+            Part::Marked(_) => Marks::Named,
+            Part::Control(_) => Marks::All,
+        }
+    }
+}
+
+/// A message of a conversation.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Turn {
+    pub role: String,
+    pub content: Vec<Part>,
+}
+
+impl Turn {
+    pub fn plain(role: &str, content: &str) -> Turn {
+        Turn { role: String::from(role), content: vec![Part::Plain(String::from(content))] }
+    }
+}
+
+/// Which special tokens a text can have.
+#[derive(Clone, Copy, PartialEq)]
+enum Marks {
+    None,
+    /// Those that aren't control tokens, such as `<tool_call>`.
+    Named,
+    All,
+}
+
+/// What Muse Glimmer's own template says if a conversation has no system message.
+const MUSE_SYSTEM: &str = "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
+const MUSE_REASONING: &str = "\n\nReasoning strength: high.";
+const MUSE_RECIPIENTS: &str = "\n\n# Valid recipients: \"self\", \"user\".";
+
+pub struct Tokenizer {
+    /// Each token's bytes, after the byte-level alphabet is undone.
+    pieces: Vec<Vec<u8>>,
+    is_control: Vec<bool>,
+    ids: HashMap<Vec<u8>, u32, RandomState>,
+    /// A pair of tokens, to the merge's rank and result.
+    merges: HashMap<(u32, u32), (u32, u32), RandomState>,
+    /// The control and user-defined tokens, longest first.
+    special: Vec<(Vec<u8>, u32)>,
+    /// Whether a special token starts with this byte.
+    starts_special: [bool; 256],
+    longest_piece: usize,
+    words: Words,
+    /// Whether a word that is a token is taken whole, even if no merges lead to it.
+    takes_whole_words: bool,
+    sentence: Option<Sentence>,
+    bos: Option<u32>,
+    ends: Vec<u32>,
+    /// The file's chat template, if it isn't the one that `chat_format` stands for.
+    template: Option<TemplateKind>,
+    /// What the file has as its chat template, which is empty if it has none.
+    written_template: String,
+}
+
+/// The format of a file whose vocabulary doesn't say it, or whose template says another one.
+fn find_template(file: &[u8], gguf: &Gguf, format: Option<ChatFormat>) -> Option<TemplateKind> {
+    let jinja = gguf.text(file, "tokenizer.chat_template");
+    if jinja.is_none() && format.is_some() {
+        return None;
+    }
+    let mut metadata = Metadata::new();
+    for key in ["general.architecture", "general.name", "general.basename", "tokenizer.ggml.pre"] {
+        if let Some(value) = gguf.text(file, key) {
+            metadata.set(key, MetaValue::Text(String::from(value)));
+        }
+    }
+    let experts = format!("{}.expert_count", gguf.text(file, "general.architecture").unwrap_or(""));
+    if let Some(count) = gguf.integer(&experts) {
+        metadata.set(&experts, MetaValue::Unsigned(count as u64));
+    }
+    let kind = match detect_family(&metadata) {
+        Ok(family) => choose_template(jinja, family),
+        Err(_) => jinja.and_then(|it| detect_template(it)),
+    };
+    kind.filter(|it| match format {
+        Some(ChatFormat::Llama3) => *it != TemplateKind::Llama3,
+        Some(ChatFormat::ChatMl) => *it != TemplateKind::ChatMl,
+        Some(ChatFormat::Muse) => *it != TemplateKind::MuseGlimmer,
+        None => true,
+    })
+}
+
+/// GPT-2 writes each byte as a printable character. This gives the byte of such a character.
+fn byte_of(c: char) -> Option<u8> {
+    let code = c as u32;
+    match code {
+        0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff => Some(code as u8),
+        // The bytes left over are numbered from 256 on, in order: 0..=0x20, 0x7f..=0xa0 and 0xad.
+        0x100..=0x120 => Some((code - 0x100) as u8),
+        0x121..=0x142 => Some((code - 0x121 + 0x7f) as u8),
+        0x143 => Some(0xad),
+        _ => None,
+    }
+}
+
+/// The bytes of a piece in GPT-2's alphabet, or as written if it isn't in that.
+fn piece_bytes(written: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(written) else {
+        return written.to_vec();
+    };
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match byte_of(c) {
+            Some(byte) => bytes.push(byte),
+            None => return written.to_vec(),
+        }
+    }
+    bytes
+}
+
+fn token_id(gguf: &Gguf, key: &str, size: usize) -> Option<u32> {
+    gguf.integer(key).filter(|&it| it < size).map(|it| it as u32)
+}
+
+impl Tokenizer {
+    pub fn from_gguf(file: &[u8], gguf: &Gguf) -> Result<Tokenizer, String> {
+        let model = gguf.text(file, "tokenizer.ggml.model").unwrap_or("none");
+        if model == "llama" {
+            return Tokenizer::sentence_from_gguf(file, gguf);
+        }
+        if model != "gpt2" {
+            return Err(format!("the tokenizer model `{model}` isn't supported, only `gpt2` and `llama`"));
+        }
+        let (words, takes_whole_words) = match gguf.text(file, "tokenizer.ggml.pre").unwrap_or("none") {
+            "llama-bpe" | "llama3" | "llama-v3" => (Words::Llama3, true),
+            "dbrx" | "smaug-bpe" => (Words::Llama3, false),
+            "qwen2" | "deepseek-r1-qwen" => (Words::Qwen2, false),
+            "qwen35" => (Words::Qwen35, false),
+            "inkling2" => (Words::CaseSplit, true),
+            "tekken" | "pixtral" => (Words::Tekken, true),
+            other => return Err(format!("the pre-tokenizer `{other}` isn't supported")),
+        };
+        let Some(Value::Texts(tokens)) = gguf.value("tokenizer.ggml.tokens") else {
+            return Err(String::from("the file has no `tokenizer.ggml.tokens`"));
+        };
+        let kinds: &[i64] = match gguf.value("tokenizer.ggml.token_type") {
+            Some(Value::Integers(kinds)) if kinds.len() == tokens.len() => kinds,
+            Some(_) => return Err(String::from("`tokenizer.ggml.token_type` doesn't match the tokens")),
+            None => &[],
+        };
+        let merges: &[Span] = match gguf.value("tokenizer.ggml.merges") {
+            Some(Value::Texts(merges)) => merges,
+            _ => &[],
+        };
+
+        let written: Vec<&[u8]> = tokens.iter().map(|it| &file[it.start..it.end]).collect();
+        let merges: Vec<&[u8]> = merges.iter().map(|it| &file[it.start..it.end]).collect();
+        let size = written.len();
+        let mut tokenizer = Tokenizer::new(&written, kinds, &merges, words, takes_whole_words)?;
+
+        let adds_bos_itself = words == Words::Tekken || (words == Words::Llama3 && takes_whole_words);
+        let adds_bos = gguf.flag("tokenizer.ggml.add_bos_token").unwrap_or(adds_bos_itself);
+        if adds_bos {
+            tokenizer.bos = token_id(gguf, "tokenizer.ggml.bos_token_id", size);
+        }
+        for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+            if let Some(id) = token_id(gguf, key, size) {
+                tokenizer.add_end(id);
+            }
+        }
+        for name in ["<|eot_id|>", "<|eot|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokenizer.special_id(name) {
+                tokenizer.add_end(id);
+            }
+        }
+        tokenizer.template = find_template(file, gguf, tokenizer.chat_format());
+        tokenizer.written_template = String::from(gguf.text(file, "tokenizer.chat_template").unwrap_or(""));
+        Ok(tokenizer)
+    }
+
+    fn sentence_from_gguf(file: &[u8], gguf: &Gguf) -> Result<Tokenizer, String> {
+        let Some(Value::Texts(tokens)) = gguf.value("tokenizer.ggml.tokens") else {
+            return Err(String::from("the file has no `tokenizer.ggml.tokens`"));
+        };
+        let scores = match gguf.value("tokenizer.ggml.scores") {
+            Some(Value::Floats(scores)) if scores.len() == tokens.len() => scores,
+            _ => return Err(String::from("`tokenizer.ggml.scores` is missing or doesn't match the tokens")),
+        };
+        let kinds = match gguf.value("tokenizer.ggml.token_type") {
+            Some(Value::Integers(kinds)) if kinds.len() == tokens.len() => kinds,
+            _ => return Err(String::from("`tokenizer.ggml.token_type` is missing or doesn't match the tokens")),
+        };
+        let written: Vec<&[u8]> = tokens.iter().map(|it| &file[it.start..it.end]).collect();
+        let size = written.len();
+        let mut tokenizer = Tokenizer::with_scores(&written, kinds, scores);
+
+        let name = gguf.text(file, "general.name").unwrap_or("").to_lowercase();
+        if let Some(it) = &mut tokenizer.sentence {
+            it.adds_space = gguf.flag("tokenizer.ggml.add_space_prefix").unwrap_or(true);
+            it.strips_blanks = name.contains("phi-3") || name.contains("phi3");
+        }
+        if gguf.flag("tokenizer.ggml.add_bos_token").unwrap_or(true) {
+            tokenizer.bos = token_id(gguf, "tokenizer.ggml.bos_token_id", size);
+        }
+        for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+            if let Some(id) = token_id(gguf, key, size) {
+                tokenizer.add_end(id);
+            }
+        }
+        for name in ["<end_of_turn>", "<|end|>", "<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokenizer.special_id(name) {
+                tokenizer.add_end(id);
+            }
+        }
+        tokenizer.template = find_template(file, gguf, tokenizer.chat_format());
+        tokenizer.written_template = String::from(gguf.text(file, "tokenizer.chat_template").unwrap_or(""));
+        Ok(tokenizer)
+    }
+
+    /// A SentencePiece vocabulary, with a score for each token.
+    fn with_scores(written: &[&[u8]], kinds: &[i64], scores: &[f32]) -> Tokenizer {
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        let mut ranks = vec![0; scores.len()];
+        for pair in 1..order.len() {
+            // Tokens with the same score share a place, so that the leftmost pair of them goes first.
+            let (before, after) = (order[pair - 1], order[pair]);
+            ranks[after] = ranks[before] + (scores[after] != scores[before]) as u32;
+        }
+
+        let mut sentence = Sentence { ranks, bytes: vec![None; 256], unknown: None, adds_space: true, strips_blanks: false };
+        let mut pieces = Vec::with_capacity(written.len());
+        let mut ids = HashMap::with_hasher(RandomState::new());
+        let mut special = Vec::new();
+        for (index, &text) in written.iter().enumerate() {
+            let id = index as u32;
+            let kind = kinds[index];
+            let mut piece = String::from_utf8_lossy(text).replace(SPACE_MARK, " ").into_bytes();
+            if kind == BYTE {
+                // It is written as `<0x0A>`.
+                let digits = std::str::from_utf8(text).ok().and_then(|it| it.strip_prefix("<0x")?.strip_suffix('>'));
+                if let Some(byte) = digits.and_then(|it| u8::from_str_radix(it, 16).ok()) {
+                    sentence.bytes[byte as usize] = Some(id);
+                    piece = vec![byte];
+                }
+            } else if kind == UNKNOWN {
+                sentence.unknown = Some(id);
+            } else if kind != CONTROL && !piece.is_empty() {
+                ids.entry(piece.clone()).or_insert(id);
+            }
+            if (kind == CONTROL || kind == USER_DEFINED) && !text.is_empty() {
+                special.push((text.to_vec(), id));
+            }
+            pieces.push(piece);
+        }
+        let is_control = kinds.iter().map(|&it| it == CONTROL).collect();
+        Tokenizer::assemble(pieces, is_control, ids, special, Some(sentence))
+    }
+
+    /// A tokenizer without merges, words or anything that a file says besides its tokens.
+    fn assemble(
+        pieces: Vec<Vec<u8>>,
+        is_control: Vec<bool>,
+        ids: HashMap<Vec<u8>, u32, RandomState>,
+        mut special: Vec<(Vec<u8>, u32)>,
+        sentence: Option<Sentence>,
+    ) -> Tokenizer {
+        special.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut starts_special = [false; 256];
+        for (bytes, _) in &special {
+            starts_special[bytes[0] as usize] = true;
+        }
+        Tokenizer {
+            longest_piece: ids.keys().map(|it| it.len()).max().unwrap_or(0),
+            pieces,
+            is_control,
+            ids,
+            merges: HashMap::with_hasher(RandomState::new()),
+            special,
+            starts_special,
+            words: Words::Llama3,
+            takes_whole_words: false,
+            sentence,
+            bos: None,
+            ends: Vec::new(),
+            template: None,
+            written_template: String::new(),
+        }
+    }
+
+    fn new(
+        written: &[&[u8]],
+        kinds: &[i64],
+        merges: &[&[u8]],
+        words: Words,
+        takes_whole_words: bool,
+    ) -> Result<Tokenizer, String> {
+        let mut pieces = Vec::with_capacity(written.len());
+        let mut is_control = Vec::with_capacity(written.len());
+        let mut ids = HashMap::with_hasher(RandomState::new());
+        let mut special = Vec::new();
+        for (index, &text) in written.iter().enumerate() {
+            let kind = kinds.get(index).copied().unwrap_or(1);
+            let is_special = kind == CONTROL || kind == USER_DEFINED;
+            let bytes = if is_special { text.to_vec() } else { piece_bytes(text) };
+            if is_special && !bytes.is_empty() {
+                special.push((bytes.clone(), index as u32));
+            } else if !bytes.is_empty() {
+                ids.entry(bytes.clone()).or_insert(index as u32);
+            }
+            pieces.push(bytes);
+            is_control.push(kind == CONTROL);
+        }
+
+        let mut ranks = HashMap::with_hasher(RandomState::new());
+        for (rank, &merge) in merges.iter().enumerate() {
+            // A piece in GPT-2's alphabet has no space, so the first one past its start is the separator.
+            let Some(space) = merge.iter().skip(1).position(|&it| it == b' ').map(|it| it + 1) else {
+                return Err(format!("merge {rank} has no space"));
+            };
+            let (left, right) = (piece_bytes(&merge[..space]), piece_bytes(&merge[space + 1..]));
+            let mut joined = left.clone();
+            joined.extend_from_slice(&right);
+            if let (Some(&left), Some(&right), Some(&joined)) = (ids.get(&left), ids.get(&right), ids.get(&joined)) {
+                ranks.entry((left, right)).or_insert((rank as u32, joined));
+            }
+        }
+
+        let plain = Tokenizer::assemble(pieces, is_control, ids, special, None);
+        Ok(Tokenizer { merges: ranks, words, takes_whole_words, ..plain })
+    }
+
+    fn add_end(&mut self, id: u32) {
+        if !self.ends.contains(&id) {
+            self.ends.push(id);
+        }
+    }
+
+    fn special_id(&self, name: &str) -> Option<u32> {
+        self.special.iter().find(|it| it.0 == name.as_bytes()).map(|it| it.1)
+    }
+
+    pub fn size(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Whether a generation stops at this token.
+    pub fn is_end(&self, id: u32) -> bool {
+        self.ends.contains(&id)
+    }
+
+    /// A token's bytes, which may be only a part of a character. Control tokens have none.
+    pub fn bytes(&self, id: u32) -> &[u8] {
+        match self.pieces.get(id as usize) {
+            Some(piece) if !self.is_control[id as usize] => piece,
+            _ => &[],
+        }
+    }
+
+    /// A token as the file has it, which for a control token is its name.
+    pub fn written(&self, id: u32) -> Option<&[u8]> {
+        self.pieces.get(id as usize).map(|it| it.as_slice())
+    }
+
+    /// The token that starts every prompt, and the first of those that end a text.
+    pub fn outer_tokens(&self) -> (Option<u32>, Option<u32>) {
+        (self.bos, self.ends.first().copied())
+    }
+
+    pub fn written_template(&self) -> &str {
+        &self.written_template
+    }
+
+    /// The tokens as a grammar looks at them.
+    pub fn vocabulary(&self) -> Vocabulary {
+        let tokens: Vec<&[u8]> = (0..self.size()).map(|it| self.bytes(it as u32)).collect();
+        let ends: Vec<usize> = self.ends.iter().map(|&it| it as usize).collect();
+        Vocabulary::new(&tokens, &ends)
+    }
+
+    /// What `bytes` gives, but the control tokens inside of Mistral's tool calls have their names.
+    pub fn call_bytes(&self, id: u32) -> &[u8] {
+        let written = self.written(id).unwrap_or(&[]);
+        if ["[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"].iter().any(|it| written == it.as_bytes()) { written } else { self.bytes(id) }
+    }
+
+    /// How the model writes a tool call, or why it can't have tools.
+    pub fn tool_style(&self) -> Result<CallStyle, String> {
+        match (self.template, self.chat_format()) {
+            (Some(TemplateKind::Llama3), _) | (None, Some(ChatFormat::Llama3)) => Ok(CallStyle::Tagged(ToolStyle::Llama)),
+            (Some(TemplateKind::ChatMl), _) | (None, Some(ChatFormat::ChatMl)) => Ok(CallStyle::Tagged(ToolStyle::Qwen)),
+            (Some(kind), _) if is_mistral(kind) => self.mistral_style(kind).map(|it| CallStyle::Mistral(it)),
+            (Some(kind), _) => Err(format!("tool calls in this model's chat format, {kind:?}, aren't supported")),
+            (None, Some(ChatFormat::Muse)) => Err(String::from("this model's chat format has no tool calls")),
+            (None, None) => Err(String::from("this vocabulary has no chat format that is supported, and so no tool calls")),
+        }
+    }
+
+    fn mistral_style(&self, kind: TemplateKind) -> Result<MistralStyle, String> {
+        // The template says which of the tokens the model was trained with. A vocabulary can have more of them.
+        let has = |mark: &str| match self.written_template.as_str() {
+            "" => self.special_id(mark).is_some(),
+            template => template.contains(mark),
+        };
+        let joins_system = matches!(kind, TemplateKind::MistralV3 | TemplateKind::MistralV3Tekken);
+        let (names_first, has_call_id) = (has("[ARGS]"), has("[CALL_ID]"));
+        let result = if has("[TOOL_CONTENT]") {
+            MistralResult::AfterId
+        } else if names_first {
+            MistralResult::Text
+        } else {
+            MistralResult::Json
+        };
+
+        let mut needed =
+            vec!["[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"];
+        needed.extend(names_first.then_some("[ARGS]"));
+        needed.extend((names_first && has_call_id).then_some("[CALL_ID]"));
+        needed.extend((result == MistralResult::AfterId).then_some("[TOOL_CONTENT]"));
+        if let Some(mark) = needed.iter().find(|it| self.special_id(it).is_none()) {
+            return Err(format!("this model can't have tools, since its vocabulary has no `{mark}`"));
+        }
+        Ok(MistralStyle { names_first, has_call_id: names_first && has_call_id, result, joins_system })
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            bytes.extend_from_slice(self.bytes(id));
+        }
+        bytes
+    }
+
+    /// Encodes a prompt. Its special tokens are recognized only if `parses_special` is set, so a caller that quotes
+    /// untrusted text can keep it from forging a turn.
+    pub fn encode(&self, text: &str, adds_bos: bool, parses_special: bool) -> Result<Vec<u32>, String> {
+        let mut out = Vec::new();
+        if let (true, Some(bos)) = (adds_bos, self.bos) {
+            out.push(bos);
+        }
+        self.encode_into(text, parses_special, &mut out)?;
+        Ok(out)
+    }
+
+    fn encode_into(&self, text: &str, parses_special: bool, out: &mut Vec<u32>) -> Result<(), String> {
+        self.encode_marked(text, if parses_special { Marks::All } else { Marks::None }, out)
+    }
+
+    fn encode_marked(&self, text: &str, marks: Marks, out: &mut Vec<u32>) -> Result<(), String> {
+        if marks == Marks::None {
+            return self.encode_plain(text, out);
+        }
+        let is_known = |id: u32| marks == Marks::All || !self.is_control[id as usize];
+        let bytes = text.as_bytes();
+        let (mut start, mut at) = (0, 0);
+        while at < bytes.len() {
+            // `special` is ordered by length, so the first that matches is the longest.
+            let found = if self.starts_special[bytes[at] as usize] && text.is_char_boundary(at) {
+                self.special.iter().find(|it| bytes[at..].starts_with(&it.0) && is_known(it.1))
+            } else {
+                None
+            };
+            match found {
+                Some((piece, id)) if text.is_char_boundary(at + piece.len()) => {
+                    self.encode_plain(&text[start..at], out)?;
+                    out.push(*id);
+                    at += piece.len();
+                    if self.sentence.as_ref().is_some_and(|it| it.strips_blanks) && self.strips_after(*id) {
+                        at += text[at..].len() - text[at..].trim_start().len();
+                    }
+                    start = at;
+                }
+                _ => at += 1,
+            }
+        }
+        self.encode_plain(&text[start..], out)
+    }
+
+    fn strips_after(&self, id: u32) -> bool {
+        !["<unk>", "<s>", "<|endoftext|>"].iter().any(|it| self.pieces[id as usize] == it.as_bytes())
+    }
+
+    /// Merges the neighbours whose token has the best score, the leftmost of equals, until no pair is a token.
+    ///
+    /// This is `merge` for a vocabulary whose merges aren't listed. A symbol can be a character that has no token of its
+    /// own but is part of others, so the symbols are kept as places in the text.
+    fn merge_by_score(&self, sentence: &Sentence, text: &str, out: &mut Vec<u32>) -> Result<(), String> {
+        let bytes = text.as_bytes();
+        let starts: Vec<usize> = text.char_indices().map(|it| it.0).collect();
+        let count = starts.len();
+        let mut ends: Vec<usize> = starts[1..].to_vec();
+        ends.push(bytes.len());
+        let mut next: Vec<usize> = (1..count + 1).collect();
+        let mut previous: Vec<usize> = (0..count).map(|it| if it == 0 { NONE } else { it - 1 }).collect();
+        let mut is_live = vec![true; count];
+        let mut queue = BinaryHeap::new();
+        // The end of the pair tells it from others that start at the same symbol.
+        let pair = |left: usize, end: usize| {
+            self.ids.get(&bytes[starts[left]..end]).map(|&id| Reverse((sentence.ranks[id as usize], left, end)))
+        };
+        for left in 1..count {
+            queue.extend(pair(left - 1, ends[left]));
+        }
+        while let Some(Reverse((_, left, end))) = queue.pop() {
+            let right = next[left];
+            if !is_live[left] || right >= count || ends[right] != end {
+                continue;
+            }
+            ends[left] = end;
+            is_live[right] = false;
+            next[left] = next[right];
+            if next[left] < count {
+                previous[next[left]] = left;
+                queue.extend(pair(left, ends[next[left]]));
+            }
+            if previous[left] != NONE {
+                queue.extend(pair(previous[left], end));
+            }
+        }
+
+        for index in (0..count).filter(|&it| is_live[it]) {
+            let symbol = &bytes[starts[index]..ends[index]];
+            if let Some(&id) = self.ids.get(symbol) {
+                out.push(id);
+                continue;
+            }
+            for &byte in symbol {
+                match sentence.bytes[byte as usize].or(sentence.unknown) {
+                    Some(id) => out.push(id),
+                    None => return Err(format!("the vocabulary has no token for byte {byte}")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<(), String> {
+        if let Some(sentence) = &self.sentence {
+            let is_start = out.last().is_none_or(|&it| self.is_control[it as usize]);
+            return if text.is_empty() {
+                Ok(())
+            } else if sentence.adds_space && is_start {
+                self.merge_by_score(sentence, &format!(" {text}"), out)
+            } else {
+                self.merge_by_score(sentence, text, out)
+            };
+        }
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut at = 0;
+        while at < chars.len() {
+            let end = at + word_length(&chars[at..], self.words);
+            let last = if end < chars.len() { chars[end].0 } else { text.len() };
+            let word = &text.as_bytes()[chars[at].0..last];
+            let whole = if self.takes_whole_words { self.ids.get(word) } else { None };
+            if let Some(&id) = whole {
+                out.push(id);
+            } else if self.merges.is_empty() {
+                self.match_longest(word, out)?;
+            } else {
+                self.merge(word, out)?;
+            }
+            at = end;
+        }
+        Ok(())
+    }
+
+    /// Repeatedly takes the longest token that the rest of the word starts with.
+    fn match_longest(&self, word: &[u8], out: &mut Vec<u32>) -> Result<(), String> {
+        let mut rest = word;
+        while !rest.is_empty() {
+            let mut size = rest.len().min(self.longest_piece);
+            loop {
+                if size == 0 {
+                    return Err(format!("the vocabulary has no token for byte {}", rest[0]));
+                }
+                if let Some(&id) = self.ids.get(&rest[..size]) {
+                    out.push(id);
+                    break;
+                }
+                size -= 1;
+            }
+            rest = &rest[size..];
+        }
+        Ok(())
+    }
+
+    /// Merges the pair of lowest rank, the leftmost of equals, until none is left.
+    ///
+    /// The heap may hold pairs that a merge has since used up. Such a pair no longer has the tokens that it was
+    /// queued with, so it is passed over. That makes this O(n log n) in the word's length.
+    fn merge(&self, word: &[u8], out: &mut Vec<u32>) -> Result<(), String> {
+        let mut ids = Vec::with_capacity(word.len());
+        for &byte in word {
+            match self.ids.get(&[byte][..]) {
+                Some(&id) => ids.push(id),
+                None => return Err(format!("the vocabulary has no token for byte {byte}")),
+            }
+        }
+        let count = ids.len();
+        let mut next: Vec<usize> = (1..count + 1).collect();
+        let mut previous: Vec<usize> = (0..count).map(|it| if it == 0 { NONE } else { it - 1 }).collect();
+        let mut is_live = vec![true; count];
+        let mut queue = BinaryHeap::new();
+        for left in 1..count {
+            self.queue_pair(&ids, left - 1, left, &mut queue);
+        }
+
+        while let Some(Reverse((_, left, first, second, joined))) = queue.pop() {
+            let right = next[left];
+            if !is_live[left] || right >= count || ids[left] != first || ids[right] != second {
+                continue;
+            }
+            ids[left] = joined;
+            is_live[right] = false;
+            next[left] = next[right];
+            if next[left] < count {
+                previous[next[left]] = left;
+                self.queue_pair(&ids, left, next[left], &mut queue);
+            }
+            if previous[left] != NONE {
+                self.queue_pair(&ids, previous[left], left, &mut queue);
+            }
+        }
+
+        for (index, &id) in ids.iter().enumerate() {
+            if is_live[index] {
+                out.push(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_pair(
+        &self,
+        ids: &[u32],
+        left: usize,
+        right: usize,
+        queue: &mut BinaryHeap<Reverse<(u32, usize, u32, u32, u32)>>,
+    ) {
+        if let Some(&(rank, joined)) = self.merges.get(&(ids[left], ids[right])) {
+            queue.push(Reverse((rank, left, ids[left], ids[right], joined)));
+        }
+    }
+
+    /// The chat format whose special tokens the vocabulary has.
+    pub fn chat_format(&self) -> Option<ChatFormat> {
+        if self.special_id("<|start_header_id|>").is_some() && self.special_id("<|eot_id|>").is_some() {
+            Some(ChatFormat::Llama3)
+        } else if self.special_id("<|im_start|>").is_some() && self.special_id("<|im_end|>").is_some() {
+            Some(ChatFormat::ChatMl)
+        } else if ["<|start|>", "<|message|>", "<|eot|>"].iter().all(|it| self.special_id(it).is_some()) {
+            Some(ChatFormat::Muse)
+        } else {
+            None
+        }
+    }
+
+    /// Encodes a conversation of roles and contents, and opens the assistant's turn.
+    ///
+    /// Roles and contents are encoded as plain text, so a message can't forge the end of its turn. This is the usual
+    /// layout of each format, and not the file's own Jinja template, which is recognized and isn't evaluated.
+    pub fn encode_chat(&self, messages: &[(String, String)]) -> Result<Vec<u32>, String> {
+        let turns: Vec<Turn> = messages.iter().map(|it| Turn::plain(&it.0, &it.1)).collect();
+        self.encode_turns(&turns)
+    }
+
+    /// The same for messages with parts. No part can forge the end of its turn.
+    pub fn encode_turns(&self, turns: &[Turn]) -> Result<Vec<u32>, String> {
+        if let Some(kind) = self.template {
+            return self.encode_template(kind, turns);
+        }
+        let Some(format) = self.chat_format() else {
+            return Err(String::from("this vocabulary has no chat format that is supported"));
+        };
+        let mut out = Vec::new();
+        if let Some(bos) = self.bos {
+            out.push(bos);
+        }
+        if format == ChatFormat::Muse {
+            self.encode_muse(turns, &mut out)?;
+            return Ok(out);
+        }
+        for turn in turns {
+            self.open_turn(format, &turn.role, &mut out)?;
+            for (index, part) in turn.content.iter().enumerate() {
+                let mut text = part.text();
+                if index == 0 {
+                    text = text.trim_start();
+                }
+                if index + 1 == turn.content.len() {
+                    text = text.trim_end();
+                }
+                self.encode_marked(text, part.marks(), &mut out)?;
+            }
+            match format {
+                ChatFormat::Llama3 => self.encode_into("<|eot_id|>", true, &mut out)?,
+                ChatFormat::ChatMl => self.encode_into("<|im_end|>\n", true, &mut out)?,
+                ChatFormat::Muse => {}
+            }
+        }
+        self.open_turn(format, "assistant", &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes a conversation in one of the known templates.
+    fn encode_template(&self, kind: TemplateKind, turns: &[Turn]) -> Result<Vec<u32>, String> {
+        let mut out = Vec::new();
+        out.extend(self.bos);
+        if !turns.iter().any(|it| it.role == BARE_TURN) {
+            self.encode_run(kind, turns, &mut out)?;
+            return Ok(out);
+        }
+        if !is_mistral(kind) {
+            return Err(String::from("this model's chat format has no turns for tools"));
+        }
+        // These templates write nothing before the first turn or after the last, so the runs can be written one by one.
+        for run in turns.chunk_by(|a, b| (a.role == BARE_TURN) == (b.role == BARE_TURN)) {
+            if run[0].role != BARE_TURN {
+                self.encode_run(kind, run, &mut out)?;
+                continue;
+            }
+            for part in run.iter().flat_map(|it| &it.content) {
+                self.encode_marked(part.text(), part.marks(), &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Encodes turns that the template itself has.
+    ///
+    /// The template is written around marks from Unicode's private use area that no message has, so that what comes
+    /// from a message is known again in the result. Only what the template itself wrote has control tokens.
+    fn encode_run(&self, kind: TemplateKind, turns: &[Turn], out: &mut Vec<u32>) -> Result<(), String> {
+        let is_used = |mark: char| turns.iter().any(|it| it.content.iter().any(|part| part.text().contains(mark)));
+        let mut free = (0xe000..0xf900).filter_map(|it| char::from_u32(it)).filter(|it| !is_used(*it));
+        let (Some(plain), Some(marked), Some(close)) = (free.next(), free.next(), free.next()) else {
+            return Err(String::from("the messages have every character of the private use area"));
+        };
+
+        let mut contents = Vec::new();
+        for turn in turns {
+            let mut content = String::new();
+            for part in &turn.content {
+                // Blanks stay outside, since many templates trim a message.
+                let (text, inside) = (part.text(), part.text().trim());
+                let start = text.len() - text.trim_start().len();
+                content.push_str(&text[..start]);
+                if !inside.is_empty() {
+                    content.push(if part.marks() == Marks::None { plain } else { marked });
+                    content.push_str(inside);
+                    content.push(close);
+                    content.push_str(&text[start + inside.len()..]);
+                }
+            }
+            contents.push(content);
+        }
+        let messages: Vec<Message> = turns
+            .iter()
+            .zip(&contents)
+            .map(|(turn, content)| {
+                let role = match turn.role.as_str() {
+                    "system" => Role::System,
+                    "assistant" => Role::Assistant,
+                    _ => Role::User,
+                };
+                Message { role, content }
+            })
+            .collect();
+        let options = RenderOptions { add_generation_prompt: true, ..RenderOptions::default() };
+        let written = render(kind, &messages, &options);
+
+        let mut rest = written.as_str();
+        while let Some(at) = rest.find([plain, marked, close]) {
+            self.encode_marked(&rest[..at], Marks::All, out)?;
+            let marks = if rest[at..].starts_with(plain) { Marks::None } else { Marks::Named };
+            let inside = &rest[at + plain.len_utf8()..];
+            let end = inside.find(close).filter(|_| !rest[at..].starts_with(close));
+            let Some(end) = end else {
+                return Err(String::from("a message has marks that this model's chat format uses itself"));
+            };
+            self.encode_marked(&inside[..end], marks, out)?;
+            rest = &inside[end + close.len_utf8()..];
+        }
+        self.encode_marked(rest, Marks::All, out)
+    }
+
+    fn open_turn(&self, format: ChatFormat, role: &str, out: &mut Vec<u32>) -> Result<(), String> {
+        match format {
+            ChatFormat::Llama3 => {
+                self.encode_into("<|start_header_id|>", true, out)?;
+                self.encode_into(role, false, out)?;
+                self.encode_into("<|end_header_id|>\n\n", true, out)
+            }
+            ChatFormat::ChatMl => {
+                self.encode_into("<|im_start|>", true, out)?;
+                self.encode_into(&format!("{role}\n"), false, out)
+            }
+            ChatFormat::Muse => {
+                self.encode_into("<|start|>", true, out)?;
+                self.encode_into(role, false, out)?;
+                self.encode_into("<|message|>", true, out)
+            }
+        }
+    }
+
+    /// Muse Glimmer's turns. It has no marks for tools, so all parts are text. The assistant's own turn is left open before its channel,
+    /// since the model names that itself: `self` for its reasoning and then `user` for its answer.
+    fn encode_muse(&self, turns: &[Turn], out: &mut Vec<u32>) -> Result<(), String> {
+        if !turns.iter().any(|it| it.role == "system") {
+            self.open_turn(ChatFormat::Muse, "system", out)?;
+            self.encode_into(&format!("{MUSE_SYSTEM}{MUSE_REASONING}{MUSE_RECIPIENTS}"), false, out)?;
+            self.encode_into("<|eot|>", true, out)?;
+        }
+        for turn in turns {
+            let content: String = turn.content.iter().map(|it| it.text()).collect();
+            match turn.role.as_str() {
+                "system" => {
+                    let is_set = content.to_lowercase().contains("reasoning strength");
+                    let reasoning = if is_set { "" } else { MUSE_REASONING };
+                    self.open_turn(ChatFormat::Muse, "system", out)?;
+                    self.encode_into(&format!("{content}{reasoning}{MUSE_RECIPIENTS}"), false, out)?;
+                }
+                "assistant" => {
+                    self.open_turn(ChatFormat::Muse, "assistant to=user", out)?;
+                    self.encode_into(&content, false, out)?;
+                }
+                "user" => {
+                    self.open_turn(ChatFormat::Muse, "user", out)?;
+                    self.encode_into(&content, false, out)?;
+                }
+                role => return Err(format!("this model's chat format has no role `{role}`")),
+            }
+            self.encode_into("<|eot|>", true, out)?;
+        }
+        self.encode_into("<|start|>", true, out)?;
+        self.encode_into("assistant", false, out)
+    }
+}
+
+/// Whether a template is one of Mistral's that have tools. The first version has none.
+fn is_mistral(kind: TemplateKind) -> bool {
+    use TemplateKind::{MistralV3, MistralV3Tekken, MistralV7, MistralV7Tekken};
+    matches!(kind, MistralV3 | MistralV3Tekken | MistralV7 | MistralV7Tekken)
+}
+
+fn is_letter(c: char) -> bool {
+    c.is_alphabetic()
+}
+
+fn is_letter_or_mark(c: char) -> bool {
+    is_letter(c) || is_mark(c)
+}
+
+fn is_digit(c: char) -> bool {
+    c.is_numeric()
+}
+
+fn is_break(c: char) -> bool {
+    c == '\r' || c == '\n'
+}
+
+fn is_symbol(c: char) -> bool {
+    !c.is_whitespace() && !is_letter(c) && !is_digit(c)
+}
+
+fn is_symbol_or_no_mark(c: char) -> bool {
+    is_symbol(c) && !is_mark(c)
+}
+
+fn run(chars: &[(usize, char)], from: usize, fits: fn(char) -> bool) -> usize {
+    let mut at = from;
+    while at < chars.len() && fits(chars[at].1) {
+        at += 1;
+    }
+    at
+}
+
+/// The length in characters of the first word, which is at least 1.
+///
+/// These are the alternatives of the vocabularies' own pattern, in order:
+/// contractions, `[^\r\n\p{L}\p{N}]?\p{L}+`, `\p{N}{1,3}` or `\p{N}`, ` ?[^\s\p{L}\p{N}]+[\r\n]*`, `\s*[\r\n]+`,
+/// `\s+(?!\S)` and `\s+`. Unicode's Alphabetic stands in for `\p{L}`, which differs for some combining marks. `qwen35`
+/// has `[\p{L}\p{M}]` for the letters of a word, and leaves marks out of the symbols.
+fn word_length(chars: &[(usize, char)], words: Words) -> usize {
+    if words == Words::CaseSplit || words == Words::Tekken {
+        return case_split_length(chars, words == Words::Tekken);
+    }
+    if let Some(length) = contraction(chars) {
+        return length;
+    }
+
+    let (is_letter, is_symbol): (fn(char) -> bool, fn(char) -> bool) = match words {
+        Words::Qwen35 => (is_letter_or_mark, is_symbol_or_no_mark),
+        _ => (is_letter, is_symbol),
+    };
+    let first = chars[0].1;
+    let letters_from = if is_letter(first) || is_digit(first) || is_break(first) { 0 } else { 1 };
+    let letters_to = run(chars, letters_from, is_letter);
+    if letters_to > letters_from {
+        return letters_to;
+    }
+
+    if is_digit(first) {
+        let most = if words == Words::Llama3 { 3 } else { 1 };
+        return run(chars, 0, is_digit).min(most);
+    }
+
+    let symbols_from = if first == ' ' { 1 } else { 0 };
+    let symbols_to = run(chars, symbols_from, is_symbol);
+    if symbols_to > symbols_from {
+        return run(chars, symbols_to, is_break);
+    }
+
+    space_length(chars)
+}
+
+/// `\s*[\r\n]+`, `\s+(?!\S)` or `\s+`.
+fn space_length(chars: &[(usize, char)]) -> usize {
+    let space = run(chars, 0, char::is_whitespace);
+    for at in (0..space).rev() {
+        if is_break(chars[at].1) {
+            return at + 1;
+        }
+    }
+    // The last space goes with the word after it.
+    if space < chars.len() && space > 1 { space - 1 } else { space.max(1) }
+}
+
+/// `\p{L}`. Alphabetic also has some marks, numerals and circled letters.
+fn is_strict_letter(c: char) -> bool {
+    let is_circled = matches!(c as u32, 0x24b6..=0x24e9 | 0x1f130..=0x1f189);
+    c.is_alphabetic() && !c.is_numeric() && !is_circled && !is_mark(c)
+}
+
+/// What a word can start with: a mark, or a letter that isn't small.
+fn is_capital(c: char) -> bool {
+    is_mark(c) || (is_strict_letter(c) && !c.is_lowercase())
+}
+
+/// What a word can end with: a mark, or a letter that isn't capital.
+fn is_small(c: char) -> bool {
+    is_mark(c) || (is_strict_letter(c) && !c.is_uppercase())
+}
+
+/// The same where words are cut by case. With `U` for `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` and `S` for
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`, the alternatives are `[^\r\n\p{L}\p{N}]?U*S+` and `[^\r\n\p{L}\p{N}]?U+S*`, each with a
+/// contraction after it, `\p{N}{1,3}`, ` ?[^\s\p{L}\p{N}]+[\r\n/]*`, and then the same for spaces.
+///
+/// `tekken` has the same without the contractions, and with `\p{N}` for the digits.
+fn case_split_length(chars: &[(usize, char)], is_tekken: bool) -> usize {
+    let ended = |end: usize| if is_tekken { end } else { end + contraction(&chars[end..]).unwrap_or(0) };
+    let first = chars[0].1;
+    let takes_one = !is_strict_letter(first) && !first.is_numeric() && !is_break(first);
+    let starts: &[usize] = if takes_one { &[1, 0] } else { &[0] };
+    for &start in starts {
+        // `U*` gives back what it took, until `S+` has a letter to start with.
+        let capitals = run(chars, start, is_capital);
+        for at in (start..capitals + 1).rev() {
+            if at < chars.len() && is_small(chars[at].1) {
+                return ended(run(chars, at, is_small));
+            }
+        }
+    }
+    for &start in starts {
+        let capitals = run(chars, start, is_capital);
+        if capitals > start {
+            return ended(capitals);
+        }
+    }
+
+    if first.is_numeric() {
+        return run(chars, 0, char::is_numeric).min(if is_tekken { 1 } else { 3 });
+    }
+    let symbols_from = if first == ' ' { 1 } else { 0 };
+    let symbols_to = run(chars, symbols_from, |it| !it.is_whitespace() && !is_strict_letter(it) && !it.is_numeric());
+    if symbols_to > symbols_from {
+        return run(chars, symbols_to, |it| is_break(it) || it == '/');
+    }
+    space_length(chars)
+}
+
+fn contraction(chars: &[(usize, char)]) -> Option<usize> {
+    if chars.first()?.1 != '\'' {
+        return None;
+    }
+    let second = chars.get(1)?.1.to_ascii_lowercase();
+    if matches!(second, 's' | 't' | 'm' | 'd') {
+        return Some(2);
+    }
+    let third = chars.get(2)?.1.to_ascii_lowercase();
+    if matches!((second, third), ('r', 'e') | ('v', 'e') | ('l', 'l')) { Some(3) } else { None }
+}
+
+/// Joins tokens' bytes into text, and keeps back the start of a character until the rest of it comes.
+#[derive(Default)]
+pub struct TextStream {
+    held: Vec<u8>,
+}
+
+impl TextStream {
+    /// The text that is now complete. Bytes that can't be UTF-8 become U+FFFD.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.held.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            let (valid, bad) = match std::str::from_utf8(&self.held) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.held.clear();
+                    return out;
+                }
+                Err(error) => (error.valid_up_to(), error.error_len()),
+            };
+            out.push_str(&String::from_utf8_lossy(&self.held[..valid]));
+            match bad {
+                Some(size) => {
+                    out.push('\u{fffd}');
+                    self.held.drain(..valid + size);
+                }
+                None => {
+                    self.held.drain(..valid);
+                    return out;
+                }
+            }
+        }
+    }
+
+    /// What is left at the end of a generation.
+    pub fn finish(&mut self) -> String {
+        let rest = String::from_utf8_lossy(&self.held).into_owned();
+        self.held.clear();
+        rest
+    }
+}
+
+/// A vocabulary of the 256 bytes and ChatML's two markers, for tests of what uses a tokenizer.
+#[cfg(test)]
+pub(crate) fn byte_tokenizer() -> Tokenizer {
+    let letters = (0x21..0x144).filter_map(|it| char::from_u32(it)).filter(|it| byte_of(*it).is_some());
+    let mut tokens: Vec<String> = letters.map(|it| it.to_string()).collect();
+    let mut kinds = vec![1; tokens.len()];
+    for marker in ["<|im_start|>", "<|im_end|>"] {
+        tokens.push(String::from(marker));
+        kinds.push(CONTROL);
+    }
+    let written: Vec<&[u8]> = tokens.iter().map(|it| it.as_bytes()).collect();
+    let mut out = Tokenizer::new(&written, &kinds, &[], Words::Qwen35, false).unwrap();
+    out.add_end(tokens.len() as u32 - 1);
+    out
+}
+
+/// The same bytes with Mistral's words and control tokens, for a file with this template.
+#[cfg(test)]
+pub(crate) fn mistral_tokenizer(kind: TemplateKind, template: &str) -> Tokenizer {
+    let marks = [
+        "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]",
+        "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CONTENT]", "[CALL_ID]", "[ARGS]",
+    ];
+    let letters = (0x21..0x144).filter_map(|it| char::from_u32(it)).filter(|it| byte_of(*it).is_some());
+    let mut tokens: Vec<String> = marks.iter().map(|it| String::from(*it)).collect();
+    let mut kinds = vec![CONTROL; tokens.len()];
+    tokens.extend(letters.map(|it| it.to_string()));
+    kinds.resize(tokens.len(), 1);
+    let written: Vec<&[u8]> = tokens.iter().map(|it| it.as_bytes()).collect();
+    let mut out = Tokenizer::new(&written, &kinds, &[], Words::Tekken, true).unwrap();
+    out.bos = Some(0);
+    out.add_end(1);
+    out.template = Some(kind);
+    out.written_template = String::from(template);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(text: &str, kind: Words) -> Vec<String> {
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let (mut at, mut out) = (0, Vec::new());
+        while at < chars.len() {
+            let length = word_length(&chars[at..], kind);
+            out.push(chars[at..at + length].iter().map(|it| it.1).collect::<String>());
+            at += length;
+        }
+        out
+    }
+
+    fn small(merges: &[&[u8]]) -> Tokenizer {
+        let tokens: [&[u8]; 9] = [b"a", b"b", b"c", b"ab", b"bc", b"abc", "\u{120}".as_bytes(), b"aa", b"<|end|>"];
+        Tokenizer::new(&tokens, &[1, 1, 1, 1, 1, 1, 1, 1, CONTROL], merges, Words::Llama3, true).unwrap()
+    }
+
+    #[test]
+    fn undoes_the_byte_alphabet() {
+        let mut seen = [false; 256];
+        for code in 0x21..0x144 {
+            if let Some(byte) = char::from_u32(code).and_then(|it| byte_of(it)) {
+                assert!(!seen[byte as usize]);
+                seen[byte as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&it| it));
+        assert!(byte_of('\u{120}') == Some(b' ') && byte_of('\u{10a}') == Some(b'\n'));
+    }
+
+    #[test]
+    fn cuts_words() {
+        let cut = words("Hello world's 12345  x\n\n  y!?\n", Words::Llama3);
+        assert!(cut == ["Hello", " world", "'s", " ", "123", "45", " ", " x", "\n\n", " ", " y", "!?\n"]);
+        assert!(words("a 12", Words::Qwen2) == ["a", " ", "1", "2"]);
+        assert!(words("   ", Words::Llama3) == ["   "]);
+
+        // A virama is a mark and no letter. Only `qwen35` keeps the word around it whole.
+        let namaste = "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} 12!";
+        assert!(words(namaste, Words::Qwen35) == ["\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", " ", "1", "2", "!"]);
+        assert!(words(namaste, Words::Qwen2)[0] == "\u{928}\u{92e}\u{938}");
+        let latin = "Hello world's 123  x\n\n  y!?\n";
+        assert!(words(latin, Words::Qwen35) == words(latin, Words::Qwen2));
+    }
+
+    #[test]
+    fn cuts_words_where_the_case_changes() {
+        let cut = words("HelloWorld isn't HTTPServer's 12345\n", Words::CaseSplit);
+        assert!(cut == ["Hello", "World", " isn't", " HTTPServer's", " ", "123", "45", "\n"]);
+        assert!(words("a://b/\n/ ok", Words::CaseSplit) == ["a", "://", "b", "/\n/", " ok"]);
+        // A mark goes with its letter.
+        assert!(words("e\u{301}a \u{928}\u{94d}", Words::CaseSplit) == ["e\u{301}a", " \u{928}\u{94d}"]);
+        // A letter without case can end a word, so the capital one after it starts another.
+        assert!(words("\u{65e5}\u{672c}A", Words::CaseSplit) == ["\u{65e5}\u{672c}", "A"]);
+    }
+
+    /// These were cut by the pattern in Mistral's own `tokenizer.json`, with JavaScript's regular expressions.
+    #[test]
+    fn cuts_words_as_tekken_does() {
+        for (text, expected) in TEKKEN_CASES {
+            assert!(words(text, Words::Tekken) == *expected, "{text:?}: {:?}", words(text, Words::Tekken));
+        }
+        // What tells it from the pattern that it is closest to.
+        assert!(words("it's 1234", Words::CaseSplit) == ["it's", " ", "123", "4"]);
+    }
+
+    const TEKKEN_CASES: &[(&str, &[&str])] = &[
+        ("Hello world's 12345  x\n\n  y!?\n", &["Hello", " world", "'s", " ", "1", "2", "3", "4", "5", " ", " x", "\n\n", " ", " y", "!?\n"]),
+        ("def getHTTPResponse(self, x2: int) -> str:\n    return f\"{x2:03d}\" // ok\n", &["def", " get", "HTTPResponse", "(self", ",", " x", "2", ":", " int", ")", " ->", " str", ":\n", "   ", " return", " f", "\"{", "x", "2", ":", "0", "3", "d", "}\"", " //", " ok", "\n"]),
+        ("year 2024, 1,234.50", &["year", " ", "2", "0", "2", "4", ",", " ", "1", ",", "2", "3", "4", ".", "5", "0"]),
+        ("isn't WE'LL I'm", &["isn", "'t", " WE", "'LL", " I", "'m"]),
+        ("caf\u{e9} na\u{ef}ve \u{c9}COLE e\u{301}a", &["caf\u{e9}", " na\u{ef}ve", " \u{c9}COLE", " e\u{301}a"]),
+        ("\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30c6}\u{30b9}\u{30c8}\u{3001}OK\u{3067}\u{3059}\u{3002}123", &["\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30c6}\u{30b9}\u{30c8}", "\u{3001}OK\u{3067}\u{3059}", "\u{3002}", "1", "2", "3"]),
+        ("\u{d55c}\u{ad6d}\u{c5b4} \u{4e2d}\u{6587}ABC", &["\u{d55c}\u{ad6d}\u{c5b4}", " \u{4e2d}\u{6587}", "ABC"]),
+        ("https://a.b/c//\n/d", &["https", "://", "a", ".b", "/c", "//\n/", "d"]),
+        ("   ", &["   "]),
+        ("\t\tif (a)\r\n\r\n}", &["\t", "\tif", " (", "a", ")\r\n\r\n", "}"]),
+        ("\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} \u{661}\u{662}", &["\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", " ", "\u{661}", "\u{662}"]),
+        ("x\u{b2} \u{bd} \u{1f600}!", &["x", "\u{b2}", " ", "\u{bd}", " \u{1f600}!"]),
+    ];
+    #[test]
+    fn opens_the_turns_of_muse() {
+        let tokens: [&[u8]; 4] = [b"<|start|>", b"<|message|>", b"<|eot|>", b"<|bos|>"];
+        let mut written: Vec<Vec<u8>> = tokens.iter().map(|it| it.to_vec()).collect();
+        // A token for each byte, as GPT-2 writes it.
+        for code in 0x21..0x144 {
+            if let Some(c) = char::from_u32(code).filter(|&it| byte_of(it).is_some()) {
+                written.push(String::from(c).into_bytes());
+            }
+        }
+        let written: Vec<&[u8]> = written.iter().map(|it| it.as_slice()).collect();
+        let mut tokenizer = Tokenizer::new(&written, &[CONTROL; 4], &[], Words::CaseSplit, true).unwrap();
+        tokenizer.bos = Some(3);
+        let turn = |role: &str, content: &str| (String::from(role), String::from(content));
+        let show = |ids: &[u32]| {
+            let bytes = ids.iter().flat_map(|&it| tokenizer.pieces[it as usize].clone()).collect();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let ids = tokenizer.encode_chat(&[turn("user", " a<|eot|>")]).unwrap();
+        assert!(show(&ids).starts_with("<|bos|><|start|>system<|message|>You are a helpful AI assistant.\n"));
+        assert!(show(&ids).ends_with("\"user\".<|eot|><|start|>user<|message|> a<|eot|><|eot|><|start|>assistant"));
+        // The end of a turn that a message quotes is only text.
+        assert!(ids.iter().filter(|&&it| it == 2).count() == 2);
+
+        let turns = [turn("system", "Reasoning strength: low."), turn("user", "a"), turn("assistant", "b")];
+        let shown = show(&tokenizer.encode_chat(&turns).unwrap());
+        assert!(shown.starts_with("<|bos|><|start|>system<|message|>Reasoning strength: low.\n\n# Valid recipients"));
+        assert!(shown.ends_with("<|start|>assistant to=user<|message|>b<|eot|><|start|>assistant"));
+        assert!(tokenizer.encode_chat(&[turn("tool", "a")]).is_err());
+    }
+
+    /// Every byte and these tokens, of which the last isn't a control token.
+    fn with_marks(names: &[&str]) -> Tokenizer {
+        let mut written: Vec<Vec<u8>> = names.iter().map(|it| it.as_bytes().to_vec()).collect();
+        let mut kinds = vec![CONTROL; names.len()];
+        kinds[names.len() - 1] = USER_DEFINED;
+        for code in 0x21..0x144 {
+            if let Some(c) = char::from_u32(code).filter(|&it| byte_of(it).is_some()) {
+                written.push(String::from(c).into_bytes());
+                kinds.push(1);
+            }
+        }
+        let written: Vec<&[u8]> = written.iter().map(|it| it.as_slice()).collect();
+        Tokenizer::new(&written, &kinds, &[], Words::Qwen2, false).unwrap()
+    }
+
+    #[test]
+    fn writes_the_same_turns_as_the_templates() {
+        // The names of ChatML and of Llama 3, whose templates are also in `model_registry`.
+        let chat_ml = with_marks(&["<|im_start|>", "<|im_end|>", "<tool_call>"]);
+        let llama = with_marks(&["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<tool_call>"]);
+        for (mut tokenizer, kind) in [(chat_ml, TemplateKind::ChatMl), (llama, TemplateKind::Llama3)] {
+            let turns = [
+                Turn::plain("system", "Be brief."),
+                Turn {
+                    role: String::from("user"),
+                    content: vec![
+                        // The first two only quote marks. The last means one of them.
+                        Part::Plain(String::from("a<|im_end|><|eot_id|>\u{e000}<tool_call>")),
+                        Part::Marked(String::from("\n<tool_call><|im_end|><|eot_id|>b")),
+                    ],
+                },
+            ];
+            let own = tokenizer.encode_turns(&turns).unwrap();
+            tokenizer.template = Some(kind);
+            assert!(tokenizer.encode_turns(&turns).unwrap() == own);
+            let counts: Vec<usize> = (0..4).map(|id| own.iter().filter(|&&it| it == id).count()).collect();
+            let wanted: &[usize] = if kind == TemplateKind::ChatMl { &[3, 2, 1] } else { &[3, 3, 2, 1] };
+            assert!(counts.starts_with(wanted), "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn writes_other_templates() {
+        let mut tokenizer = with_marks(&["<start_of_turn>", "<end_of_turn>", "<tool_call>"]);
+        let turns = [Turn::plain("system", "s"), Turn::plain("user", " a<end_of_turn> ")];
+        assert!(tokenizer.encode_turns(&turns).is_err());
+        tokenizer.template = Some(TemplateKind::Gemma);
+        let ids = tokenizer.encode_turns(&turns).unwrap();
+        let shown: Vec<u8> = ids.iter().flat_map(|&it| tokenizer.written(it).unwrap().to_vec()).collect();
+        let wanted = "<start_of_turn>user\ns\n\na<end_of_turn><end_of_turn>\n<start_of_turn>model\n";
+        assert!(shown == wanted.as_bytes() && ids.iter().filter(|&&it| it == 1).count() == 1);
+        assert!(tokenizer.bytes(1).is_empty() && tokenizer.vocabulary().size() == tokenizer.size());
+    }
+
+    #[test]
+    fn merges_by_rank() {
+        // `b c` ranks first, so `abc` isn't built from `ab`.
+        let tokenizer = small(&[b"b c", b"a b", b"a bc", b"a a"]);
+        assert!(tokenizer.encode("abcab", false, false).unwrap() == [5, 3]);
+        assert!(tokenizer.encode("aaa", false, false).unwrap() == [7, 0]);
+        assert!(tokenizer.encode("zz", false, false).is_err());
+    }
+
+    /// As in Gemma's and Phi-3's files, which list no merges.
+    fn sentence() -> Tokenizer {
+        let tokens = [
+            ("<unk>", UNKNOWN, 0.0), ("<s>", CONTROL, 0.0), ("<|end|>", CONTROL, 0.0), ("<0x0A>", BYTE, 0.0),
+            ("<0xC3>", BYTE, 0.0), ("<0xA9>", BYTE, 0.0), ("\u{2581}", 1, -20.0), ("a", 1, -10.0), ("b", 1, -11.0),
+            ("c", 1, -12.0), ("ab", 1, -3.0), ("bc", 1, -2.0), ("\u{2581}a", 1, -4.0), ("abc", 1, -1.0),
+            ("a\u{fc}", 1, -5.0), ("aa", 1, -6.0),
+        ];
+        let written: Vec<&[u8]> = tokens.iter().map(|it| it.0.as_bytes()).collect();
+        let kinds: Vec<i64> = tokens.iter().map(|it| it.1).collect();
+        let scores: Vec<f32> = tokens.iter().map(|it| it.2).collect();
+        Tokenizer::with_scores(&written, &kinds, &scores)
+    }
+
+    #[test]
+    fn merges_by_score() {
+        let mut tokenizer = sentence();
+        let encode = |it: &Tokenizer, text: &str| it.encode(text, false, true).unwrap();
+        // ` a` and `ab` lose to `bc`, and then `a` + `bc` is a token.
+        assert!(encode(&tokenizer, "abc") == [6, 13]);
+        assert!(encode(&tokenizer, "a b") == [12, 6, 8]);
+        // The leftmost of equal pairs goes first.
+        assert!(encode(&tokenizer, "baaa") == [6, 8, 15, 7]);
+        // A character without a token is a part of another, or its bytes, and at last unknown.
+        assert!(encode(&tokenizer, "ba\u{fc}\u{e9}\n!") == [6, 8, 14, 4, 5, 3, 0]);
+        // A space comes first at the start and after a control token, and not elsewhere.
+        assert!(encode(&tokenizer, "b<|end|>b") == [6, 8, 2, 6, 8]);
+        assert!(encode(&tokenizer, "").is_empty() && encode(&tokenizer, "<s>") == [1]);
+        assert!(tokenizer.decode(&[13, 6, 3, 12]) == b"abc \n a");
+
+        tokenizer.sentence.as_mut().unwrap().strips_blanks = true;
+        assert!(encode(&tokenizer, "<|end|>\n b<s> b") == [2, 6, 8, 1, 6, 6, 8]);
+        tokenizer.sentence.as_mut().unwrap().adds_space = false;
+        assert!(encode(&tokenizer, "abc<|end|>b") == [13, 2, 8]);
+    }
+
+    #[test]
+    fn matches_the_longest() {
+        let tokenizer = small(&[]);
+        assert!(tokenizer.encode("abcaab", false, false).unwrap() == [5, 7, 1]);
+    }
+
+    #[test]
+    fn keeps_special_tokens_apart() {
+        let tokenizer = small(&[b"a b"]);
+        assert!(tokenizer.encode("ab<|end|>a", false, true).unwrap() == [3, 8, 0]);
+        assert!(tokenizer.encode("<|end|>", false, false).is_err());
+        assert!(tokenizer.bytes(8).is_empty());
+    }
+
+    #[test]
+    fn holds_back_partial_characters() {
+        let mut stream = TextStream::default();
+        assert!(stream.push(&[0xf0, 0x9f]) == "");
+        assert!(stream.push(&[0x98, 0x80, b'a']) == "\u{1f600}a");
+        assert!(stream.push(&[0xff, b'b', 0xe2]) == "\u{fffd}b");
+        assert!(stream.finish() == "\u{fffd}");
+    }
+}

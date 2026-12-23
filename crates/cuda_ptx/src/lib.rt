@@ -1,0 +1,665 @@
+//! Single-sequence, greedy W4A8 inference. The caller supplies trusted PTX
+//! and model bytes. Keep the creating thread and CUDA context current until
+//! close. No CUDA runtime or host C++ library is used.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod container;
+pub mod suffix_anchor;
+mod model;
+mod runtime;
+pub mod driver;
+pub mod ptx_emit;
+pub mod dense_gpu;
+pub mod hybrid_gpu;
+pub mod qwen_hybrid_gpu;
+
+pub use container::{Package, read_header};
+pub use model::Shape;
+pub use runtime::{Images, Status};
+use dense_gpu::{Pass, Work};
+use driver::Reply;
+use model::Config;
+use runtime::Runtime;
+use state::SpecState;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KvQuant { Fp16, Q8, Q4_1 }
+
+impl KvQuant {
+    pub fn group_bytes(self) -> usize {
+        match self { Self::Fp16 => 64, Self::Q8 => 34, Self::Q4_1 => 20 }
+    }
+
+    /// Global target cache only. Subtract weights, local rings, draft and
+    /// workspace before passing the remaining device bytes.
+    pub fn capacity(self, available: usize, layers: usize, heads: usize) -> Option<usize> {
+        let stride = layers.checked_mul(heads)?.checked_mul(8*self.group_bytes())?;
+        available.checked_div(stride)
+    }
+}
+
+pub struct Engine {
+    kv_quant: KvQuant,
+    rt: Runtime,
+    work: Work,
+    single: u64,
+    single_scores: u64,
+    block_scores: u64,
+    scores_pending: u64,
+    target_only: bool,
+    speculative: u64,
+    short_single: u64,
+    short_speculative: u64,
+    external: u64,
+    external32: u64,
+    external64: u64,
+    trees: [u64; 3],
+    compact: u64,
+    proposal: u64,
+    prompt32: u64,
+    last_row: Option<usize>,
+    prompt64: u64,
+    prompt128: u64,
+    hybrid: bool,
+    state: SpecState,
+    vocab: u32,
+}
+
+// Do not cross the direct/split attention cutoff in a speculative block.
+// Each verified row must use the same kernel as its single-row replay.
+fn decode_rows(pos: usize, room: usize, hybrid: bool, speculative: bool) -> u32 {
+    if room < 16 || !speculative || (hybrid && pos > 1008 && pos < 1024) { 1 } else { 16 }
+}
+
+fn compact_graph(rt: &Runtime, work: &Work, target: &model::Model,
+                 draft: &model::Model, c: &Config) -> Status<()> {
+    for (net,shape) in [(target,c.target),(draft,c.draft)] {
+        for layer in &net.layers {
+            rt.launch(rt.f.qk_norm_rope_kv_store, 2, 1, 64,
+                &[0, 0, 0, work.step, 0, layer.k, layer.v, 0, shape.kv as u64, 8,
+                  layer.window as u64, 0, 0, 0, 0, 0])?;
+        }
+    }
+    Ok(())
+}
+
+impl Engine {
+    fn build(ordinal: i32, images: Images<'_>, target: Package<'_>, draft: Package<'_>,
+             c: Config) -> Status<Self> {
+        c.check()?;
+        let t = target.parse(if c.hybrid { b"GLIM4001" } else { b"GLIM4002" })?;
+        let d = draft.parse(if c.hybrid { b"GLIM4D01" } else { b"GLIM4D02" })?;
+        let mut rt = Runtime::default();
+        rt.init(ordinal, images)?;
+        let target = target.upload(&mut rt, t)?.bind(&mut rt, &c, false)?;
+        Self::finish_build(rt,target,draft,d,c)
+    }
+
+    fn build_stream<R: std::io::Read>(ordinal: i32, images: Images<'_>, header: Package<'_>,
+        reader: &mut R, len: u64, draft: Package<'_>, c: Config) -> Status<Self> {
+        c.check()?;
+        let t = header.parse_len(if c.hybrid { b"GLIM4001" } else { b"GLIM4002" },len)?;
+        let d = draft.parse(if c.hybrid { b"GLIM4D01" } else { b"GLIM4D02" })?;
+        let mut rt = crate::runtime::Runtime::default();
+        rt.init(ordinal, images)?;
+        let target = crate::container::stream_weights(&mut rt,reader,t,header.bytes.len() as u64,len)?;
+        let target = target.bind(&mut rt,&c,false)?;
+        Engine::finish_build(rt,target,draft,d,c)
+    }
+
+    fn finish_build(mut rt: Runtime, target: model::Model, draft: Package<'_>,
+                    d: model::Weights, mut c: Config) -> Status<Self> {
+        let placeholder = draft.placeholder(&d);
+        let draft = if placeholder {
+            d.check_placeholder(&c)?;
+            c.taps.clear();
+            c.draft = c.target;
+            model::Model::default()
+        } else {
+            draft.upload(&mut rt, d)?.bind(&mut rt, &c, true)?
+        };
+        let work = Work::allocate(&mut rt, &c)?;
+        let mut capture = |rows: u32, external: bool, direct: bool| -> Status<u64> {
+            if !external && rows != 64 && c.capacity < rows { return Ok(0); }
+            rt.begin()?;
+            let pass = Pass { rt: &rt, w: &work, c: &c, target: &target, draft: &draft,
+                              rows, external, direct };
+            let launch = pass.record();
+            rt.finish(launch)
+        };
+        let single = capture(1, false, false)?;
+        let speculative = if placeholder { 0 } else { capture(16, false, false)? };
+        let short_single = if c.hybrid { capture(1, false, true)? } else { single };
+        let short_speculative = if c.hybrid && !placeholder { capture(16, false, true)? } else { speculative };
+        let external = capture(16, true, false)?;
+        let external32 = capture(32, true, false)?;
+        let external64 = capture(64, true, false)?;
+        // The direct path is exact for dense FP16 and short Muse prefixes.
+        // Long/packed prefixes keep the production split-reduction order.
+        let trees = if c.quant == KvQuant::Fp16 {
+            [capture(16,true,true)?, capture(32,true,true)?, capture(64,true,true)?]
+        } else { [0; 3] };
+        let prompt32 = capture(32, false, false)?;
+        let prompt64 = capture(64, false, false)?;
+        let prompt128 = capture(128, false, false)?;
+        let mut scores = |rows: u32| -> Status<u64> {
+            rt.begin()?;
+            let pass = Pass { rt: &rt, w: &work, c: &c, target: &target, draft: &draft,
+                              rows, external: false, direct: false };
+            let launch = pass.scores();
+            rt.finish(launch)
+        };
+        let single_scores = scores(1)?;
+        let block_scores = if speculative == 0 { 0 } else { scores(16)? };
+        let proposal = if speculative == 0 || trees[0] == 0 { 0 } else {
+            rt.begin()?;
+            let pass = Pass { rt: &rt, w: &work, c: &c, target: &target, draft: &draft,
+                              rows: 16, external: false, direct: false };
+            let launch = pass.proposal().and_then(|_| rt.launch(rt.f.verify_greedy,1,1,32,
+                &[work.tokens, work.tokens, 16, c.vocab as u64, work.reply, work.step]));
+            rt.finish(launch)?
+        };
+        // One ordered graph compacts all FP16 caches, including draft taps.
+        let compact = if trees[0] == 0 { 0 } else {
+            rt.begin()?;
+            let launch = compact_graph(&rt, &work, &target, &draft, &c);
+            rt.finish(launch)?
+        };
+        let state = SpecState { committed_len: 0, max_ctx: c.capacity as usize };
+        Ok(Self { kv_quant: c.quant, rt, work, single, single_scores, block_scores,
+                  scores_pending: 0, target_only: placeholder, speculative, short_single,
+                  short_speculative, external, external32, external64, trees, compact, proposal, prompt32,
+                  last_row: None, prompt64, prompt128, hybrid: c.hybrid,
+                  state, vocab: c.vocab })
+    }
+
+    fn set_position(&self, anchor: u32, active: u32) -> Status<()> {
+        let pos = self.state.committed_len;
+        let slot = if self.hybrid { state::swa_ring_slot(pos, 2048+64) } else { pos };
+        let mut input = [0u8; 16];
+        input[..4].copy_from_slice(&anchor.to_le_bytes());
+        input[4..8].copy_from_slice(&(pos as u32).to_le_bytes());
+        input[12..].copy_from_slice(&active.to_le_bytes());
+        input[8..12].copy_from_slice(&(slot as u32).to_le_bytes());
+        Runtime::write(self.work.step, &input)
+    }
+
+    /// Consume a prompt in ring-safe chunks. Partial tiles carry a live row count
+    /// for causal attention, cache writes and the final vocabulary projection.
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Status<u32> {
+        if tokens.is_empty() || tokens.len() > self.state.max_ctx-self.committed() ||
+           tokens.iter().any(|t| *t >= self.vocab) { return Err(-8); }
+        let mut at = 0;
+        let mut last = 0;
+        while at < tokens.len() {
+            let window = if self.hybrid { 2048 } else { self.state.max_ctx.max(64) };
+            let rows = state::prefill_chunk_size(self.committed(), tokens.len()-at, window);
+            if rows == 1 {
+                return self.prefill(tokens[at]);
+            }
+            let exec = if rows == 128 { self.prompt128 }
+                       else if self.hybrid && rows > 16 && rows <= 32 && self.prompt32 != 0 { self.prompt32 }
+                       else { self.prompt64 };
+            let next = state::apply_commit_rollback(self.state, rows, false).ok_or(-8)?;
+            let mut bytes = Vec::with_capacity(rows.max(64)*4);
+            for token in &tokens[at..at+rows] { bytes.extend_from_slice(&token.to_le_bytes()); }
+            bytes.resize(rows.max(64)*4, 0);
+            self.set_position(tokens[at], rows as u32)?;
+            Runtime::write(self.work.tokens, &bytes)?;
+            self.last_row = None;
+            let checked = self.rt.replay(exec, self.work.reply)?;
+            last = checked.targets[0];
+            if checked.count != 1 || last >= self.vocab { return Err(-9); }
+            self.scores_pending = 0;
+            self.last_row = Some(0);
+            self.state = next;
+            at += rows;
+        }
+        Ok(last)
+    }
+
+    pub fn kv_quant(&self) -> KvQuant { self.kv_quant }
+
+    pub fn compute_capability(&self) -> u32 { self.rt.sm }
+
+    pub fn committed(&self) -> usize { self.state.committed_len }
+
+    // Old rows are unreachable at position zero. Both attention paths read
+    // only the committed prefix plus the current query or noise block.
+    pub fn reset(&mut self) {
+        self.state.committed_len = 0;
+        self.last_row = None;
+        self.scores_pending = 0;
+    }
+
+    /// Keep the first n inputs. Reconsume the last prompt token to obtain
+    /// fresh scores. A sliding ring may have evicted the requested prefix.
+    pub fn truncate(&mut self, n: usize) -> Status<()> {
+        if n > self.committed() || (self.hybrid && n != 0 && n != self.committed()) {
+            return Err(-8);
+        }
+        self.state.committed_len = n;
+        self.last_row = None;
+        self.scores_pending = 0;
+        Ok(())
+    }
+
+    /// Consume a prompt token and return its greedy successor. During prefill
+    /// only the successor of the final prompt token is needed.
+    pub fn prefill(&mut self, token: u32) -> Status<u32> {
+        let reply = self.step(token, 1)?;
+        Ok(reply.tokens[0])
+    }
+
+    /// The anchor is already emitted, but its KV is pending. Consume it and
+    /// emit up to 16 new tokens. Feed the last emitted token to the next call.
+    /// Use limit=1 for token-at-a-time stopping. Ignore tokens beyond count.
+    pub fn step(&mut self, anchor: u32, limit: usize) -> Status<Reply> {
+        let pos = self.state.committed_len;
+        if anchor >= self.vocab || limit == 0 || pos >= self.state.max_ctx { return Err(-8); }
+        let room = state::suffix_window_width(limit, (self.state.max_ctx-pos).min(16));
+        let rows = decode_rows(pos, room, self.hybrid, self.speculative != 0);
+        let exec = match (pos + rows as usize <= 1024, rows == 16) {
+            (true, true) => self.short_speculative,
+            (true, false) => self.short_single,
+            (false, true) => self.speculative,
+            (false, false) => self.single,
+        };
+        self.last_row = None;
+        self.set_position(anchor, rows)?;
+        let checked = self.rt.replay(exec, self.work.reply)?;
+        let accepted = checked_prefix(&checked, rows, anchor, self.vocab)?;
+        self.state = state::apply_commit_rollback(self.state, accepted, true).ok_or(-9)?;
+        self.last_row = Some(accepted);
+        self.scores_pending = if rows == 1 { self.single_scores } else { self.block_scores };
+        Ok(Reply { count: checked.count, tokens: checked.targets })
+    }
+
+    /// Greedy decode for callers that can consume multiple replies without
+    /// intermediate sampling or stop checks. The token count never exceeds
+    /// limit. Also returns the number of target forwards.
+    pub fn step_many(&mut self, anchor: u32, limit: usize) -> Status<(Vec<u32>, usize)> {
+        let pos = self.committed();
+        if anchor >= self.vocab || limit == 0 || pos >= self.state.max_ctx { return Err(-8); }
+        let rows = if self.target_only { 1 } else { 16 };
+        let mut room = limit.min(self.state.max_ctx-pos);
+        // No replay in a chain may cross the direct attention cutoff.
+        if self.hybrid && pos < 1024 { room = room.min(1024-pos); }
+        let count = (room/rows).min(4);
+        if count < 2 {
+            let one = self.step(anchor, limit)?;
+            return Ok((one.tokens[..one.count as usize].to_vec(), 1));
+        }
+        let exec = match (pos+rows <= 1024, self.target_only) {
+            (true, true) => self.short_single,
+            (true, false) => self.short_speculative,
+            (false, true) => self.single,
+            (false, false) => self.speculative,
+        };
+        self.last_row = None;
+        self.set_position(anchor, rows as u32)?;
+        let ring = if self.hybrid { 2048+64 } else { 0 };
+        let panels = self.rt.replay_many(exec, self.work.step, self.work.reply, ring, count)?;
+        let (next, last, tokens) = checked_chain(&panels[..count], self.state,
+                                                 rows as u32, anchor, self.vocab)?;
+        self.state = next;
+        self.last_row = Some(last);
+        self.scores_pending = if self.target_only { self.single_scores } else { self.block_scores };
+        Ok((tokens, count))
+    }
+
+    /// Preview a target-only continuation, leaving the prefix committed.
+    pub fn preview_greedy(&mut self, anchor: u32, output: &mut [u32]) -> Status<()> {
+        if !self.target_only { return Err(-8); }
+        self.preview_decode(anchor, output).map(|_| ())
+    }
+
+    /// Return the number of forwards for a temporary continuation. Keep all
+    /// writes (including rejected speculative rows) inside 64 spare ring
+    /// slots. A tail shorter than a full block uses single-row decoding.
+    pub fn preview_decode(&mut self, mut anchor: u32, output: &mut [u32]) -> Status<usize> {
+        if output.is_empty() || output.len() > 64 ||
+           output.len() > self.state.max_ctx-self.committed() { return Err(-8); }
+        let prefix = self.state;
+        let mut at = 0;
+        let mut steps = 0;
+        while at < output.len() {
+            let limit = if self.target_only { 1 } else { output.len()-at };
+            let reply = match self.step(anchor, limit) {
+                Ok(reply) => reply,
+                Err(code) => {
+                    self.state = prefix;
+                    self.last_row = None;
+                    self.scores_pending = 0;
+                    return Err(code);
+                }
+            };
+            let end = at + reply.count as usize;
+            output[at..end].copy_from_slice(&reply.tokens[..end-at]);
+            anchor = output[end-1];
+            at = end;
+            steps += 1;
+        }
+        self.state = prefix;
+        self.last_row = None;
+        self.scores_pending = 0;
+        Ok(steps)
+    }
+
+    /// Vocabulary scores after the most recently committed input.
+    pub fn logits_host(&mut self) -> Status<Vec<f32>> {
+        let row = self.last_row.ok_or(-8)?;
+        if self.scores_pending != 0 {
+            self.rt.replay(self.scores_pending, self.work.reply)?;
+            self.scores_pending = 0;
+        }
+        self.rt.read_logits(self.work.logits + 4*row as u64*self.vocab as u64, self.vocab as usize)
+    }
+
+    fn verify_inputs(&mut self, inputs: &[u32]) -> Status<driver::Verification> {
+        if inputs.is_empty() || inputs.len() > 64 ||
+           inputs.len() > self.state.max_ctx-self.committed() ||
+           inputs.iter().any(|x| *x >= self.vocab) { return Err(-8); }
+        let mut bytes = [0u8; 256];
+        for (i, t) in inputs.iter().enumerate() {
+            bytes[4*i..4*i+4].copy_from_slice(&t.to_le_bytes());
+        }
+        self.last_row = None;
+        self.scores_pending = 0;
+        self.set_position(inputs[0], inputs.len() as u32)?;
+        Runtime::write(self.work.tokens, &bytes)?;
+        let exec = if inputs.len() > 32 { self.external64 }
+                   else if inputs.len() > 16 { self.external32 } else { self.external };
+        self.rt.replay(exec, self.work.reply)
+    }
+
+    /// Anchor followed by up to 63 proposals. Row i predicts input i+1.
+    /// No commit. Replay accepted inputs with prefill_tokens after sampling.
+    pub fn verify_draft_logits(&mut self, inputs: &[u32]) -> Status<Vec<f32>> {
+        self.verify_inputs(inputs)?;
+        self.rt.read_logits(self.work.logits, inputs.len()*self.vocab as usize)
+    }
+
+    fn direct_tree(&self, n: usize) -> bool {
+        self.trees[0] != 0 && (!self.hybrid || self.committed()+n <= 1024)
+    }
+
+    // Only internally constructed plans reach this point. In particular the
+    // parent/depth/mask relationships are never taken from an external caller.
+    fn verify_plan(&mut self, plan: &spec_tree::TreePlan) -> Status<suffix_anchor::SuffixReply> {
+        let n = plan.n_nodes as usize;
+        let pos = self.committed();
+        if n == 0 || n > 64 || n > self.state.max_ctx-pos ||
+           plan.tokens[..n].iter().any(|t| *t >= self.vocab) { return Err(-8); }
+        let mut panel = if self.direct_tree(n) {
+            let ring = if self.hybrid { pos%2112 } else { pos };
+            let desc = plan.step(pos as u32, ring as u32);
+            let mut bytes = [0u8; 256];
+            for (i,t) in plan.tokens[..n].iter().enumerate() {
+                bytes[4*i..4*i+4].copy_from_slice(&t.to_le_bytes());
+            }
+            self.last_row = None;
+            self.scores_pending = 0;
+            Runtime::write(self.work.step, &desc.bytes())?;
+            Runtime::write(self.work.tokens, &bytes)?;
+            let index = if n <= 16 { 0 } else if n <= 32 { 1 } else { 2 };
+            self.rt.replay(self.trees[index], self.work.reply)?
+        } else {
+            // Split attention uses physical order. Only chains are valid here.
+            if (1..n).any(|i| plan.parents[i] as usize != i-1) { return Err(-8); }
+            self.verify_inputs(&plan.tokens[..n])?
+        };
+        let mut chosen = [0u32; 64];
+        for i in (0..n).step_by(16) {
+            if i > 0 { panel = self.rt.read_panel(self.work.reply+132*(i/16) as u64)?; }
+            let end = (i+16).min(n);
+            if plan.tokens[i..end] != panel.draft[..end-i] { return Err(-9); }
+            chosen[i..end].copy_from_slice(&panel.targets[..end-i]);
+        }
+        if chosen[..n].iter().any(|t| *t >= self.vocab) { return Err(-9); }
+        let kept = spec_tree::verify_greedy(plan, &chosen);
+        let count = kept.len;
+        let mut tokens = [0u32; 64];
+        let mut last = 0;
+        for i in 0..count {
+            last = kept.nodes[i] as usize;
+            tokens[i] = chosen[last];
+        }
+        let next = state::apply_commit_rollback(self.state, count, false).ok_or(-9)?;
+        if last+1 != count {
+            // The winning path rises strictly, so a gap is equivalent to
+            // having at least one displaced row. Compact both target and draft.
+            Runtime::write(self.work.step+12, &(count as u32).to_le_bytes())?;
+            Runtime::write(self.work.step+spec_tree::STEP_BYTES as u64, &kept.nodes)?;
+            self.rt.replay(self.compact, self.work.reply)?;
+        }
+        self.state = next;
+        self.last_row = Some(last);
+        Ok(suffix_anchor::SuffixReply { count: count as u32, tokens, nodes: n, mixed: false })
+    }
+
+    /// Verify a caller-supplied tree after validating the complete parent
+    /// sequence. The first token must be the pending anchor.
+    pub fn step_tree_inputs(&mut self, parents: &[u8], tokens: &[u32]) -> Status<suffix_anchor::SuffixReply> {
+        let plan = spec_tree::TreePlan::from_parents(parents, tokens, tokens.len()).ok_or(-8)?;
+        if !self.direct_tree(tokens.len()) { return Err(-8); }
+        self.verify_plan(&plan)
+    }
+
+    /// History includes the pending anchor. Append only emitted tokens to it.
+    pub fn step_suffix_anchor(&mut self, history: &suffix_anchor::SuffixAnchor,
+                              limit: usize) -> Status<suffix_anchor::SuffixReply> {
+        self.suffix_step(history,limit,false)
+    }
+
+    /// A confident suffix uses the whole panel. Where candidates diverge,
+    /// score DFlash and suffix children in the same target forward.
+    pub fn step_spec_tree(&mut self, history: &suffix_anchor::SuffixAnchor,
+                          limit: usize) -> Status<suffix_anchor::SuffixReply> {
+        self.suffix_step(history,limit,true)
+    }
+
+    fn suffix_step(&mut self, history: &suffix_anchor::SuffixAnchor,
+                   limit: usize, mix: bool) -> Status<suffix_anchor::SuffixReply> {
+        let anchor = history.latest().ok_or(-8)?;
+        let mut room = limit.min(64).min(self.state.max_ctx-self.committed());
+        if anchor >= self.vocab || room == 0 { return Err(-8); }
+        if self.hybrid && self.committed() < 1024 { room = room.min(1024-self.committed()); }
+        let found = history.find();
+        let echo = self.hybrid && history.local_echo(found.matched[0]);
+        if found.spine > 0 && !echo && room >= 2 {
+            let plan = spec_tree::chain(anchor, &found.branches[0], room.min(found.spine));
+            return self.verify_plan(&plan);
+        }
+        // Near the direct/split cutoff, do not pay for up to 15 serial
+        // target forwards. Draft in the usual panel, but verify and write
+        // only the rows before the cutoff. No successor crosses it.
+        let tail = self.hybrid && self.committed() < 1024 && room < 16 && room > 1 &&
+                   limit >= 16 && self.committed()+16 <= self.state.max_ctx;
+        let mixed = mix && !echo && found.n > 0 && found.matched[0] >= 6 && room >= 16;
+        if (mixed || tail) && self.proposal != 0 && self.direct_tree(room) {
+            self.last_row = None;
+            self.set_position(anchor,16)?;
+            let draft = self.rt.replay(self.proposal,self.work.reply)?;
+            if draft.draft[0] != anchor || draft.draft.iter().any(|t| *t >= self.vocab) {
+                return Err(-9);
+            }
+            if tail {
+                let mut parents = [0u8; 16];
+                for i in 1..room { parents[i] = (i-1) as u8; }
+                return self.step_tree_inputs(&parents, &draft.draft[..room]);
+            }
+            let plan = suffix_anchor::mixed(anchor, &found, &draft.draft, room.min(32));
+            let mut reply = self.verify_plan(&plan)?;
+            reply.mixed = true;
+            return Ok(reply);
+        }
+        // Preserve the batched DFlash path when there is no strong match.
+        let (ids, _) = self.step_many(anchor,room)?;
+        let mut tokens = [0u32; 64];
+        tokens[..ids.len()].copy_from_slice(&ids);
+        Ok(suffix_anchor::SuffixReply { count: ids.len() as u32, tokens, nodes: 0, mixed: false })
+    }
+
+    pub fn close(mut self) -> Status<()> { self.rt.close() }
+}
+
+// Device slot zero holds the last panel, followed by the saved panels
+// in replay order. Validate all links before publishing a new state.
+fn checked_chain(panels: &[driver::Verification], mut next: SpecState, rows: u32,
+                 mut anchor: u32, vocab: u32) -> Status<(SpecState, usize, Vec<u32>)> {
+    let count = panels.len();
+    if count < 2 || count > 4 { return Err(-9); }
+    let mut tokens = Vec::with_capacity(count*rows as usize);
+    let mut last = 0;
+    for i in 1..=count {
+        let panel = &panels[i%count];
+        last = checked_prefix(panel, rows, anchor, vocab)?;
+        next = state::apply_commit_rollback(next, last, true).ok_or(-9)?;
+        tokens.extend_from_slice(&panel.targets[..=last]);
+        anchor = panel.targets[last];
+    }
+    Ok((next, last, tokens))
+}
+
+// Slot zero is the already emitted anchor. The last target prediction
+// is a correction or bonus and remains pending until the following step.
+fn checked_prefix(v: &driver::Verification, rows: u32, anchor: u32, vocab: u32) -> Status<usize> {
+    if !valid_prefix(rows, v.count) || v.draft[0] != anchor { return Err(-9); }
+    let n = rows as usize;
+    let accepted = state::verify_draft_prefix(&v.draft[1..n], &v.targets[..n-1]);
+    if accepted+1 != v.count as usize || v.targets[..=accepted].iter().any(|t| *t >= vocab) {
+        return Err(-9);
+    }
+    Ok(accepted)
+}
+
+#[total]
+pub fn valid_prefix(rows: u32, count: u32) -> bool
+    ensures { result ≡ specs.valid_prefix rows count }
+{
+    count > 0 && count <= rows && rows <= 16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifier_never_crosses_direct_cutoff() {
+        for pos in 1008..=1024 {
+            let rows = decode_rows(pos, 16, true, true) as usize;
+            assert_eq!(rows, if pos == 1008 || pos == 1024 { 16 } else { 1 });
+            for r in 0..rows { assert_eq!(pos+rows <= 1024, pos+r < 1024); }
+            assert_eq!(decode_rows(pos, 16, false, true), 16);
+            assert_eq!(decode_rows(pos, 15, true, true), 1);
+            assert_eq!(decode_rows(pos, 16, true, false), 1);
+        }
+    }
+
+    #[test]
+    fn global_cache_capacity() {
+        // 13 global layers with two 128-wide KV heads each.
+        for codec in [KvQuant::Fp16, KvQuant::Q8, KvQuant::Q4_1] {
+            let stride = codec.group_bytes()*8*13*2;
+            assert_eq!(codec.capacity(stride*262144,13,2),Some(262144));
+            assert_eq!(codec.capacity(stride*262144-1,13,2),Some(262143));
+            assert_eq!(codec.capacity(1,0,2),None);
+            assert_eq!(codec.capacity(1,usize::MAX,2),None);
+        }
+    }
+
+    #[test]
+    fn independent_verification() {
+        let mut v = driver::Verification::default();
+        v.draft[0] = 9;
+        v.count = 16;
+        assert_eq!(checked_prefix(&v, 16, 9, 10), Ok(15));
+        v.targets[4] = 7;
+        assert!(checked_prefix(&v, 16, 9, 10).is_err());
+        v.count = 5;
+        assert_eq!(checked_prefix(&v, 16, 9, 10), Ok(4));
+        assert!(checked_prefix(&v, 16, 9, 7).is_err());
+        assert!(checked_prefix(&v, 16, 0, 10).is_err());
+        v.count = 1;
+        assert_eq!(checked_prefix(&v, 1, 9, 10), Ok(0));
+    }
+
+    #[test]
+    fn replay_links_and_capacity() {
+        let mut panels: [driver::Verification; 3] = Default::default();
+        for i in 1..=3 {
+            let panel = &mut panels[i%3];
+            panel.count = 1;
+            panel.draft[0] = i as u32;
+            panel.targets[0] = i as u32+1;
+        }
+        let state = SpecState { committed_len: 7, max_ctx: 10 };
+        let (next, last, tokens) = checked_chain(&panels, state, 1, 1, 10).unwrap();
+        assert_eq!(next.committed_len, 10);
+        assert_eq!(tokens, vec![2, 3, 4]);
+        assert_eq!(last, 0);
+        assert!(checked_chain(&panels, next, 1, 1, 10).is_err());
+        panels[2].draft[0] = 0;
+        assert!(checked_chain(&panels, state, 1, 1, 10).is_err());
+    }
+
+    #[test]
+    fn prefix_bounds() {
+        assert!(!valid_prefix(0, 0));
+        assert!(!valid_prefix(1, 2));
+        assert!(!valid_prefix(16, 0));
+        assert!(!valid_prefix(16, 17));
+        assert!(!valid_prefix(17, 16));
+        assert!(valid_prefix(1, 1));
+        assert!(valid_prefix(16, 16));
+    }
+
+    #[test]
+    fn draft_metadata() {
+        let json = br#"{"num_hidden_layers":5,"hidden_size":4096,
+            "num_attention_heads":32,"num_key_value_heads":8,
+            "head_dim":128,"intermediate_size":12288,"rms_norm_eps":1e-6,
+            "rope_theta":1000000,"mask_token_id":151654,
+            "target_layer_ids":[1,9,17,25,33],"block_size":16,
+            "tensors":{"norm":{"offset":512,"nbytes":16384}}}"#;
+        let mut bytes = b"GLIM4D02".to_vec();
+        bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(json);
+        bytes.resize(512+16384, 0);
+        let pkg = Package { bytes: &bytes };
+        let meta = pkg.metadata().unwrap();
+        assert!(meta.shape.valid());
+        assert_eq!(meta.shape.layers, 5);
+        assert_eq!(meta.shape.eps, 1e-6);
+        assert_eq!(meta.taps, vec![1, 9, 17, 25, 33]);
+        assert_eq!(meta.mask, 151654);
+        assert_eq!(meta.block, 16);
+        let tensors = pkg.parse(b"GLIM4D02").unwrap();
+        assert!(pkg.placeholder(&tensors));
+        bytes[512+16383] = 1;
+        assert!(!(Package { bytes: &bytes }).placeholder(&tensors));
+    }
+
+    fn accepts(json: &[u8]) -> bool {
+        let mut bytes = b"GLIM4002".to_vec();
+        bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(json);
+        bytes.resize(512, 0);
+        let pkg = Package { bytes: &bytes };
+        pkg.parse(b"GLIM4002").is_ok() && pkg.parse(b"GLIM4D02").is_err()
+    }
+
+    #[test]
+    fn toc_and_bounds() {
+        assert!(accepts(br#"{"tensors":{"a":{"offset":496,"nbytes":16}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":496,"nbytes":17}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":16,"nbytes":1}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":257,"nbytes":16}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":256,"nbytes":32},"b":{"offset":272,"nbytes":16}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":256,"nbytes":1},"a":{"offset":272,"nbytes":2}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":256,"offset":272,"nbytes":1}}}"#));
+        assert!(!accepts(br#"{"tensors":{"a":{"offset":256,"nbytes":18446744073709551616}}}"#));
+    }
+}

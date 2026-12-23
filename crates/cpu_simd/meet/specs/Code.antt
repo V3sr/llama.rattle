@@ -1,0 +1,50 @@
+-- `meet` in AVX2: one token at a time.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, above_or_equal, add, at, cmp, imm, indexed, jcc, jmp, label, mov, rax, rcx, rdi,
+    rdx, ret, rsi, size16, size32, size8, vaddress, vmovd, vpadd, vpbroadcast, vpmaddubsw,
+    vpmaddwd, vpminu, vpmovzx, vreg, vstore, vzeroupper
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub turn : ℕ
+turn = 0
+
+abbrev pub finish : ℕ
+finish = 1
+
+abbrev pub weights : ℕ → Instruction
+weights k = vpminu size8 k 15 (vaddress (at rdi (32 * k)))
+
+-- Adds the products of the token's four activations at `k`.
+abbrev pub more : (to k : ℕ) → List Instruction
+more to k = [ vpbroadcast size32 9 (vaddress (indexed rsi rax size32 (4 * k))),
+    vpmaddubsw 9 9 (vreg k), vpadd size16 to to (vreg 9) ]
+
+abbrev pub four : (to k : ℕ) → List Instruction
+four to k =
+    vpbroadcast size32 9 (vaddress (indexed rsi rax size32 (4 * k)))
+    ∷ vpmaddubsw to 9 (vreg k)
+    ∷ more to (k + 1) ++ more to (k + 2) ++ more to (k + 3)
+
+-- `w` is in rdi, `x` in rsi, `s` in rdx and `out` in rcx. rax is the index in `out`.
+abbrev pub code : List Instruction
+code =
+    mov rax (imm 0x0f0f_0f0f)
+    ∷ vmovd 15 rax
+    ∷ vpbroadcast size32 15 (vreg 15)
+    ∷ [ weights 0, weights 1, weights 2, weights 3, weights 4, weights 5, weights 6, weights 7 ]
+    ++ vpmovzx size8 8 (vaddress (at rdx 0))
+    ∷ mov rax (imm 0)
+    ∷ label turn
+    ∷ cmp rax (imm 128)
+    ∷ jcc above_or_equal finish
+    ∷ four 10 0 ++ four 11 4
+    ++ [ vpmaddwd 10 10 (vreg 8), vpmaddwd 11 11 (vreg 8), vpadd size32 10 10 (vreg 11),
+        vpadd size32 10 10 (vaddress (indexed rcx rax size32 0)),
+        vstore (indexed rcx rax size32 0) 10, add rax (imm 8), jmp turn, label finish, vzeroupper,
+        ret ]
+
+abbrev pub body : Body
+body = record { code = code; Claims = Unit }
