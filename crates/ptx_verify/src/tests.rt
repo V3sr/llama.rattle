@@ -6,7 +6,8 @@
 use crate::BufCap;
 use crate::analyzer::{IndexPattern, KernelCert, verify_kernel_static};
 use crate::certs::{
-    INLINE_SMOKE_CERTS, LaunchSpec, verify_launch_residual, verify_module_with_certs,
+    INLINE_SMOKE_CERTS, LaunchSpec, PRODUCTION_CERTS, find_production_cert, verify_launch_residual,
+    verify_module_with_certs,
 };
 use crate::kernel_check::{
     MODE_RO, MODE_RW, TAINT_UNIFORM, TAINT_VARYING, TAINT_WARP,
@@ -151,6 +152,36 @@ fn test_antt_total_checkers_positive() {
         BufCap { base: 0x20000, len: 4096, mode: MODE_RW },
     ];
     assert!(check_launch_non_aliasing(&caps));
+}
+
+#[test]
+fn test_production_cert_count_is_81() {
+    assert_eq!(PRODUCTION_CERTS.len(), 81);
+    let dense = [
+        ("dense_store", "RRRRWWWSSSSSRRRR"),
+        ("dense_attention", "RRRRSSSSSSSSW"),
+        ("dense_activation", "RWSS"),
+        ("dense_scale", "WS"),
+        ("dense_product", "RRRWSSRW"),
+        ("dense_residual", "WRRRSSW"),
+    ];
+    for (name, modes) in dense {
+        let cert = find_production_cert("sm86_dense_gqa.ptx", name)
+            .unwrap_or_else(|| panic!("missing production certificate for {name}"));
+        assert_eq!(cert.param_modes, modes);
+        assert!(!cert.allows_atomic_add_f32);
+        assert_eq!(cert.cp_stage_bytes, 0);
+    }
+    let residual = find_production_cert("sm86_dense_gqa.ptx", "dense_residual").unwrap();
+    assert_eq!(residual.min_smem_bytes, 32);
+}
+
+#[test]
+fn test_production_ptx_version() {
+    let header = b".version 8.4\n.target sm_80\n.address_size 64\n";
+    assert!(parse_ptx_module(header).is_ok());
+    let newer = b".version 8.5\n.target sm_80\n.address_size 64\n";
+    assert!(matches!(parse_ptx_module(newer), Err(VerifyError::BadHeader(_))));
 }
 
 #[test]

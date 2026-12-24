@@ -225,12 +225,12 @@ fn tekken_boundaries_and_roundtrip() {
     let v = vocab::Vocab::new(parts,0,Some(1),2).unwrap();
     // Merge by rank within a word. Space attaches to the following word,
     // digit triples align from the right and IDs supplied by the user stay literal.
-    let ids = v.encode("abc c12345").unwrap();
+    let ids = v.encode("abc c12345",256).unwrap();
     assert_eq!(ids, vec![1,258,259,261,263]);
     assert_eq!(v.decode(&ids[1..]).unwrap(), "abc c12345");
     assert!(v.decode(&[999]).is_err());
-    assert!(v.encode(&"x".repeat(257)).is_err());
-    assert_eq!(v.decode(&v.encode("abc\n\u{00e9}").unwrap()[1..]).unwrap(), "abc\n\u{00e9}");
+    assert!(v.encode(&"x".repeat(257),256).is_err());
+    assert_eq!(v.decode(&v.encode("abc\n\u{00e9}",256).unwrap()[1..]).unwrap(), "abc\n\u{00e9}");
 }
 
 #[test]
@@ -303,4 +303,68 @@ fn grouped_pins_hits_through_down_and_fences_eviction() {
         Wait(Compute,Ready,0), Wait(Compute,Ready,1), Grouped(0,2),
         Record(Compute,Consumed,0), Record(Compute,Consumed,1),
     ]);
+}
+
+// The old cap was 256 everywhere: in the tokenizer, the request check, the
+// scheduler's capacity and the KV size. A long request has to get past all four.
+#[test]
+fn chonk_context_goes_past_256_positions() {
+    let parts: Vec<Vec<u8>> = (0..=255).map(|i| vec![i as u8]).collect();
+    let v = vocab::Vocab::new(parts,0,Some(1),2).unwrap();
+    let limit = context::resolve(2,4096).unwrap();
+    let text = "x ".repeat(1500);
+    let ids = v.encode(&text,limit).unwrap();
+    assert_eq!(ids.len(),3001);
+    assert_eq!(v.decode(&ids[1..]).unwrap(),text);
+    assert!(v.encode(&text,3000).is_err());
+    let capacity = context::positions(limit,ids.len(),1096).unwrap();
+    assert_eq!(capacity,4096);
+    assert!(context::positions(limit,ids.len(),1097).is_err());
+
+    let mut s = Scheduler::new(2,capacity).unwrap();
+    let long = s.admit(0).unwrap();
+    for p in 0..capacity {
+        // The other slot is recycled every 300 positions and keeps its own count.
+        if p%300 == 0 { s.admit(0).unwrap(); }
+        let batch = s.batch();
+        assert_eq!((batch[0].position,batch[0].kv_row),(p,p));
+        assert_eq!((batch[1].position,batch[1].kv_row),(p%300,capacity+p%300));
+        assert_eq!(batch[0].position as u16 as usize,p);
+        for &step in &batch { assert!(s.commit(step)); }
+        if p%300 == 299 { assert!(s.release(batch[1].ticket)); }
+    }
+    assert!(s.batch().iter().all(|step| step.ticket != long));
+}
+
+#[test]
+fn context_limits() {
+    assert_eq!(context::resolve(8,0),Ok(context::EXACT));
+    assert_eq!(context::resolve(1,256),Ok(256));
+    for np in 1..=8 {
+        let most = context::most(np);
+        // The kernel's largest index has to fit an int, and a position a u16.
+        assert!(np*16*most*512 <= i32::MAX as usize && most-1 <= u16::MAX as usize);
+        assert!(most >= 32767);
+        assert_eq!(context::resolve(np,most),Ok(most));
+        assert!(context::resolve(np,most+1).is_err());
+    }
+    assert!(context::positions(256,0,1).is_err());
+    assert!(context::positions(256,1,0).is_err());
+    assert_eq!(context::positions(256,256,1),Ok(256));
+    assert!(context::positions(usize::MAX-1,2,usize::MAX).is_err());
+    assert_eq!(context::kv_bytes(1,4096,1),Some(128<<20));
+    assert_eq!(context::kv_bytes(8,usize::MAX,2),None);
+}
+
+#[test]
+fn weights_of_a_softmax_over_all_experts() {
+    use routing::full_softmax;
+    let l = [0.0f32,2f32.ln(),5f32.ln(),0.0, 0.0,0.0,0.0,0.0];
+    let w = full_softmax(&l,&[2,1,0,3],2,1.0).unwrap();
+    for (a,b) in w.iter().zip([5.0/9.0,2.0/9.0,0.25,0.25]) { assert!((a-b).abs() < 1e-6); }
+    assert!((full_softmax(&l,&[2,1,0,3],2,3.0).unwrap()[3]-0.75).abs() < 1e-6);
+    assert!(full_softmax(&l,&[2,1,4,3],2,1.0).is_none());
+    assert!(full_softmax(&l,&[2,-1,0,3],2,1.0).is_none());
+    assert!(full_softmax(&l,&[2,1,0],2,1.0).is_none());
+    assert!(full_softmax(&[f32::NAN,1.0],&[1],1,1.0).is_none());
 }

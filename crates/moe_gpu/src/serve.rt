@@ -1,0 +1,246 @@
+//! One sequence at a time for `cli_core`'s HTTP server.
+use crate::{Backend,Result,run};
+use crate::index::Model;
+use cli_core::engine::{self,Engine,Steps,Timing};
+use cli_core::sampler::Sampling;
+use moe_gpu::{context,dma::Pipeline};
+
+/// One step of a loaded model. Position 0 clears its recurrent state.
+trait Forward {
+    fn forward(&mut self, id: usize, position: u16) -> Result<usize>;
+    fn finish(&mut self) -> Result<()>;
+}
+
+struct Gpu {
+    graph: run::Graph,
+    pipe: Pipeline<Backend>,
+}
+
+impl Forward for Gpu {
+    fn forward(&mut self, id: usize, position: u16) -> Result<usize> {
+        let (ids,_) = self.graph.forward(&mut self.pipe,&[id],&[position])?;
+        ids.first().copied().ok_or_else(|| String::from("the graph gave no token"))
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.pipe.finish().map_err(|e| format!("finish: {e:?}"))
+    }
+}
+
+/// Greedy generation of one text at a time. Sampling and grammars need every
+/// score, and those stay on the GPU.
+pub struct MoeEngine {
+    model: Box<dyn Forward>,
+    vocab: usize,
+    context: usize,
+}
+
+impl MoeEngine {
+    /// Loads the model on device 0, with KV for `ctx` positions. Zero is
+    /// `moe_gpu::context::EXACT`, and a zero cache budget fits the free VRAM.
+    /// The host limit is that of `run_moe_generate_with_options`.
+    pub fn open(path: &str, ctx: usize, cache_mib: usize, host_limit: Option<usize>) -> std::result::Result<Self,String> {
+        if cache_mib > 65536 { return Err("expected a cache limit of at most 65536 MiB".into()); }
+        let context = context::resolve(1,ctx)?;
+        let m = Model::open(path,None,false)?;
+        if !m.mx() {
+            return Err(format!("`{}` models have no GPU text generation yet, so they can't be served",m.geometry.arch));
+        }
+        m.trunk()?;
+        let vocab = m.geometry.vocab;
+        if context > context::EXACT {
+            eprintln!("note: past {} positions the model picks which ones to attend to. This engine attends to all, so its answers can differ from the reference",context::EXACT);
+        }
+        let (graph,pipe,_,_) = run::prepare(m,1,context,true,cache_mib,host_limit)?;
+        Ok(Self { model:Box::new(Gpu { graph,pipe }),vocab,context })
+    }
+
+    pub fn vocab(&self) -> usize { self.vocab }
+}
+
+impl Steps for MoeEngine {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<usize> {
+        let mut next = Err(String::from("an empty prompt"));
+        for (i,&id) in tokens.iter().enumerate() {
+            next = Ok(self.next(id as usize,i,false)?);
+        }
+        next
+    }
+
+    fn next(&mut self, token: usize, position: usize, _: bool) -> Result<usize> {
+        let position = u16::try_from(position).map_err(|_| "position out of range")?;
+        self.model.forward(token,position)
+    }
+
+    /// Never asked for, since there is no chooser.
+    fn logits(&self) -> &[f32] { &[] }
+}
+
+impl Engine for MoeEngine {
+    fn backend(&self) -> &str { "cuda-moe" }
+    fn max_context(&self) -> usize { self.context }
+    fn is_speculative(&self) -> bool { false }
+
+    fn generate(&mut self, prompt: &[u32], limit: usize, on_token: &mut dyn FnMut(u32) -> bool) -> Result<Timing> {
+        engine::check(prompt,limit,&Sampling::default(),self.vocab,self.context)?;
+        engine::generate(self,prompt,limit,None,on_token)
+    }
+}
+
+impl Drop for MoeEngine {
+    fn drop(&mut self) {
+        if let Err(error) = self.model.finish() { eprintln!("closing: {error}"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli_core::gguf::Gguf;
+    use cli_core::tokenizer::Tokenizer;
+    use moe_gpu::vocab::Vocab;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct Log { steps: Vec<(usize,u16)>, finished: usize, fails: bool }
+
+    /// Its likeliest token is always the last one plus one.
+    struct Counter(Rc<RefCell<Log>>);
+
+    impl Forward for Counter {
+        fn forward(&mut self, id: usize, position: u16) -> Result<usize> {
+            let mut log = self.0.borrow_mut();
+            log.steps.push((id,position));
+            if log.fails { Err("no device".into()) } else { Ok(id+1) }
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            self.0.borrow_mut().finished += 1;
+            Ok(())
+        }
+    }
+
+    fn counter() -> (MoeEngine,Rc<RefCell<Log>>) {
+        let log = Rc::new(RefCell::new(Log::default()));
+        (MoeEngine { model:Box::new(Counter(log.clone())),vocab:100,context:8 },log)
+    }
+
+    // Catches a request that goes on from the recurrent state of the one before.
+    #[test]
+    fn each_request_starts_at_position_zero() {
+        let (mut engine,log) = counter();
+        for _ in 0..2 {
+            let mut said = Vec::new();
+            let timing = engine.generate(&[5,7],3,&mut |id| { said.push(id); true }).unwrap();
+            assert_eq!(said,vec![8,9,10]);
+            assert_eq!((timing.prompt_tokens,timing.generated),(2,3));
+            // The last token is never fed back.
+            assert_eq!(std::mem::take(&mut log.borrow_mut().steps),vec![(5,0),(7,1),(8,2),(9,3)]);
+        }
+        assert_eq!((engine.backend(),engine.max_context(),engine.vocab()),("cuda-moe",8,100));
+    }
+
+    #[test]
+    fn stops_when_the_server_does() {
+        let (mut engine,log) = counter();
+        let timing = engine.generate(&[5],7,&mut |id| id != 7).unwrap();
+        assert_eq!(timing.generated,2);
+        assert_eq!(log.borrow().steps,vec![(5,0),(6,1)]);
+        log.borrow_mut().fails = true;
+        assert_eq!(engine.generate(&[5],1,&mut |_| true).err(),Some(String::from("no device")));
+        assert_eq!(log.borrow().finished,0);
+        drop(engine);
+        assert_eq!(log.borrow().finished,1);
+    }
+
+    #[test]
+    fn refuses_before_the_first_step() {
+        let (mut engine,log) = counter();
+        assert!(!engine.can_sample() && !engine.can_constrain() && !engine.can_interleave() && !engine.is_speculative());
+        let on = &mut |_: u32| true;
+        for (prompt,limit) in [(&[][..],1),(&[1][..],0),(&[1][..],8),(&[100][..],1)] {
+            assert!(engine.generate(prompt,limit,on).is_err(),"{prompt:?} {limit}");
+        }
+        let hot = Sampling { temperature:1.0,..Sampling::default() };
+        assert!(engine.generate_sampled(&[1],1,&hot,on).err().unwrap().contains("temperature"));
+        assert!(log.borrow().steps.is_empty());
+        engine.generate_sampled(&[1],7,&Sampling::default(),on).unwrap();
+        assert_eq!(log.borrow().steps.len(),7);
+    }
+
+    fn text(out: &mut Vec<u8>, it: &str) {
+        out.extend_from_slice(&(it.len() as u64).to_le_bytes());
+        out.extend_from_slice(it.as_bytes());
+    }
+
+    /// A header with nothing but a vocabulary, whose merges are all the ways to
+    /// make a piece out of two others, in the order of the pieces.
+    fn both(pieces: &[&str]) -> (Vocab,Tokenizer) {
+        let printed = |b: u8| matches!(b,0x21..=0x7e|0xa1..=0xac|0xae..=0xff);
+        let shown = |bytes: &[u8]| -> String {
+            bytes.iter().map(|&b| {
+                let hidden = (0..b).filter(|&it| !printed(it)).count() as u32;
+                char::from_u32(if printed(b) { b as u32 } else { 256+hidden }).unwrap()
+            }).collect()
+        };
+        let mut all: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        all.extend(pieces.iter().map(|it| it.as_bytes().to_vec()));
+        let mut merges = Vec::new();
+        for piece in &all[256..] {
+            for cut in 1..piece.len() {
+                let (a,b) = piece.split_at(cut);
+                if all.iter().any(|it| it == a) && all.iter().any(|it| it == b) {
+                    merges.push(format!("{} {}",shown(a),shown(b)));
+                }
+            }
+        }
+        let mut file = b"GGUF".to_vec();
+        file.extend_from_slice(&3u32.to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes());
+        file.extend_from_slice(&6u64.to_le_bytes());
+        for (key,value) in [("model","gpt2"),("pre","tekken-num3")] {
+            text(&mut file,&format!("tokenizer.ggml.{key}"));
+            file.extend_from_slice(&8u32.to_le_bytes());
+            text(&mut file,value);
+        }
+        for (key,id) in [("bos",1u32),("eos",2)] {
+            text(&mut file,&format!("tokenizer.ggml.{key}_token_id"));
+            file.extend_from_slice(&4u32.to_le_bytes());
+            file.extend_from_slice(&id.to_le_bytes());
+        }
+        let tokens: Vec<String> = all.iter().map(|it| shown(it)).collect();
+        for (key,list) in [("tokens",&tokens),("merges",&merges)] {
+            text(&mut file,&format!("tokenizer.ggml.{key}"));
+            file.extend_from_slice(&9u32.to_le_bytes());
+            file.extend_from_slice(&8u32.to_le_bytes());
+            file.extend_from_slice(&(list.len() as u64).to_le_bytes());
+            for it in list { text(&mut file,it); }
+        }
+        file.resize(file.len().next_multiple_of(32),0);
+        let gguf = Gguf::parse(&file).unwrap();
+        (Vocab::new(all,0,Some(1),2).unwrap(),Tokenizer::from_gguf(&file,&gguf).unwrap())
+    }
+
+    // Catches a word rule or a merge order that differs between `run` and `serve`.
+    #[test]
+    fn the_server_encodes_as_run_does() {
+        let (vocab,tokenizer) = both(&["ab","bc","abc"," a","12","123","\n\n","  ","//","bA"," /","a1","1a","\u{e9}"]);
+        let same = |it: &str| {
+            let ids: Vec<usize> = tokenizer.encode(it,true,false).unwrap().iter().map(|&id| id as usize).collect();
+            assert_eq!(ids,vocab.encode(it,64).unwrap(),"{it:?}");
+            let bare: Vec<u32> = ids[1..].iter().map(|&id| id as u32).collect();
+            assert_eq!(String::from_utf8_lossy(&tokenizer.decode(&bare)),vocab.decode(&ids).unwrap());
+        };
+        // Every text of up to five of these characters.
+        let letters = ['a','b','A','1',' ','\n','/','\u{e9}'];
+        let mut texts = vec![String::new()];
+        for _ in 0..5 {
+            texts = texts.iter().flat_map(|it| letters.iter().map(move |&c| format!("{it}{c}"))).collect();
+            for it in &texts { same(it); }
+        }
+        for it in ["HTTPServer v1234567, isn't\tit?\r\n\r\n  x","\u{4e16}\u{754c}\u{ff11}\u{ff12}\u{ff13}\u{ff14}","a\u{301}\u{2167}\u{24b6}!\u{a0}\u{a0}b"] {
+            same(it);
+        }
+    }
+}

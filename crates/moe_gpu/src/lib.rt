@@ -6,7 +6,9 @@ mod index;
 mod directory;
 mod run;
 mod generate;
+mod serve;
 pub use run::execute;
+pub use serve::MoeEngine;
 
 /// Text uses the embedded tokenizer. Explicit comma-separated IDs bypass BOS.
 /// A zero cache budget fits the cache to free VRAM after allocating the trunk.
@@ -16,6 +18,8 @@ pub struct MoeCliConfig<'a> {
     pub tokens: Option<&'a str>,
     pub n: usize,
     pub np: usize,
+    /// The most positions of one sequence. Zero is `moe_gpu::context::EXACT`.
+    pub ctx: usize,
     pub cache_mib: usize,
     pub receipt: Option<&'a str>,
 }
@@ -297,7 +301,7 @@ impl Backend {
             self.timers.push((self.c.event(true)?,self.c.event(true)?));
         }
         // A bounded staging ring also works when the checkpoint exceeds RAM.
-        let count = (2*self.np*self.model.k).min((64<<20)/self.model.width());
+        let count = (2*self.np*self.model.k).min(((64<<20)/self.model.width()).max(1));
         let size = count * self.model.width();
         if size == 0 { return Err("no staging space".into()); }
         check(unsafe { cuMemHostAlloc(&mut self.c.pinned,size,0) })?;
@@ -424,7 +428,7 @@ impl Backend {
         let mut data = Vec::with_capacity(ids.len()*self.model.hidden*4);
         for &id in ids {
             if !self.embeddings.contains_key(&id) {
-                // Bound long continuous queues to one full 8 x 256 context.
+                // Bound the rows kept for long queues and contexts.
                 if self.embeddings.len() >= 2048 { self.embeddings.clear(); }
                 self.embeddings.insert(id,self.model.embeddings(&[id])?);
             }

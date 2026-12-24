@@ -1,0 +1,41 @@
+{
+  "schema": "llama-rattle-v020-parity/1",
+  "commit": "e97f63e7294f11c112ddd3890a04c2a55b97f917",
+  "recorded_at": "2026-12-24T18:08:43Z",
+  "gpu_muse30b_128": {
+    "code_p19": {
+      "tokens": 128,
+      "ar_vs_linear": "128/128",
+      "ar_vs_pastree075": "128/128",
+      "step_many_exact": true
+    },
+    "chat_code": {
+      "tokens": 128,
+      "ar_vs_linear": "128/128",
+      "ar_vs_pastree075": "128/128",
+      "step_many_exact": true
+    },
+    "prose": {
+      "tokens": 128,
+      "ar_vs_linear": "128/128",
+      "ar_vs_pastree075": "128/128",
+      "step_many_exact": true
+    }
+  },
+  "cpu_64": {
+    "Qwen3-0.6B-Q8_0": {
+      "tokens": 64,
+      "avx2_vs_avx512": "64/64",
+      "stdout_exact": true
+    },
+    "Qwen3-1.7B-Q4_K_M": {
+      "tokens": 64,
+      "avx2_vs_avx512": "64/64",
+      "stdout_exact": true
+    }
+  },
+  "cpu_binaries": {
+    "cpu_avx2_sha256": "e9e4b2c08d35c8963ece12414e08e340efb142ff4e0df74f6a5a9b5754cfee59",
+    "cpu_avx512_sha256": "2ed4ec56b2fd4c3d461024f86a28e64bddac0263291c54b7c09c258659ebcae4"
+  }
+}

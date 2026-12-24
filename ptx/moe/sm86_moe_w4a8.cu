@@ -191,8 +191,14 @@ __device__ __forceinline__ void project(const W4* page, const A8* x, float* out,
         W4 down = page[2 * matrix + size_t(r) * (f / 32) + tile];
         #pragma unroll
         for (int t = 0; t < N; ++t)
-            if (route[t] >= 0)
-                atomicAdd(out + size_t(route[t]) * h + r, dot32(down, packed[t]));
+            if (route[t] >= 0) {
+                // Keep the certified atom opcode. CUDA 12 lowers an unused
+                // atomicAdd result to red.global, outside the checked subset.
+                float previous;
+                float* dst = out + size_t(route[t]) * h + r;
+                asm volatile("atom.global.add.f32 %0, [%1], %2;"
+                             : "=f"(previous) : "l"(dst), "f"(dot32(down, packed[t])) : "memory");
+            }
     }
 }
 
@@ -263,8 +269,8 @@ __device__ __forceinline__ void mxfp4_dot(
 // Grouped pages contain up then down. The up projection applies squared
 // soft-clamped ReLU. The down projection reads the second matrix.
 // Decode in registers on every architecture, including those without FP4 MMA.
-// Keep the accounting path within the same register budget as the dot product.
-extern "C" __global__ void __maxnreg__(36) moe_expert_mxfp4_gemv(
+// CUDA 12.4 needs more than 40 registers for spill-free route accounting.
+extern "C" __global__ void __maxnreg__(48) moe_expert_mxfp4_gemv(
     const unsigned char* const* slot_ptrs, const int* ids, const float* x,
     float* out, int rows, int cols, int k, int experts, int count,
     const int* routes, int down, int probe) {

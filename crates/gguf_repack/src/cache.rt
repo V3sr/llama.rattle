@@ -138,6 +138,9 @@ fn batches(plan: &Plan) -> Vec<Batch> {
     let mut out = Vec::new();
     for (fill, it) in plan.fills.iter().enumerate() {
         match it {
+            Fill::Frequencies { rope, .. } => out.push(Batch {
+                fill, part: 0, first: 0, count: rope.rotated_dims/2, row: 0,
+            }),
             Fill::Matrix { parts, .. } => {
                 let mut start = 0;
                 for (part, rows) in parts.iter().enumerate() {
@@ -202,6 +205,21 @@ impl<'a> Packer<'a> {
     fn pack(&mut self, batch: &Batch) -> Result<(), String> {
         let plan = self.plan;
         match &plan.fills[batch.fill] {
+            Fill::Frequencies { blob, rope, factors } => {
+                let values = if let Some(source) = factors {
+                    self.read(source.offset, source.kind.bytes(batch.count))?;
+                    self.numbers.resize(batch.count, 0.0);
+                    dequantize(source.kind, &self.input, &mut self.numbers);
+                    rope.inverse_frequencies_with(&self.numbers)
+                } else { rope.inverse_frequencies() }.ok_or("invalid RoPE factors")?;
+                self.tiles.clear();
+                for value in values {
+                    if !value.is_finite() || value <= 0.0 { return Err(String::from("invalid RoPE frequency")); }
+                    self.tiles.extend_from_slice(&value.to_le_bytes());
+                }
+                self.tiles.extend_from_slice(&(rope.magnitude as f32).to_le_bytes());
+                write_at(&mut self.target, self.target_path, plan.blobs[*blob].offset, &self.tiles)
+            }
             Fill::Matrix { packed, so, width, is_tiled, parts } => {
                 self.pack_rows(batch, &parts[batch.part], *width, *is_tiled)?;
                 let start = batch.row * (*width / GROUP);
@@ -223,6 +241,17 @@ impl<'a> Packer<'a> {
                         self.moved.extend_from_slice(&self.numbers[heads.stored(place) * run..][..run]);
                     }
                     std::mem::swap(&mut self.numbers, &mut self.moved);
+                }
+                if let Order::SplitPairs(dim) = source.order {
+                    self.moved.clear();
+                    for place in 0..batch.count {
+                        let from = place/dim*dim + place%(dim/2)*2 + place%dim/(dim/2);
+                        self.moved.push(self.numbers[from]);
+                    }
+                    std::mem::swap(&mut self.numbers, &mut self.moved);
+                }
+                if *change == Change::AddOne {
+                    for number in &mut self.numbers { *number += 1.0; }
                 }
                 if *change == Change::LogOfNegated {
                     for number in &mut self.numbers {
@@ -282,6 +311,7 @@ impl<'a> Packer<'a> {
         for row in 0..batch.count {
             let from = match rows.order {
                 Order::AsStored | Order::Grouped(_) | Order::GroupedColumns(_) => row,
+                Order::SplitPairs(dim) => row / dim * dim + row % (dim/2) * 2 + row % dim / (dim/2),
                 Order::Rotary => row / HEAD_ROWS * HEAD_ROWS + rotary_row(row % HEAD_ROWS),
             };
             let source = &self.input[from * row_bytes..][..row_bytes];
@@ -420,7 +450,7 @@ pub fn load_or_repack_cached(model: &Model, threads: usize) -> Result<Container,
     load_or_repack_in(&folder, model, threads)
 }
 
-pub(crate) fn load_or_repack_in(folder: &str, model: &Model, threads: usize) -> Result<Container, String> {
+pub fn load_or_repack_in(folder: &str, model: &Model, threads: usize) -> Result<Container, String> {
     Container::open(&find_or_repack(folder, model, threads)?)
 }
 

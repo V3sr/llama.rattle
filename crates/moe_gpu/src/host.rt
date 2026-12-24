@@ -4,8 +4,10 @@
 
 pub mod budget;
 pub mod cache;
+pub mod context;
 pub mod dma;
 pub mod engine;
+pub mod routing;
 pub mod scheduler;
 pub mod vocab;
 pub use budget::{batch_slot_valid, moe_cache_fit_slots, slot_page_offset};

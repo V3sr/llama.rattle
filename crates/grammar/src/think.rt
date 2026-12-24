@@ -231,3 +231,253 @@ impl ThinkStream {
         }
     }
 }
+
+// ---- Muse Glimmer channel stream
+
+const MUSE_START: &str = "<|start|>";
+const MUSE_MESSAGE: &str = "<|message|>";
+const MUSE_EOM: &str = "<|eom|>";
+const MUSE_EOT: &str = "<|eot|>";
+
+#[derive(Clone, Copy, PartialEq)]
+enum MuseState {
+    /// Reading a channel header such as ` to=self` or `assistant to=user` until `<|message|>`.
+    Header,
+    Reasoning,
+    Content,
+}
+
+/// Splits Muse Glimmer's channel-tagged output (`to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`)
+/// into `reasoning_content` (`self`) and `content` (`user` / other channels), stripping all channel headers and marks.
+pub struct MuseStream {
+    state: MuseState,
+    held: String,
+    header: String,
+    skips_blanks: bool,
+    has_reasoning: bool,
+    has_content: bool,
+}
+
+fn find_earliest<'a>(text: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for &tag in tags {
+        if let Some(at) = text.find(tag) {
+            if best.is_none_or(|(b, _)| at < b) {
+                best = Some((at, tag));
+            }
+        }
+    }
+    best
+}
+
+fn longest_partial(text: &str, tags: &[&str]) -> usize {
+    tags.iter().map(|tag| partial_tag(text, tag)).max().unwrap_or(0)
+}
+
+fn is_self_channel(header: &str) -> bool {
+    let trimmed = header.trim();
+    let recipient = trimmed.rsplit_once("to=").map_or(trimmed, |(_, rest)| rest.trim());
+    recipient == "self"
+}
+
+fn could_be_header(text: &str) -> bool {
+    let mut t = text.trim_start();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix(MUSE_START) {
+        t = rest.trim_start();
+        if t.is_empty() {
+            return true;
+        }
+    } else if MUSE_START.starts_with(t) {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("assistant") {
+        t = rest.trim_start();
+        if t.is_empty() {
+            return true;
+        }
+    } else if "assistant".starts_with(t) {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("to=") {
+        if rest.len() > 80 {
+            return false;
+        }
+        let (name, tail) = match rest.find('<') {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, ""),
+        };
+        let valid_name =
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'));
+        let valid_tail = tail.is_empty()
+            || MUSE_MESSAGE.starts_with(tail)
+            || MUSE_START.starts_with(tail)
+            || MUSE_EOM.starts_with(tail)
+            || MUSE_EOT.starts_with(tail);
+        return valid_name && valid_tail;
+    }
+    "to=".starts_with(t)
+        || MUSE_MESSAGE.starts_with(t)
+        || MUSE_EOM.starts_with(t)
+        || MUSE_EOT.starts_with(t)
+}
+
+impl MuseStream {
+    pub fn new() -> MuseStream {
+        MuseStream {
+            state: MuseState::Header,
+            held: String::new(),
+            header: String::new(),
+            skips_blanks: true,
+            has_reasoning: false,
+            has_content: false,
+        }
+    }
+
+    /// Starts directly in the user-visible content channel (e.g. when the prompt already ends with ` to=user<|message|>`).
+    pub fn new_content() -> MuseStream {
+        MuseStream {
+            state: MuseState::Content,
+            held: String::new(),
+            header: String::new(),
+            skips_blanks: false,
+            has_reasoning: false,
+            has_content: false,
+        }
+    }
+
+    pub fn has_reasoning(&self) -> bool {
+        self.has_reasoning
+    }
+
+    pub fn has_content(&self) -> bool {
+        self.has_content
+    }
+
+    /// Adds decoded text (with `<|start|>`, `<|message|>`, `<|eom|>` preserved) and returns what is certain now.
+    pub fn push(&mut self, text: &str) -> ThinkDelta {
+        self.held.push_str(text);
+        let mut delta = ThinkDelta::default();
+        while self.advance(&mut delta) {}
+        delta
+    }
+
+    /// Ends the stream and flushes any held body text. An incomplete channel header is discarded.
+    pub fn finish(&mut self) -> ThinkDelta {
+        let mut delta = ThinkDelta::default();
+        let held = std::mem::take(&mut self.held);
+        self.header.clear();
+        match self.state {
+            MuseState::Header => {}
+            MuseState::Reasoning => self.reason(held.trim_end(), &mut delta),
+            MuseState::Content => self.emit_content(&held, &mut delta),
+        }
+        delta
+    }
+
+    fn reason(&mut self, text: &str, delta: &mut ThinkDelta) {
+        let text = if self.skips_blanks { text.trim_start() } else { text };
+        if text.is_empty() {
+            return;
+        }
+        if self.skips_blanks && self.has_reasoning {
+            delta.reasoning_content.push('\n');
+        }
+        self.skips_blanks = false;
+        self.has_reasoning = true;
+        delta.reasoning_content.push_str(text);
+    }
+
+    fn emit_content(&mut self, text: &str, delta: &mut ThinkDelta) {
+        if text.is_empty() {
+            return;
+        }
+        self.has_content = true;
+        delta.content.push_str(text);
+    }
+
+    fn advance(&mut self, delta: &mut ThinkDelta) -> bool {
+        const HEADER_TAGS: [&str; 4] = [MUSE_MESSAGE, MUSE_START, MUSE_EOM, MUSE_EOT];
+        const BODY_TAGS: [&str; 3] = [MUSE_EOM, MUSE_START, MUSE_EOT];
+        match self.state {
+            MuseState::Header => {
+                if let Some((at, tag)) = find_earliest(&self.held, &HEADER_TAGS) {
+                    if tag == MUSE_MESSAGE {
+                        self.header.push_str(&self.held[..at]);
+                        let next = if is_self_channel(&self.header) { MuseState::Reasoning } else { MuseState::Content };
+                        self.header.clear();
+                        self.held.drain(..at + tag.len());
+                        self.state = next;
+                        self.skips_blanks = true;
+                        return true;
+                    }
+                    if at > 0 {
+                        let candidate = format!("{}{}", self.header, &self.held[..at]);
+                        if !could_be_header(&candidate) {
+                            let prefix = std::mem::take(&mut self.header);
+                            self.emit_content(&prefix, delta);
+                            self.state = MuseState::Content;
+                            self.skips_blanks = false;
+                            return true;
+                        }
+                    }
+                    self.header.clear();
+                    self.held.drain(..at + tag.len());
+                    return true;
+                }
+                let candidate = format!("{}{}", self.header, self.held);
+                if !could_be_header(&candidate) {
+                    let prefix = std::mem::take(&mut self.header);
+                    self.emit_content(&prefix, delta);
+                    self.state = MuseState::Content;
+                    self.skips_blanks = false;
+                    return true;
+                }
+                let waiting = longest_partial(&self.held, &HEADER_TAGS);
+                let known = self.held.len() - waiting;
+                if known > 0 {
+                    self.header.push_str(&self.held[..known]);
+                    self.held.drain(..known);
+                }
+                false
+            }
+            MuseState::Reasoning => {
+                if let Some((at, tag)) = find_earliest(&self.held, &BODY_TAGS) {
+                    let text = String::from(self.held[..at].trim_end());
+                    self.reason(&text, delta);
+                    self.held.drain(..at + tag.len());
+                    self.header.clear();
+                    self.state = MuseState::Header;
+                    self.skips_blanks = true;
+                    return true;
+                }
+                let known = self.held.len() - longest_partial(&self.held, &BODY_TAGS);
+                let known = self.held[..known].trim_end().len();
+                if known > 0 {
+                    let text: String = self.held.drain(..known).collect();
+                    self.reason(&text, delta);
+                }
+                false
+            }
+            MuseState::Content => {
+                if let Some((at, tag)) = find_earliest(&self.held, &BODY_TAGS) {
+                    let text: String = self.held.drain(..at).collect();
+                    self.emit_content(&text, delta);
+                    self.held.drain(..tag.len());
+                    self.header.clear();
+                    self.state = MuseState::Header;
+                    self.skips_blanks = true;
+                    return true;
+                }
+                let known = self.held.len() - longest_partial(&self.held, &BODY_TAGS);
+                if known > 0 {
+                    let text: String = self.held.drain(..known).collect();
+                    self.emit_content(&text, delta);
+                }
+                false
+            }
+        }
+    }
+}

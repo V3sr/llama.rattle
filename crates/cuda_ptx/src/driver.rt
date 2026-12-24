@@ -2,6 +2,7 @@
 //! 64-bit words. Only use handles from the caller's current, live context.
 //! External pinned buffers must stay live and exclusively owned until sync.
 //! The contracts describe status and output bounds, not device computation.
+//! This module is the single CUDA Driver API surface for the GPU programs.
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -23,23 +24,6 @@ pub struct Verification {
     pub count: u32,
     pub targets: [u32; 16],
     pub draft: [u32; 16],
-}
-
-pub(crate) mod panels {
-    use super::Verification;
-    unsafe extern "C" {
-        pub fn cuMemcpyDtoH_v2(dst: *mut Verification, src: u64, bytes: usize) -> i32
-            requires { (0 < src) × (bytes ≤ 528) }
-            ensures { pos 0 ≤ℤ result };
-    }
-}
-
-pub(crate) mod scores {
-    unsafe extern "C" {
-        pub fn cuMemcpyDtoH_v2(dst: *mut f32, src: u64, bytes: usize) -> i32
-            requires { 0 < src }
-            ensures { pos 0 ≤ℤ result };
-    }
 }
 
 unsafe extern "C" {
@@ -81,8 +65,8 @@ unsafe extern "C" {
     pub safe fn cuMemcpyHtoD_v2(dst: u64, src: &[u8]) -> i32
         requires { (0 < dst) × (0 < length src.now) }
         ensures { pos 0 ≤ℤ result };
-    pub safe fn cuMemcpyDtoH_v2(dst: &mut Verification, src: u64, bytes: usize) -> i32
-        requires { (0 < src) × (bytes ≡ 132) }
+    pub fn cuMemcpyDtoH_v2(dst: *mut u8, src: u64, bytes: usize) -> i32
+        requires { (0 < src) × (0 < bytes) }
         ensures { pos 0 ≤ℤ result };
     // Asynchronous host addresses refer only to external pinned allocations,
     // never to the contents of a Rattle object or a temporary borrow.
@@ -90,10 +74,7 @@ unsafe extern "C" {
         requires { (0 < host_src) × (0 < dst) × (0 < bytes) }
         ensures { pos 0 ≤ℤ result };
     pub safe fn cuMemcpyDtoHAsync_v2(host_dst: u64, src: u64, bytes: usize, stream: u64) -> i32
-        requires { (0 < host_dst) × (0 < src) × (0 < bytes) }
-        ensures { pos 0 ≤ℤ result };
-    pub safe fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, bytes: usize, stream: u64) -> i32
-        requires { (0 < dst) × (0 < src) × (0 < bytes) }
+        requires { (0 < host_dst) × (0 < src) × (0 < bytes) × (0 < stream) }
         ensures { pos 0 ≤ℤ result };
     pub safe fn cuMemsetD8Async(dst: u64, value: u8, bytes: usize, stream: u64) -> i32
         requires { (0 < dst) × (0 < bytes) }
@@ -133,4 +114,57 @@ unsafe extern "C" {
     pub safe fn cuGraphDestroy(graph: u64) -> i32
         requires { 0 < graph }
         ensures { pos 0 ≤ℤ result };
+    pub safe fn cuMemGetInfo_v2(free: &mut usize, total: &mut usize) -> i32
+        requires { (free.old ≡ 0) × (total.old ≡ 0) }
+        ensures { pos 0 ≤ℤ result };
+    pub safe fn cuMemHostAlloc(ptr: &mut u64, bytes: usize, flags: u32) -> i32
+        requires { (0 < bytes) × (flags ≡ 0) }
+        ensures { result ≡ pos 0 → 0 < ptr.new };
+    pub safe fn cuMemFreeHost(ptr: u64) -> i32
+        requires { 0 < ptr }
+        ensures { pos 0 ≤ℤ result };
+    pub safe fn cuEventCreate(event: &mut u64, flags: u32) -> i32
+        requires { (flags ≡ 2) ⊎ (flags ≡ 0) }
+        ensures { result ≡ pos 0 → 0 < event.new };
+    pub safe fn cuEventElapsedTime(ms: &mut f32, start: u64, end: u64) -> i32
+        requires { (0 < start) × (0 < end) }
+        ensures { pos 0 ≤ℤ result };
+    pub safe fn cuEventRecord(event: u64, stream: u64) -> i32
+        requires { (0 < event) × (0 < stream) }
+        ensures { pos 0 ≤ℤ result };
+    pub safe fn cuStreamWaitEvent(stream: u64, event: u64, flags: u32) -> i32
+        requires { (0 < stream) × (0 < event) × (flags ≡ 0) }
+        ensures { pos 0 ≤ℤ result };
+    pub safe fn cuEventSynchronize(event: u64) -> i32
+        requires { 0 < event }
+        ensures { pos 0 ≤ℤ result };
+    // libc, synchronous. Caller checks the destination against its pin arena.
+    // The slice supplies both the pointer and the byte count.
+    pub fn memmove(dst: u64, src: &[u8]) -> u64
+        requires { (0 < dst) × (0 < length src.now) }
+        ensures { result ≡ dst };
+}
+
+/// Copy one 132-byte verification panel through a live host pointer.
+pub fn copy_verification(dst: *mut Verification, src: u64, bytes: usize) -> i32
+    requires { (0 < src) × (bytes ≡ 132) }
+    ensures { pos 0 ≤ℤ result }
+{
+    unsafe { cuMemcpyDtoH_v2(dst.cast(), src, bytes) }
+}
+
+/// Copy `bytes` of contiguous verification panels. `bytes` is at most four panels.
+pub fn copy_panels(dst: *mut Verification, src: u64, bytes: usize) -> i32
+    requires { (0 < src) × (0 < bytes) × (bytes ≤ 528) }
+    ensures { pos 0 ≤ℤ result }
+{
+    unsafe { cuMemcpyDtoH_v2(dst.cast(), src, bytes) }
+}
+
+/// Copy `bytes` of contiguous vocabulary scores into a live host buffer.
+pub fn copy_scores(dst: *mut f32, src: u64, bytes: usize) -> i32
+    requires { (0 < src) × (0 < bytes) }
+    ensures { pos 0 ≤ℤ result }
+{
+    unsafe { cuMemcpyDtoH_v2(dst.cast(), src, bytes) }
 }

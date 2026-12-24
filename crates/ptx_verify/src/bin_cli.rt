@@ -81,8 +81,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if total_deferred != 0 || total_verified != total_kernels ||
-        (args.len() == 6 && total_verified != 72) {
-        eprintln!("FAIL: expected full verification and 72 kernels for the six production modules");
+        (args.len() == 6 && total_verified != 81) {
+        eprintln!("FAIL: expected full verification and 81 kernels for the six production modules");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

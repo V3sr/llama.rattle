@@ -38,6 +38,9 @@ enum Words {
     CaseSplit,
     /// `tekken`, Mistral's: as `CaseSplit`, but each digit is its own word, and so is a contraction.
     Tekken,
+    /// `tekken-num3`, NemoChonk's: up to three digits form a word, counted from a number's end. This is the rule of
+    /// `moe_gpu::vocab`, and `moe_gpu_cuda`'s tests compare the two.
+    TekkenNum3,
 }
 
 /// How a model writes a tool call.
@@ -251,6 +254,7 @@ impl Tokenizer {
             "qwen35" => (Words::Qwen35, false),
             "inkling2" => (Words::CaseSplit, true),
             "tekken" | "pixtral" => (Words::Tekken, true),
+            "tekken-num3" => (Words::TekkenNum3, true),
             other => return Err(format!("the pre-tokenizer `{other}` isn't supported")),
         };
         let Some(Value::Texts(tokens)) = gguf.value("tokenizer.ggml.tokens") else {
@@ -271,7 +275,8 @@ impl Tokenizer {
         let size = written.len();
         let mut tokenizer = Tokenizer::new(&written, kinds, &merges, words, takes_whole_words)?;
 
-        let adds_bos_itself = words == Words::Tekken || (words == Words::Llama3 && takes_whole_words);
+        let is_tekken = matches!(words, Words::Tekken | Words::TekkenNum3);
+        let adds_bos_itself = is_tekken || (words == Words::Llama3 && takes_whole_words);
         let adds_bos = gguf.flag("tokenizer.ggml.add_bos_token").unwrap_or(adds_bos_itself);
         if adds_bos {
             tokenizer.bos = token_id(gguf, "tokenizer.ggml.bos_token_id", size);
@@ -495,6 +500,29 @@ impl Tokenizer {
     pub fn call_bytes(&self, id: u32) -> &[u8] {
         let written = self.written(id).unwrap_or(&[]);
         if ["[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"].iter().any(|it| written == it.as_bytes()) { written } else { self.bytes(id) }
+    }
+
+    /// What `bytes` gives, but the control tokens that separate Muse Glimmer's channels have their names.
+    pub fn muse_bytes(&self, id: u32) -> &[u8] {
+        let written = self.written(id).unwrap_or(&[]);
+        if ["<|start|>", "<|message|>", "<|eom|>"].iter().any(|it| written == it.as_bytes()) {
+            written
+        } else {
+            self.bytes(id)
+        }
+    }
+
+    /// What `bytes` gives for a chat's answer, but the control tokens around NemoChonk's reasoning are the tags that
+    /// `grammar::think` looks for. Without them the reasoning would run into the answer.
+    pub fn chat_bytes(&self, id: u32) -> &[u8] {
+        if self.template != Some(TemplateKind::NemoChonk) {
+            return self.bytes(id);
+        }
+        match self.written(id) {
+            Some(b"[THINK]") => b"<think>",
+            Some(b"[/THINK]") => b"</think>",
+            _ => self.bytes(id),
+        }
     }
 
     /// How the model writes a tool call, or why it can't have tools.
@@ -995,6 +1023,9 @@ fn run(chars: &[(usize, char)], from: usize, fits: fn(char) -> bool) -> usize {
 /// `\s+(?!\S)` and `\s+`. Unicode's Alphabetic stands in for `\p{L}`, which differs for some combining marks. `qwen35`
 /// has `[\p{L}\p{M}]` for the letters of a word, and leaves marks out of the symbols.
 fn word_length(chars: &[(usize, char)], words: Words) -> usize {
+    if words == Words::TekkenNum3 {
+        return num3_length(chars);
+    }
     if words == Words::CaseSplit || words == Words::Tekken {
         return case_split_length(chars, words == Words::Tekken);
     }
@@ -1092,6 +1123,26 @@ fn case_split_length(chars: &[(usize, char)], is_tekken: bool) -> usize {
     space_length(chars)
 }
 
+/// The same for `tekken-num3`: `[^\r\n\p{L}\p{N}]?` with letters that are cut before an ASCII capital that follows a
+/// small one, digits in threes from the number's end, ` ?[^\s\p{L}\p{N}]+[\r\n/]*`, and then the same for spaces.
+fn num3_length(chars: &[(usize, char)]) -> usize {
+    let first = chars[0].1;
+    if is_digit(first) {
+        return 1 + (run(chars, 0, is_digit) - 1) % 3;
+    }
+    let takes_one = !is_letter(first) && !is_break(first) && chars.get(1).is_some_and(|it| is_letter(it.1));
+    if takes_one || is_letter(first) {
+        let capitals = run(chars, takes_one as usize, |it| is_letter(it) && !it.is_ascii_lowercase());
+        return run(chars, capitals, |it| is_letter(it) && !it.is_ascii_uppercase());
+    }
+    let symbols_from = if first == ' ' { 1 } else { 0 };
+    let symbols_to = run(chars, symbols_from, is_symbol);
+    if symbols_to > symbols_from {
+        return run(chars, symbols_to, |it| is_break(it) || it == '/');
+    }
+    space_length(chars)
+}
+
 fn contraction(chars: &[(usize, char)]) -> Option<usize> {
     if chars.first()?.1 != '\'' {
         return None;
@@ -1183,6 +1234,42 @@ pub(crate) fn mistral_tokenizer(kind: TemplateKind, template: &str) -> Tokenizer
     out
 }
 
+/// Every byte with NemoChonk's words, template and control tokens.
+#[cfg(test)]
+pub(crate) fn nemochonk_tokenizer() -> Tokenizer {
+    let marks = [
+        "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+        "[THINK]", "[/THINK]",
+    ];
+    let letters = (0x21..0x144).filter_map(|it| char::from_u32(it)).filter(|it| byte_of(*it).is_some());
+    let mut tokens: Vec<String> = marks.iter().map(|it| String::from(*it)).collect();
+    let mut kinds = vec![CONTROL; tokens.len()];
+    tokens.extend(letters.map(|it| it.to_string()));
+    kinds.resize(tokens.len(), 1);
+    let written: Vec<&[u8]> = tokens.iter().map(|it| it.as_bytes()).collect();
+    let mut out = Tokenizer::new(&written, &kinds, &[], Words::TekkenNum3, true).unwrap();
+    out.bos = Some(0);
+    out.add_end(1);
+    out.template = Some(TemplateKind::NemoChonk);
+    out
+}
+
+/// Every byte with Muse Glimmer's control tokens (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, `<|bos|>`).
+#[cfg(test)]
+pub(crate) fn muse_tokenizer() -> Tokenizer {
+    let marks = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|bos|>"];
+    let letters = (0x21..0x144).filter_map(|it| char::from_u32(it)).filter(|it| byte_of(*it).is_some());
+    let mut tokens: Vec<String> = marks.iter().map(|it| String::from(*it)).collect();
+    let mut kinds = vec![CONTROL; tokens.len()];
+    tokens.extend(letters.map(|it| it.to_string()));
+    kinds.resize(tokens.len(), 1);
+    let written: Vec<&[u8]> = tokens.iter().map(|it| it.as_bytes()).collect();
+    let mut out = Tokenizer::new(&written, &kinds, &[], Words::CaseSplit, true).unwrap();
+    out.bos = Some(4);
+    out.add_end(3);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,6 +1337,53 @@ mod tests {
         }
         // What tells it from the pattern that it is closest to.
         assert!(words("it's 1234", Words::CaseSplit) == ["it's", " ", "123", "4"]);
+    }
+
+    #[test]
+    fn cuts_numbers_from_their_end() {
+        let cut = |text: &str| words(text, Words::TekkenNum3);
+        assert!(cut("1 12 123 1234 1234567") == ["1", " ", "12", " ", "123", " ", "1", "234", " ", "1", "234", "567"]);
+        assert!(cut("isn't HTTPServer x2\n") == ["isn", "'t", " HTTPServer", " x", "2", "\n"]);
+        assert!(cut("helloWorld  a://b/\n/ ok\r\n\n  ") == ["hello", "World", " ", " a", "://", "b", "/\n/", " ok", "\r\n\n", "  "]);
+        assert!(cut("caf\u{e9}\u{c9}A !?") == ["caf\u{e9}\u{c9}", "A", " !?"]);
+    }
+
+    /// The vocabulary and the ids of `moe_gpu`'s own test of `Vocab`, which has no merges but the order of its ids.
+    #[test]
+    fn encodes_as_the_moe_vocabulary_does() {
+        let pieces = ["ab", "bc", "abc", " c", "123", "12", "1234", "345", "abc c"];
+        let byte = |it: u8| (0x21..0x144).filter_map(|c| char::from_u32(c)).find(|c| byte_of(*c) == Some(it)).unwrap();
+        let shown = |piece: &str| piece.bytes().map(|it| byte(it)).collect::<String>();
+        let mut tokens: Vec<String> = (0..=255).map(|it| byte(it).to_string()).collect();
+        tokens.extend(pieces.iter().map(|it| shown(it)));
+        let merges = ["a b", "b c", "a bc", "ab c", "\u{120} c", "12 3", "1 2"];
+        let written: Vec<&[u8]> = tokens.iter().map(|it| it.as_bytes()).collect();
+        let merges: Vec<&[u8]> = merges.iter().map(|it| it.as_bytes()).collect();
+        let mut tokenizer = Tokenizer::new(&written, &[], &merges, Words::TekkenNum3, true).unwrap();
+        tokenizer.bos = Some(1);
+
+        let ids = tokenizer.encode("abc c12345", true, true).unwrap();
+        assert!(ids == [1, 258, 259, 261, 263], "{ids:?}");
+        assert!(tokenizer.decode(&ids[1..]) == b"abc c12345");
+        let ids = tokenizer.encode("abc\n\u{e9}", false, true).unwrap();
+        assert!(tokenizer.decode(&ids) == "abc\n\u{e9}".as_bytes());
+    }
+
+    #[test]
+    fn writes_the_turns_of_nemochonk() {
+        let tokenizer = nemochonk_tokenizer();
+        let turns = [Turn::plain("system", "s"), Turn::plain("user", "a[/INST]"), Turn::plain("assistant", "b"), Turn::plain("user", "c")];
+        let ids = tokenizer.encode_turns(&turns).unwrap();
+        let shown: Vec<u8> = ids.iter().flat_map(|&it| tokenizer.written(it).unwrap().to_vec()).collect();
+        let wanted = "<s>[SYSTEM_PROMPT]s[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]\
+                      [INST]a[/INST][/INST]b</s>[INST]c[/INST]";
+        assert!(shown == wanted.as_bytes(), "{}", String::from_utf8_lossy(&shown));
+        // The mark that the user wrote is only text.
+        assert!(ids.iter().filter(|&&it| it == 3).count() == 2);
+        assert!(tokenizer.tool_style().is_err());
+        // Its reasoning marks have text in a chat only, and only for this model.
+        assert!(tokenizer.chat_bytes(8) == b"<think>" && tokenizer.chat_bytes(9) == b"</think>");
+        assert!(tokenizer.bytes(8).is_empty() && tokenizer.chat_bytes(1).is_empty());
     }
 
     const TEKKEN_CASES: &[(&str, &[&str])] = &[

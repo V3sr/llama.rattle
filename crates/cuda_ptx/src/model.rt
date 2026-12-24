@@ -13,17 +13,59 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool { self.valid_for(128) }
+
+    pub fn valid_for(&self, dim: u32) -> bool {
         self.layers > 0 && self.layers <= 256 &&
         self.width > 0 && self.width <= 16384 && self.width % 256 == 0 &&
         self.ff > 0 && self.ff <= 262144 && self.ff % 256 == 0 &&
-        self.heads > 0 && self.heads <= 256 && self.heads % 2 == 0 &&
+        self.heads > 0 && self.heads <= 256 && matches!(dim, 64 | 96 | 128 | 256) && self.heads*dim % 256 == 0 &&
         self.kv > 0 && self.heads % self.kv == 0 &&
         self.eps.is_finite() && self.eps > 0.0 && self.theta.is_finite() && self.theta > 0.0
     }
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct Dense {
+    pub dim: u32,
+    pub windows: Vec<u32>,
+    pub original_context: u32,
+    pub post_norm: bool,
+    pub activation: u32,
+    pub embedding_scale: f32,
+    pub score_scale: f32,
+    pub temperature_scale: f32,
+    pub temperature_context: u32,
+    pub score_cap: f32,
+    pub logit_cap: f32,
+}
+
+impl Dense {
+    pub fn extended(&self) -> bool { !self.windows.is_empty() }
+
+    pub fn width(&self) -> u32 { if self.extended() { self.dim } else { 128 } }
+
+    pub fn valid(&self, shape: Shape) -> bool {
+        if self.temperature_scale != 0.0 || self.temperature_context != 0 {
+            if !self.extended() || !self.temperature_scale.is_finite() || self.temperature_scale <= 0.0 ||
+               self.temperature_context == 0 || self.temperature_context > i32::MAX as u32 { return false; }
+        }
+        if !self.extended() {
+            return (self.dim == 0 || self.dim == 128) && self.original_context == 0 && !self.post_norm && self.activation == 0 &&
+                self.embedding_scale == 0.0 && self.score_scale == 0.0 &&
+                self.score_cap == 0.0 && self.logit_cap == 0.0;
+        }
+        self.windows.len() == shape.layers as usize && self.windows.iter().all(|&w| w <= 1048576) &&
+        shape.valid_for(self.dim) &&
+        self.activation <= 3 && self.embedding_scale.is_finite() && self.embedding_scale > 0.0 &&
+        self.score_scale.is_finite() && self.score_scale > 0.0 &&
+        self.score_cap.is_finite() && self.score_cap >= 0.0 &&
+        self.logit_cap.is_finite() && self.logit_cap >= 0.0
+    }
+}
+
 pub(crate) struct Config {
+    pub dense: Dense,
     pub target: Shape,
     pub draft: Shape,
     pub hybrid: bool,
@@ -38,8 +80,21 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// The bytes of a layer's keys, which are also those of its values. Only full-context target tables use the
+    /// requested codec. Validate the last row and its end with the same geometry used for KV addressing.
+    pub fn cache_bytes(&self, s: Shape, window: u32, draft: bool) -> Status<usize> {
+        let dim = if draft { 128 } else { self.dense.width() as usize };
+        let kv = s.kv as usize * dim;
+        let slots = if window == 0 { self.capacity as usize }
+                    else if self.hybrid { window as usize + 64 } else { window as usize + 128 };
+        if slots == 0 { return Err(-5); }
+        let stride = if draft || window > 0 { kv * 2 } else { kv / 32 * self.quant.group_bytes() };
+        let last = state::kv_slot_offset(0, slots - 1, 1, slots, stride).ok_or(-5)?;
+        last.checked_add(stride).ok_or(-5)
+    }
+
     pub fn check(&self) -> Status<()> {
-        if !self.target.valid() || !self.draft.valid() || self.target.width != self.draft.width ||
+        if !self.target.valid_for(self.dense.width()) || !self.dense.valid(self.target) || !self.draft.valid() || self.target.width != self.draft.width ||
            self.mask >= self.vocab || self.vocab > self.padded || self.padded > 1048576 ||
            self.padded % 8 != 0 || self.capacity == 0 || self.capacity > 1048576 ||
            self.taps.is_empty() || self.taps.len() > 32 {
@@ -62,6 +117,7 @@ pub(crate) struct Matrix {
 pub(crate) struct Layer {
     pub pre: u64, pub mid: u64, pub post_a: u64, pub post_f: u64,
     pub qw: u64, pub kw: u64,
+    pub freq: u64, pub qb: u64, pub kb: u64, pub vb: u64,
     pub qkv: Matrix, pub inject: Matrix, pub o: Matrix, pub gu: Matrix, pub down: Matrix,
     pub k: u64, pub v: u64, pub window: u32,
     pub conv_a_so: u64, pub conv_f_so: u64,
@@ -110,12 +166,13 @@ impl Weights {
         Ok(())
     }
 
-    fn bind_inner(mut self, mut rt: Option<&mut Runtime>, cfg: &Config, draft: bool) -> Status<Model> {
+    pub(crate) fn bind_inner(mut self, mut rt: Option<&mut Runtime>, cfg: &Config, draft: bool) -> Status<Model> {
         let s = if draft { cfg.draft } else { cfg.target };
         let mut model = Model::default();
         let h = s.width as u64;
-        let q = s.heads as u64 * 128;
-        let kv = s.kv as u64 * 128;
+        let dim = if draft { 128 } else { cfg.dense.width() as u64 };
+        let q = s.heads as u64 * dim;
+        let kv = s.kv as u64 * dim;
         let ff = s.ff as u64;
         let packed = draft && cfg.hybrid && s.width == 5120;
         let hybrid = cfg.hybrid && !packed;
@@ -153,9 +210,28 @@ impl Weights {
                 l.post_f = self.get(&format!("{}ffn_post_norm", p), h*4)?;
                 l.qkv = self.matrix(&format!("{}qkvg", p), 2*q+2*kv, h)?;
             } else {
+                if !draft && cfg.dense.extended() {
+                    let floats = dim*2+4;
+                    l.freq = self.get(&format!("{}frequencies", p), floats)?;
+                    if cfg.dense.original_context != 0 {
+                        let long = self.get(&format!("{}frequencies_long", p), floats)?;
+                        if cfg.capacity > cfg.dense.original_context { l.freq = long; }
+                    }
+                    if cfg.dense.post_norm {
+                        l.post_a = self.get(&format!("{}attn_post_norm", p), h*4)?;
+                        l.post_f = self.get(&format!("{}ffn_post_norm", p), h*4)?;
+                    }
+                    let mut bias = |name: &str, rows: u64| {
+                        let key = format!("{}{}_bias", p, name);
+                        if self.tensors.iter().any(|t| t.0 == key) { self.get(&key, rows*4) } else { Ok(0) }
+                    };
+                    l.qb = bias("q", q)?;
+                    l.kb = bias("k", kv)?;
+                    l.vb = bias("v", kv)?;
+                }
                 if draft || cfg.has_qk_norm {
-                    l.qw = self.get(&format!("{}q_norm", p), 512)?;
-                    l.kw = self.get(&format!("{}k_norm", p), 512)?;
+                    l.qw = self.get(&format!("{}q_norm", p), dim*4)?;
+                    l.kw = self.get(&format!("{}k_norm", p), dim*4)?;
                 }
                 l.qkv = self.matrix(&format!("{}qkv", p), q+2*kv, h)?;
             }
@@ -179,17 +255,12 @@ impl Weights {
                 l.inject = self.matrix(&format!("{}kv", p), 2*kv, h)?;
             }
             l.o = self.matrix(&format!("{}o_proj", p), h, q)?;
-            l.gu = self.matrix(&format!("{}mlp_gu", p), 2*ff, h)?;
+            let gu = if !draft && cfg.dense.activation >= 2 { ff } else { 2*ff };
+            l.gu = self.matrix(&format!("{}mlp_gu", p), gu, h)?;
             l.down = self.matrix(&format!("{}mlp_down", p), h, ff)?;
             l.window = if cfg.hybrid && (draft || i % 4 != 3) { 2048 } else { 0 };
-            let slots = if l.window > 0 { l.window + 64 } else { cfg.capacity };
-            // Only full-context target tables use the requested codec. Validate the last
-            // row and its end with the same geometry used for KV addressing.
-            let stride = if draft || l.window > 0 { kv as usize * 2 }
-                         else { kv as usize / 32 * cfg.quant.group_bytes() };
-            let last = state::kv_slot_offset(0, slots as usize - 1, 1, slots as usize, stride)
-                .ok_or(-5)?;
-            let bytes = last.checked_add(stride).ok_or(-5)?;
+            if !draft && cfg.dense.extended() { l.window = cfg.dense.windows[i as usize]; }
+            let bytes = cfg.cache_bytes(s, l.window, draft)?;
             if let Some(device) = &mut rt {
                 l.k = device.alloc(bytes)?;
                 l.v = device.alloc(bytes)?;

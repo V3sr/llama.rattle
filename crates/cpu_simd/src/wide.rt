@@ -233,6 +233,14 @@ pub struct Rounded<'a> {
 // then reads memory half again as fast as with one walk. Close together they'd only compete.
 const FAR: usize = 128 << 10;
 
+/// The rows of `w` times a vector, using pre-unpacked super-block columns when `kind.is_super()`.
+pub fn project_prepared(kind: Packed, out: &mut [f32], w: &[u8], x: Rounded, prepared: &super_blocks::Prepared, lut: &Halves) {
+    if kind.is_super() {
+        return super_blocks::project_prepared(kind == Packed::Q6_K, out, w, prepared, x.bytes.blocks, lut);
+    }
+    project(kind, out, w, x, lut);
+}
+
 /// The rows of `w` times a vector. It panics if the sizes disagree.
 pub fn project(kind: Packed, out: &mut [f32], w: &[u8], x: Rounded, lut: &Halves) {
     if kind.is_super() {

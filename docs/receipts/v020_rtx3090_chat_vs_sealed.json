@@ -1,0 +1,168 @@
+{
+  "schema": "llama-rattle-v020-rtx3090-chat-vs-sealed/1",
+  "recorded_at": "2026-12-24T18:02:22Z",
+  "new_gpu_sha256": "3d06897fc6441c8d586e3886fc9c1d6c7fd0c49f321c462b25d5fc9e66cdb95b",
+  "sealed_gpu_sha256": "9f0930fb6aef0fafe260158583fc32c76352823ae7016166ae519be801c2c51e",
+  "results": {
+    "v010_chat_code": {
+      "sealed_v020": {
+        "decode_median": 213.5,
+        "prefill_median": 917.78,
+        "decode_samples": [
+          212.9,
+          213.62,
+          213.5
+        ],
+        "prompt_tokens": 67,
+        "accepted_tokens": 103,
+        "drafted_tokens": 360
+      },
+      "new_linear": {
+        "decode_median": 237.99,
+        "prefill_median": 926.66,
+        "decode_samples": [
+          238.56,
+          237.99,
+          237.52
+        ],
+        "prompt_tokens": 67,
+        "accepted_tokens": 105,
+        "drafted_tokens": 330
+      },
+      "new_pastree_default": {
+        "decode_median": 284.33,
+        "prefill_median": 935.85,
+        "decode_samples": [
+          284.33,
+          284.41,
+          284.22
+        ],
+        "prompt_tokens": 67,
+        "accepted_tokens": 109,
+        "drafted_tokens": 270
+      },
+      "new_default_over_sealed": 1.332,
+      "new_linear_over_sealed": 1.115
+    },
+    "v010_chat_prose": {
+      "sealed_v020": {
+        "decode_median": 150.13,
+        "prefill_median": 1571.46,
+        "decode_samples": [
+          149.87,
+          150.13,
+          150.19
+        ],
+        "prompt_tokens": 58,
+        "accepted_tokens": 93,
+        "drafted_tokens": 510
+      },
+      "new_linear": {
+        "decode_median": 163.3,
+        "prefill_median": 1574.36,
+        "decode_samples": [
+          162.94,
+          163.3,
+          163.48
+        ],
+        "prompt_tokens": 58,
+        "accepted_tokens": 95,
+        "drafted_tokens": 480
+      },
+      "new_pastree_default": {
+        "decode_median": 198.51,
+        "prefill_median": 1608.71,
+        "decode_samples": [
+          198.51,
+          198.92,
+          198.41
+        ],
+        "prompt_tokens": 58,
+        "accepted_tokens": 101,
+        "drafted_tokens": 390
+      },
+      "new_default_over_sealed": 1.322,
+      "new_linear_over_sealed": 1.088
+    },
+    "v020_raw_chat_code": {
+      "sealed_v020": {
+        "decode_median": 130.89,
+        "prefill_median": 665.43,
+        "decode_samples": [
+          130.89,
+          130.89,
+          130.87
+        ],
+        "prompt_tokens": 18,
+        "accepted_tokens": 88,
+        "drafted_tokens": 585
+      },
+      "new_linear": {
+        "decode_median": 159.35,
+        "prefill_median": 676.8,
+        "decode_samples": [
+          159.27,
+          159.35,
+          159.43
+        ],
+        "prompt_tokens": 18,
+        "accepted_tokens": 94,
+        "drafted_tokens": 495
+      },
+      "new_pastree_default": {
+        "decode_median": 179.75,
+        "prefill_median": 688.21,
+        "decode_samples": [
+          179.56,
+          180.02,
+          179.75
+        ],
+        "prompt_tokens": 18,
+        "accepted_tokens": 98,
+        "drafted_tokens": 435
+      },
+      "new_default_over_sealed": 1.373,
+      "new_linear_over_sealed": 1.217
+    },
+    "v020_raw_prose": {
+      "sealed_v020": {
+        "decode_median": 147.72,
+        "prefill_median": 742.8,
+        "decode_samples": [
+          147.55,
+          147.72,
+          147.81
+        ],
+        "prompt_tokens": 20,
+        "accepted_tokens": 92,
+        "drafted_tokens": 525
+      },
+      "new_linear": {
+        "decode_median": 116.65,
+        "prefill_median": 747.25,
+        "decode_samples": [
+          116.69,
+          116.65,
+          116.6
+        ],
+        "prompt_tokens": 20,
+        "accepted_tokens": 81,
+        "drafted_tokens": 690
+      },
+      "new_pastree_default": {
+        "decode_median": 136.2,
+        "prefill_median": 756.23,
+        "decode_samples": [
+          136.14,
+          136.2,
+          136.27
+        ],
+        "prompt_tokens": 20,
+        "accepted_tokens": 89,
+        "drafted_tokens": 570
+      },
+      "new_default_over_sealed": 0.922,
+      "new_linear_over_sealed": 0.79
+    }
+  }
+}

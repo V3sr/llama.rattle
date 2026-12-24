@@ -1,0 +1,32 @@
+//! How many positions a sequence of the 95B model may have.
+//! Each attention block keeps 16 heads of 512 floats per position and slot.
+
+/// The model's own indexer picks 2048 positions to attend to. Up to there,
+/// attending to all of them is the same thing.
+pub const EXACT: usize = 2048;
+
+/// Positions are sent as u16, and the attention kernel indexes KV with an int.
+pub fn most(np: usize) -> usize {
+    ((i32::MAX as usize)/(np.max(1)*16*512)).min(1<<16)
+}
+
+/// The limit a run was asked for, or the default for zero.
+pub fn resolve(np: usize, ctx: usize) -> Result<usize,String> {
+    let most = most(np);
+    if ctx > most { return Err(format!("a context can have at most {most} positions with {np} slots")); }
+    Ok(if ctx == 0 { EXACT.min(most) } else { ctx })
+}
+
+/// Positions of one request. The last token it makes is never fed back.
+pub fn positions(limit: usize, prompt: usize, tokens: usize) -> Result<usize,String> {
+    if prompt == 0 || tokens == 0 { return Err("need a prompt and at least one token".into()); }
+    let total = prompt.saturating_add(tokens-1);
+    if total > limit {
+        return Err(format!("{prompt} prompt and {tokens} new tokens need {total} positions, and the context has {limit}"));
+    }
+    Ok(total)
+}
+
+pub fn kv_bytes(np: usize, capacity: usize, blocks: usize) -> Option<usize> {
+    np.checked_mul(16*512*4)?.checked_mul(capacity)?.checked_mul(blocks)
+}

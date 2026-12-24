@@ -14,6 +14,7 @@ use cli_core::commands::{self, Setup};
 use cli_core::engine::{Engine, Timing};
 use cli_core::hub;
 use cli_core::json;
+use cli_core::lanes::Lanes;
 use cli_core::ngl::{self, Place, Request};
 use cli_core::options::Options;
 use cli_core::sampler::{Chooser, Constraint, Sampling};
@@ -68,7 +69,7 @@ fn driver_error(what: &str, code: i32) -> String {
         -7 => format!("{what}: a container is malformed, or isn't the kind that this model needs"),
         -5 => format!("{what}: the containers describe a model that the engine can't run"),
         222 => format!(
-            "{what}: NVIDIA driver is too old for the PTX 9.0 kernels (CUDA error 222); update to driver 580 or newer, or use llama-rattle-cpu"
+            "{what}: NVIDIA driver is too old for the PTX 8.4 kernels (CUDA error 222); update to driver 550 or newer, or use llama-rattle-cpu"
         ),
         code if code > 0 => format!("{what}: CUDA's driver answered {code}"),
         code => format!("{what}: the engine refused, with code {code}"),
@@ -152,6 +153,40 @@ fn detect_moe_gguf(path: &str) -> Result<Option<usize>, String> {
     Ok(ngl::experts_of(&set.head, &set.gguf))
 }
 
+/// Serves a mixture of experts. Its engine holds one sequence, and only takes the likeliest token.
+fn serve_moe(path: &str, device: i32, host_limit: Option<usize>, options: &Options) -> Result<(), String> {
+    if commands::slots(options)? > 1 {
+        return Err(String::from("MoE serve currently supports -np 1; pass -np 1 or omit -np"));
+    }
+    if !commands::sampling(options)?.is_greedy() || commands::grammar(options)?.is_some() {
+        return Err(String::from(
+            "MoE serve only takes the likeliest token, so leave out `--temp` or set it to 0, and leave out penalties and grammars",
+        ));
+    }
+    if device != 0 {
+        return Err(String::from("MoE models run on device 0, so leave out `--device`"));
+    }
+    if options.has("--warmup") {
+        eprintln!("`--warmup` changes nothing for MoE serve");
+    }
+    let context = options.parsed::<usize>(&commands::CONTEXT, "a whole number")?.unwrap_or(0);
+    let cache_mib = options.number("--cache-mib", 0)?;
+    // The tokenizer comes first, since the weights take minutes.
+    let tokenizer = Model::open(options.text("--vocab").unwrap_or(path))?.tokenizer()?;
+    let mut engine = moe_gpu_cuda::MoeEngine::open(path, context, cache_mib, host_limit)?;
+    if tokenizer.size() > engine.vocab() {
+        return Err(String::from("the tokenizer has more tokens than the model, so it belongs to another one"));
+    }
+    let setup = Setup {
+        tokenizer: Some(&tokenizer),
+        model: path.rsplit('/').next().unwrap_or(path),
+        format: "MXFP4",
+        vocab: engine.vocab(),
+        threads: 1,
+    };
+    commands::dispatch("serve", &mut engine, &setup, options)
+}
+
 /// How many layers a container's model has.
 fn container_layers(target: &[u8]) -> Option<usize> {
     let end = parse_w4a8_header(target, target.len() as u64)?.data_offset as usize;
@@ -220,6 +255,7 @@ fn open(target: &[u8], draft: &[u8], modules: &Modules, settings: &Settings) -> 
         }
         .map_err(|code| driver_error("loading", code))?;
         return Ok(GpuEngine {
+            chain_greedy: false,
             inner: GpuInner::QwenHybrid(hybrid),
             vocab: QWEN_HYBRID_VOCAB,
             backend: "cuda-hybrid-gdn",
@@ -271,6 +307,7 @@ fn open(target: &[u8], draft: &[u8], modules: &Modules, settings: &Settings) -> 
     };
     let engine = engine.map_err(|code| driver_error("loading", code))?;
     Ok(GpuEngine {
+        chain_greedy: false,
         inner: GpuInner::Standard(engine),
         vocab,
         backend,
@@ -281,9 +318,77 @@ fn open(target: &[u8], draft: &[u8], modules: &Modules, settings: &Settings) -> 
     })
 }
 
+// ---- Several slots (Track D). The scheduler is `cli_core::lanes`, and the slots are `cuda_ptx::multi_slot`.
+
+impl GpuInner {
+    fn slot_count(&self) -> usize {
+        match self {
+            GpuInner::Standard(it) => it.slot_count(),
+            GpuInner::QwenHybrid(it) => it.slot_count(),
+        }
+    }
+
+    /// Makes the slots before anyone can connect, so that too little memory is an error at the start.
+    fn reserve_slots(&mut self, count: usize, context: usize) -> Result<(), String> {
+        let done = match self {
+            GpuInner::Standard(it) => it.reserve_slots(count),
+            GpuInner::QwenHybrid(it) => it.reserve_slots(count),
+        };
+        done.map_err(|code| match code {
+            2 => format!(
+                "{count} slots with a context of {context} tokens each don't fit in the GPU's memory, so give a smaller `--ctx`, fewer slots with `-np`, or `--kv-quant q8`"
+            ),
+            code => driver_error("making the slots", code),
+        })
+    }
+}
+
+struct GpuLanes<'a> {
+    inner: &'a mut GpuInner,
+    vocab: usize,
+    logits: Vec<f32>,
+}
+
+impl GpuLanes<'_> {
+    fn run(&mut self, lane: usize, tokens: &[u32], start: usize, wants_logits: bool) -> Result<usize, String> {
+        self.logits.clear();
+        let best = match &mut *self.inner {
+            GpuInner::Standard(it) => it.feed_slot(lane, tokens, start, wants_logits).map(|(best, logits)| {
+                self.logits = logits;
+                best
+            }),
+            GpuInner::QwenHybrid(_) if wants_logits => {
+                return Err(String::from("the `cuda-hybrid-gdn` engine returns token ids only; use greedy decoding"));
+            }
+            GpuInner::QwenHybrid(it) => it.feed_slot(lane, tokens, start),
+        };
+        best.map(|it| it as usize).map_err(|code| driver_error("a slot's step", code))
+    }
+}
+
+impl Lanes for GpuLanes<'_> {
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    fn feed(&mut self, lane: usize, tokens: &[u32], start: usize, wants_logits: bool) -> Result<(), String> {
+        self.run(lane, tokens, start, wants_logits).map(|_| ())
+    }
+
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    /// The graph has found the likeliest token already, so the logits stay on the GPU.
+    fn feed_greedy(&mut self, lane: usize, tokens: &[u32], start: usize) -> Result<Option<usize>, String> {
+        self.run(lane, tokens, start, false).map(|best| Some(best))
+    }
+}
+
 // ---- Generating
 
 struct GpuEngine {
+    chain_greedy: bool,
     inner: GpuInner,
     vocab: usize,
     backend: &'static str,
@@ -313,6 +418,22 @@ impl Engine for GpuEngine {
 
     fn can_constrain(&self) -> bool {
         matches!(self.inner, GpuInner::Standard(_))
+    }
+
+    fn can_interleave(&self) -> bool {
+        self.inner.slot_count() > 1
+    }
+
+    fn with_lanes(&mut self, count: usize, body: &mut dyn FnMut(&mut dyn Lanes)) -> Result<(), String> {
+        if count > self.inner.slot_count() {
+            return Err(format!("the engine has {} slots, and not {count}", self.inner.slot_count()));
+        }
+        match &mut self.inner {
+            GpuInner::Standard(it) => it.clear_slots(),
+            GpuInner::QwenHybrid(it) => it.clear_slots().map_err(|code| driver_error("reset", code))?,
+        }
+        body(&mut GpuLanes { inner: &mut self.inner, vocab: self.vocab, logits: Vec::new() });
+        Ok(())
     }
 
     fn generate(
@@ -494,17 +615,24 @@ impl Engine for GpuEngine {
 
                     let is_block = self.has_draft && self.context - engine.committed() >= BLOCK;
                     let ask = if is_block { BLOCK } else { 1 };
-                    let reply = engine.step(anchor, ask).map_err(|code| driver_error("generating", code))?;
+                    // Keep the final partial block on the ordinary verifier. A
+                    // stopped callback discards the tail before the next reset.
+                    let (ids, forwards) = if self.chain_greedy && left >= 2*ask {
+                        engine.step_many(anchor, left).map_err(|code| driver_error("generating", code))?
+                    } else {
+                        let reply = engine.step(anchor, ask).map_err(|code| driver_error("generating", code))?;
+                        (reply.tokens[..reply.count as usize].to_vec(), 1)
+                    };
                     last = start.elapsed();
-                    let count = (reply.count as usize).min(left);
+                    let count = ids.len().min(left);
                     if count == 0 {
                         return Err(String::from("the engine returned no token"));
                     }
                     if is_block {
-                        drafted += DRAFTED;
-                        accepted += count - 1;
+                        drafted += forwards * DRAFTED;
+                        accepted += count - forwards;
                     }
-                    for &id in &reply.tokens[..count] {
+                    for &id in &ids[..count] {
                         generated += 1;
                         anchor = id;
                         goes_on = on_token(id);
@@ -559,7 +687,7 @@ fn execute(words: &[String]) -> Result<(), String> {
 
     let mut named = vec!["--vocab", "--ptx", "--device", "--cache-mib", "--host-cache-mib"];
     named.extend_from_slice(&commands::NAMED);
-    let mut flags = vec!["--spec-tree", "--disk-stream", "--warmup"];
+    let mut flags = vec!["--no-spec", "--spec-tree", "--disk-stream", "--warmup"];
     flags.extend_from_slice(&commands::FLAGS);
     let options = Options::parse(words, &named, &flags)?;
     if options.has("--version") || options.has("-V") {
@@ -567,17 +695,30 @@ fn execute(words: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let command = command.unwrap_or(commands::implied(&options));
+    let kind = commands::spec_type(&options)?;
+    let disabled = options.has("--no-spec") || kind == Some(commands::SpecType::Disabled);
+    let draft_path = options.any(&commands::DRAFT).filter(|_| !disabled);
+    if kind == Some(commands::SpecType::Ngram) {
+        return Err(String::from("ngram is CPU self-speculation; on GPU use --suffix-anchor or -d with a draft model"));
+    }
+    if kind == Some(commands::SpecType::DFlash) {
+        if disabled || options.has("--suffix-anchor") || options.has("--spec-tree") {
+            return Err(String::from("choose DFlash-2 without --no-spec, --suffix-anchor or --spec-tree"));
+        }
+        if draft_path.is_none_or(|it| it.is_empty()) {
+            return Err(String::from("--spec-type dflash requires a GPU draft model (-d or -md)"));
+        }
+    }
     let path = hub::model_path(&options)?;
     let path = path.as_str();
-    let draft_path = options.any(&commands::DRAFT);
     let context = options.parsed::<usize>(&commands::CONTEXT, "a whole number")?.unwrap_or(DEFAULT_CONTEXT);
     if context == 0 || context > MAX_CONTEXT {
         return Err(format!("`--ctx` has to be 1 to {MAX_CONTEXT}"));
     }
     let device = i32::try_from(options.number("--device", 0)?).map_err(|_| String::from("no such `--device`"))?;
     let kv_quant = parse_kv_quant(&options)?;
-    let suffix_anchor = options.has("--suffix-anchor");
-    let spec_tree = options.has("--spec-tree");
+    let suffix_anchor = !disabled && options.has("--suffix-anchor");
+    let spec_tree = !disabled && options.has("--spec-tree");
 
     commands::check(command, &options, true, true)?;
 
@@ -595,9 +736,12 @@ fn execute(words: &[String]) -> Result<(), String> {
     // With no layers on the GPU, the CPU engine says what it can't run.
     if asked != Some(0) {
         if let Some(_experts) = detect_moe_gguf(path)? {
-            if command != "run" {
+            if kind == Some(commands::SpecType::DFlash) {
+                return Err(String::from("this MoE engine does not support DFlash-2"));
+            }
+            if command != "run" && command != "serve" {
                 return Err(format!(
-                    "MoE GGUF models currently support `run` only (`{command}` is not supported for MoE yet)"
+                    "MoE GGUF models currently support `run` and `serve` only (`{command}` is not supported for MoE yet)"
                 ));
             }
             if options.has("--disk-stream") && options.text("--host-cache-mib").is_some() {
@@ -608,17 +752,28 @@ fn execute(words: &[String]) -> Result<(), String> {
             } else {
                 options.parsed::<usize>(&["--host-cache-mib"], "a whole number")?
             };
-            let warmup = options.has("--warmup");
+            if command == "serve" {
+                return serve_moe(path, device, host_limit, &options);
+            }
+            let warmup = options.has("--warmup") && !options.has("--no-warmup");
+            let file_prompt = match (options.any(&commands::FILE), options.any(&["--prompt", "-p"])) {
+                (Some(_), Some(_)) => return Err(String::from("give either a prompt file or a prompt")),
+                (Some(file), None) => {
+                    Some(std::fs::read_to_string(file).map_err(|error| format!("can't read `{file}`: {error}"))?)
+                }
+                _ => None,
+            };
             let n = options.parsed::<usize>(&["-n", "--n-predict"], "a whole number")?.unwrap_or(128);
             let np = options.parsed::<usize>(&["-np", "--parallel"], "a whole number")?.unwrap_or(1);
             let cache_mib = options.number("--cache-mib", 0)?;
             return moe_gpu_cuda::run_moe_generate_with_options(
                 moe_gpu_cuda::MoeCliConfig {
                     model: path,
-                    prompt: options.any(&["--prompt", "-p"]),
+                    prompt: file_prompt.as_deref().or(options.any(&["--prompt", "-p"])),
                     tokens: options.text("--tokens"),
                     n,
                     np,
+                    ctx: options.parsed::<usize>(&commands::CONTEXT, "a whole number")?.unwrap_or(0),
                     cache_mib,
                     receipt: options.text("--receipt"),
                 },
@@ -674,6 +829,7 @@ fn execute(words: &[String]) -> Result<(), String> {
         spec_tree: !need_gdn && spec_tree,
     };
     let mut engine = open(&target, draft, &modules, &settings)?;
+    engine.chain_greedy = matches!(command, "bench" | "run") && options.text("--trace").is_none();
     drop((target, loaded, placeholder));
 
     if tokenizer.as_ref().is_some_and(|it| it.size() > engine.vocab) {
@@ -686,7 +842,13 @@ fn execute(words: &[String]) -> Result<(), String> {
         vocab: engine.vocab,
         threads: 1,
     };
-    let result = commands::dispatch(command, &mut engine, &setup, &options);
+    // Track D: slots of a server.
+    let slots = if command == "serve" { commands::slots(&options)? } else { 1 };
+    let result = if slots > 1 { engine.inner.reserve_slots(slots, context) } else { Ok(()) };
+    if result.is_ok() && slots > 1 && engine.is_speculative() {
+        eprintln!("going on without drafts, since several slots take turns with a token each");
+    }
+    let result = result.and_then(|_| commands::dispatch(command, &mut engine, &setup, &options));
     let closed = engine.inner.close().map_err(|code| driver_error("closing", code));
     result.and(closed)
 }

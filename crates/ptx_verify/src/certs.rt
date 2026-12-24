@@ -1,7 +1,7 @@
 //! Production PTX kernel safety certificates, launch residual verification,
 //! and module-level verification entry points.
 //!
-//! All 72 production kernels across six modules are checked against raw PTX bytes.
+//! All 81 production kernels across six modules are checked against raw PTX bytes.
 //! The 3 unlaunched inline kernels in `crates/cuda_ptx/src/ptx_emit.rt` are kept
 //! in `INLINE_SMOKE_CERTS` as a pipeline smoke fixture and NEVER counted as production kernels.
 
@@ -65,7 +65,7 @@ const fn cert(
     }
 }
 
-/// Complete certificate table for all 72 verified production kernels across all 6 `.ptx` modules.
+/// Complete certificate table for all 81 verified production kernels across all 6 `.ptx` modules.
 pub const PRODUCTION_CERTS: &[KernelCert] = &[
     // --- sm86_glimmer_fused.ptx (5/5) ---
     cert("sm86_glimmer_fused.ptx", "embed_lookup", "RRRSSW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
@@ -110,7 +110,8 @@ pub const PRODUCTION_CERTS: &[KernelCert] = &[
     cert("sm86_moe_w4a8.ptx", "moe_delta", "RRRRRWRWR", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
     cert("sm86_moe_w4a8.ptx", "moe_attention", "RRRWWRS", IndexPattern::MixedRadix3D, 0, 0, 0, 32, false),
 
-    // --- sm86_dense_gqa.ptx (7/7) ---
+    // --- sm86_dense_gqa.ptx (14/14) ---
+    cert("sm86_dense_gqa.ptx", "compact_tree_all", "RR", IndexPattern::MixedRadix2D, 0, 64, 0, 0, false),
     cert("sm86_dense_gqa.ptx", "qk_norm_rope_kv_store", "RRRRWWWSSSSSSSRW", IndexPattern::MixedRadix3D, 0, 0, 0, 8, false),
     cert("sm86_dense_gqa.ptx", "direct_attention_quant", "RRRRRRSSSSSRSWWW", IndexPattern::MixedRadix3D, 0, 0, 0, 12512, false),
     cert("sm86_dense_gqa.ptx", "flashdecode_split", "RRRRSSSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
@@ -118,8 +119,20 @@ pub const PRODUCTION_CERTS: &[KernelCert] = &[
     cert("sm86_dense_gqa.ptx", "flashdecode_gate_quant", "RRSSSSWWWR", IndexPattern::MixedRadix2D, 0, 0, 0, 832, false),
     cert("sm86_dense_gqa.ptx", "kv_pack", "RWRSS", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
     cert("sm86_dense_gqa.ptx", "kv_flashdecode", "RRRRSSSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 16384, false),
+    // dense_store: x,qw,kw,step RO; q,k,v RW; heads,kv,dim,window,eps scalar; freq,qb,kb,vb RO.
+    cert("sm86_dense_gqa.ptx", "dense_store", "RRRRWWWSSSSSRRRR", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
+    // dense_attention: q,k,v,step RO; heads,kv,dim,window,scale,cap,temp_scale,orig_ctx scalar; out RW.
+    cert("sm86_dense_gqa.ptx", "dense_attention", "RRRRSSSSSSSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
+    // dense_activation: gu RO; out RW; ff,kind scalar.
+    cert("sm86_dense_gqa.ptx", "dense_activation", "RWSS", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
+    // dense_scale: data RW; factor scalar. 1D grid idx = ctaid.x * 256 + tid.x.
+    cert("sm86_dense_gqa.ptx", "dense_scale", "WS", IndexPattern::Linear1D, 0, 0, 0, 0, false),
+    // dense_product: x,w,so RO; y RW; n,k scalar; last RO (nullable); ids RW (nullable).
+    cert("sm86_dense_gqa.ptx", "dense_product", "RRRWSSRW", IndexPattern::MixedRadix3D, 0, 0, 0, 0, false),
+    // dense_residual: res RW; branch,post,next RO; h,eps scalar; out RW. Static smem partial[8] = 32 B.
+    cert("sm86_dense_gqa.ptx", "dense_residual", "WRRRSSW", IndexPattern::MixedRadix2D, 0, 0, 0, 32, false),
 
-    // --- sm86_dflash2.ptx (11/11) ---
+    // --- sm86_dflash2.ptx (13/13) ---
     cert("sm86_dflash2.ptx", "setup_noise", "RSW", IndexPattern::Linear1D, 0, 0, 0, 0, false),
     cert("sm86_dflash2.ptx", "f16_projection", "RRWSSS", IndexPattern::MixedRadix2D, 0, 0, 0, 2048, false),
     cert("sm86_dflash2.ptx", "conv_quant", "RRRSSSSWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 0, false),
@@ -129,6 +142,8 @@ pub const PRODUCTION_CERTS: &[KernelCert] = &[
     cert("sm86_dflash2.ptx", "draft_split", "RRRRRRSSW", IndexPattern::MixedRadix3D, 0, 0, 0, 17408, false),
     cert("sm86_dflash2.ptx", "draft_combine_quant", "RWWW", IndexPattern::MixedRadix2D, 0, 0, 0, 64, false),
     cert("sm86_dflash2.ptx", "selector_walk", "RRRRRRSWW", IndexPattern::SingleWriter, 0, 0, 0, 1092, false),
+    cert("sm86_dflash2.ptx", "selector_pastree", "RRRRRRSSWW", IndexPattern::Linear1D, 0, 256, 0, 3780, false),
+    cert("sm86_dflash2.ptx", "verify_tree_greedy", "RRSWW", IndexPattern::SingleWriter, 0, 32, 0, 0, false),
     cert("sm86_dflash2.ptx", "advance_greedy", "WWSS", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
     cert("sm86_dflash2.ptx", "verify_greedy", "RRSSWR", IndexPattern::SingleWriter, 0, 1, 0, 0, false),
 
@@ -141,7 +156,7 @@ pub const PRODUCTION_CERTS: &[KernelCert] = &[
     cert("sm86_w4a8_imma.ptx", "w4a8_swiglu16", "RRRRRSSWWW", IndexPattern::CpAsyncDoubleBuf, 0, 0, 8192, 24832, false),
     cert("sm86_w4a8_imma.ptx", "w4a8_imma", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 4096, 8192, false),
     cert("sm86_w4a8_imma.ptx", "w4a8_imma_4096", "RRRRRWSS", IndexPattern::MixedRadix2D, 0, 0, 0, 32768, false),
-    cert("sm86_w4a8_imma.ptx", "w4a8_imma_split", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 4096, 8192, false),
+    cert("sm86_w4a8_imma.ptx", "w4a8_imma_split", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 8192, 24576, false),
     cert("sm86_w4a8_imma.ptx", "w4a8_persistent64_split", "RRRRRWSS", IndexPattern::CpAsyncDoubleBuf, 0, 0, 16384, 32768, false),
     cert("sm86_w4a8_imma.ptx", "lm_head_block", "RRRRRWSSWSW", IndexPattern::CpAsyncDoubleBuf, 0, 0, 8192, 16384, false),
     cert("sm86_w4a8_imma.ptx", "lm_head_reduce", "RRSW", IndexPattern::SingleWriter, 0, 0, 0, 64, false),

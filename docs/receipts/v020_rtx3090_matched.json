@@ -1,0 +1,278 @@
+{
+  "schema": "llama-rattle-v020-rtx3090/1",
+  "commit": "413d3aee59107d09058f54164a8550dd01dcbbf3",
+  "started_at": "2026-12-24T16:25:56Z",
+  "rattle": {
+    "code_p19_linear": {
+      "decode_median": 354.27,
+      "prefill_median": 722.99,
+      "decode_samples": [
+        356.46,
+        352.36,
+        354.27
+      ],
+      "prefill_samples": [
+        722.99,
+        725.58,
+        699.69
+      ],
+      "prompt_tokens": 19,
+      "accepted_tokens": 112,
+      "drafted_tokens": 225
+    },
+    "code_p19_pastree075": {
+      "decode_median": 375.45,
+      "prefill_median": 784.2,
+      "decode_samples": [
+        376.07,
+        375.45,
+        375.12
+      ],
+      "prefill_samples": [
+        792.73,
+        784.2,
+        777.89
+      ],
+      "prompt_tokens": 19,
+      "accepted_tokens": 112,
+      "drafted_tokens": 225
+    },
+    "chat_code_linear": {
+      "decode_median": 160.93,
+      "prefill_median": 688.06,
+      "decode_samples": [
+        160.73,
+        160.93,
+        161.13
+      ],
+      "prefill_samples": [
+        689.99,
+        688.06,
+        680.76
+      ],
+      "prompt_tokens": 18,
+      "accepted_tokens": 94,
+      "drafted_tokens": 495
+    },
+    "chat_code_pastree075": {
+      "decode_median": 179.95,
+      "prefill_median": 687.96,
+      "decode_samples": [
+        179.92,
+        180.29,
+        179.95
+      ],
+      "prefill_samples": [
+        694.96,
+        687.96,
+        671.07
+      ],
+      "prompt_tokens": 18,
+      "accepted_tokens": 98,
+      "drafted_tokens": 435
+    },
+    "chat_code_pastree10": {
+      "decode_median": 186.39,
+      "prefill_median": 691.84,
+      "decode_samples": [
+        186.39,
+        186.96,
+        185.91
+      ],
+      "prefill_samples": [
+        691.84,
+        692.13,
+        689.1
+      ],
+      "prompt_tokens": 18,
+      "accepted_tokens": 99,
+      "drafted_tokens": 420
+    },
+    "prose_linear": {
+      "decode_median": 116.23,
+      "prefill_median": 752.27,
+      "decode_samples": [
+        116.27,
+        116.2,
+        116.23
+      ],
+      "prefill_samples": [
+        743.3,
+        755.33,
+        752.27
+      ],
+      "prompt_tokens": 20,
+      "accepted_tokens": 81,
+      "drafted_tokens": 690
+    },
+    "prose_pastree075": {
+      "decode_median": 149.27,
+      "prefill_median": 825.89,
+      "decode_samples": [
+        147.69,
+        149.27,
+        149.78
+      ],
+      "prefill_samples": [
+        822.31,
+        825.89,
+        838.77
+      ],
+      "prompt_tokens": 20,
+      "accepted_tokens": 89,
+      "drafted_tokens": 570
+    },
+    "nodraft_code_p19": {
+      "decode_median": 52.25,
+      "prefill_median": 750.2,
+      "decode_samples": [
+        52.26,
+        52.25,
+        52.25
+      ],
+      "prefill_samples": [
+        748.44,
+        751.76,
+        750.2
+      ],
+      "prompt_tokens": 19,
+      "accepted_tokens": 0,
+      "drafted_tokens": 0
+    },
+    "nodraft_p512": {
+      "decode_median": 0,
+      "prefill_median": 1768.61,
+      "decode_samples": [
+        0,
+        0,
+        0
+      ],
+      "prefill_samples": [
+        1768.61,
+        1769.22,
+        1734.2
+      ],
+      "prompt_tokens": 511,
+      "accepted_tokens": 0,
+      "drafted_tokens": 0
+    },
+    "quickstart_1024": {
+      "linear": {
+        "stderr": "prompt: 49 tokens at 1410.90/s, generated: 898 tokens at 148.82/s",
+        "len": 173,
+        "has_def": true,
+        "out_sha": "f83c5a650e0f31afa1f1ffd4d7717e1f683d33f694373d88826912ab52b9120d"
+      },
+      "pastree075": {
+        "stderr": "prompt: 49 tokens at 1410.17/s, generated: 898 tokens at 167.40/s",
+        "len": 173,
+        "has_def": true,
+        "out_sha": "f83c5a650e0f31afa1f1ffd4d7717e1f683d33f694373d88826912ab52b9120d"
+      },
+      "exact_match": true
+    }
+  },
+  "llamacpp": {
+    "dflash2": {
+      "code_p19": {
+        "decode_median": 116.22,
+        "prefill_median": 356.13,
+        "decode_samples": [
+          116.22,
+          116.22,
+          114.38
+        ],
+        "prefill_samples": [
+          347.44,
+          357.18,
+          356.13
+        ],
+        "drafted_tokens": 111,
+        "accepted_tokens": 88
+      },
+      "chat_code": {
+        "decode_median": 107.79,
+        "prefill_median": 338.05,
+        "decode_samples": [
+          107.72,
+          107.87,
+          107.79
+        ],
+        "prefill_samples": [
+          336.86,
+          338.05,
+          339.94
+        ],
+        "drafted_tokens": 123,
+        "accepted_tokens": 85
+      },
+      "prose": {
+        "decode_median": 100.59,
+        "prefill_median": 365.14,
+        "decode_samples": [
+          100.63,
+          100.13,
+          100.59
+        ],
+        "prefill_samples": [
+          365.14,
+          376.1,
+          362.91
+        ],
+        "drafted_tokens": 135,
+        "accepted_tokens": 82
+      }
+    },
+    "nodraft": {
+      "code_p19": {
+        "decode_median": 48.29,
+        "prefill_median": 355.31,
+        "decode_samples": [
+          48.34,
+          48.29,
+          48.22
+        ],
+        "prefill_samples": [
+          354.86,
+          358.98,
+          355.31
+        ],
+        "drafted_tokens": 0,
+        "accepted_tokens": 0
+      }
+    },
+    "prefill": {
+      "p19": {
+        "prefill_median": 636.48,
+        "prefill_samples": [
+          607.45,
+          636.51,
+          636.48
+        ],
+        "build_commit": "e86f02bcd",
+        "build_number": 12995
+      },
+      "p512": {
+        "prefill_median": 1640.87,
+        "prefill_samples": [
+          1666.7,
+          1631.51,
+          1640.87
+        ],
+        "build_commit": "e86f02bcd",
+        "build_number": 12995
+      }
+    }
+  },
+  "ratios": {
+    "code_p19_linear_vs_llamacpp": 3.05,
+    "code_p19_pastree075_vs_llamacpp": 3.23,
+    "chat_code_pastree075_vs_llamacpp": 1.67,
+    "chat_code_pastree10_vs_llamacpp": 1.73,
+    "prose_pastree075_vs_llamacpp": 1.48,
+    "nodraft_code_vs_llamacpp": 1.08,
+    "prefill_p19_vs_llamacpp": 1.18,
+    "prefill_p512_vs_llamacpp": 1.08
+  },
+  "finished_at": "2026-12-24T16:35:09Z"
+}

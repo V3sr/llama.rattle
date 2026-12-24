@@ -6,6 +6,7 @@ use crate::runtime::{HybridFunctions, Runtime};
 use crate::model::{Config, Matrix, Model, Shape, Weights};
 use crate::dense_gpu::{panel, Pass, Work};
 use crate::driver::Reply;
+use crate::multi_slot::{Batch, Device, MOST_SLOTS, Memory, Slots, Tile, step_words};
 
 const RECORD: usize = 10240+2048+6144+48;
 const RING_WORDS: usize = (2048+64)*1024/2;
@@ -36,9 +37,75 @@ pub struct Hybrid {
     saved: Option<u32>,
     pos: u32,
     capacity: u32,
+    // Track D: what more slots need, see multi_slot.
+    scratch: Scratch,
+    weights: Vec<(String, u64, u64)>,
+    slots: Option<Slots>,
+    lanes: Vec<Lane>,
+}
+
+/// A slot's recurrent state, and its graph, which has the addresses of that state and of the slot's KV cache.
+struct Lane { state: u64, graph: u64 }
+
+struct LaneDevice<'a> { engine: &'a Hybrid }
+
+impl Device for LaneDevice<'_> {
+    // The recurrent state isn't addressed by position, so it has to be cleared.
+    fn start(&mut self, slot: usize) -> Status<()> {
+        self.engine.copy_state(0, self.engine.lanes.get(slot).ok_or(-8)?.state)
+    }
+
+    fn run(&mut self, batch: &Batch<'_>) -> Status<u32> {
+        let e = self.engine;
+        let lane = e.lanes.get(batch.slot).ok_or(-8)?;
+        if batch.tokens.len() != 1 { return Err(-8); }
+        Runtime::write(e.step, &step_words(batch.tokens[0], batch.pos, batch.pos%2112, 1))?;
+        let v = e.rt.replay(lane.graph, e.reply)?;
+        if v.count != 1 || v.draft[0] != batch.tokens[0] { return Err(-9); }
+        Ok(v.targets[0])
+    }
+
+    // The graph keeps no scores.
+    fn scores(&mut self, _tile: Tile) -> Status<Vec<f32>> { Err(-8) }
 }
 
 impl Hybrid {
+    /// Makes `count` slots for `feed_slot`, each with a KV cache, a recurrent state and a graph of its own. The first has
+    /// those of the engine itself, but its graph leaves a draft alone.
+    pub fn reserve_slots(&mut self, count: usize) -> Status<()> {
+        if self.slots.is_some() { return Err(-8); }
+        if count == 0 || count > MOST_SLOTS { return Err(-5); }
+        for slot in 0..count {
+            let mut scratch = Scratch { rows: 1, plain: true, state: self.state, ..self.scratch };
+            if slot > 0 {
+                scratch.cache = self.rt.alloc(cache_bytes(self.capacity))?;
+                scratch.state = self.rt.alloc(TOTAL*4)?;
+            }
+            self.rt.begin()?;
+            let result = scratch.record(self, Weights { tensors: self.weights.clone() });
+            let graph = self.rt.finish(result)?;
+            self.lanes.push(Lane { state: scratch.state, graph });
+        }
+        self.slots = Some(Slots::new(count, self.capacity as usize, VOCAB, Memory::Recurrent));
+        Ok(())
+    }
+
+    pub fn slot_count(&self) -> usize { self.slots.as_ref().map_or(0, |it| it.len()) }
+
+    /// All slots start again. The engine's own text ends as well, since the first slot has its state.
+    pub fn clear_slots(&mut self) -> Status<()> {
+        if let Some(it) = &mut self.slots { it.clear(); }
+        self.reset()
+    }
+
+    /// Runs tokens in a slot from position `start` on, without a draft. See `multi_slot::Slots::feed`.
+    pub fn feed_slot(&mut self, slot: usize, tokens: &[u32], start: usize) -> Status<u32> {
+        let mut slots = self.slots.take().ok_or(-8)?;
+        let result = slots.feed(&mut LaneDevice { engine: self }, slot, tokens, start, false);
+        self.slots = Some(slots);
+        Ok(result?.0)
+    }
+
     fn copy_state(&self, from: u64, to: u64) -> Status<()> {
         self.rt.launch(self.f.gdn_checkpoint, (TOTAL/256) as u32, 1, 256,
             &[from, to, TOTAL as u64])?;
@@ -182,21 +249,26 @@ impl Hybrid {
     pub fn close(mut self) -> Status<()> { self.rt.close() }
 }
 
+fn cache_bytes(capacity: u32) -> usize { 16*4096*capacity as usize }
+
+#[derive(Clone, Copy)]
 struct Scratch {
     res: u64, branch: u64, proj: u64, mixed: u64, ba: u64, query: u64,
     codes: u64, scales: u64, sums: u64, scores: u64, indices: u64, ids: u64,
     cache: u64, rows: u32,
+    // The recurrent state that a graph changes, and whether it leaves the draft alone.
+    state: u64, plain: bool,
 }
 
 impl Scratch {
-    fn alloc(rt: &mut Runtime, capacity: u32, m: usize) -> Status<Self> {
+    fn alloc(rt: &mut Runtime, capacity: u32, m: usize, state: u64) -> Status<Self> {
         Ok(Self {
             res: rt.alloc(m*5120*4)?, branch: rt.alloc(m*5120*4)?, proj: rt.alloc(m*34816*4)?,
             mixed: rt.alloc(m*6144*4)?, ba: rt.alloc(m*96*4)?, query: rt.alloc(m*6144*2)?,
             codes: rt.alloc(m*17408)?, scales: rt.alloc(m*136)?, sums: rt.alloc(m*272)?,
             scores: rt.alloc(m*31040*4)?, indices: rt.alloc(m*31040*4)?, ids: rt.alloc(m*4)?,
-            rows: 1,
-            cache: rt.alloc(16*4096*capacity as usize)?,
+            rows: 1, state, plain: false,
+            cache: rt.alloc(cache_bytes(capacity))?,
         })
     }
 
@@ -221,7 +293,8 @@ impl Scratch {
         let rt = &e.rt;
         let f = &rt.f;
         let embed = w.matrix("embed", 248320, 5120)?;
-        let pass = e.draft.as_ref().map(|d| Pass {
+        let draft = if self.plain { None } else { e.draft.as_ref() };
+        let pass = draft.map(|d| Pass {
             rt, w: &d.work, c: &d.config, target: &d.target, draft: &d.model,
             rows: self.rows, external: false, direct: false,
         });
@@ -242,14 +315,14 @@ impl Scratch {
         }
         rt.launch(f.embed_lookup, 20, self.rows, 256,
             &[tokens, embed.data, embed.so, 5120, 248320, self.res])?;
-        let mut recurrent = e.state;
+        let mut recurrent = self.state;
         let span = e.capacity as u64*2048;
         let mut cache = self.cache;
         for i in 0..64 {
             let p = format!("layers.{}.", i);
             let pre = w.get(&format!("{}input_layernorm",p),20480)?;
             let mut tap = 0;
-            if let Some(d) = &e.draft {
+            if let Some(d) = draft {
                 for (index,layer) in d.config.taps.iter().enumerate() {
                     if i == *layer+1 { tap = d.work.taps+index as u64*5120*4; }
                 }
@@ -323,7 +396,7 @@ impl Scratch {
             rt.launch(f.lm_head_reduce, 1, 1, 256, &[self.scores, self.indices, 31040, self.ids])?;
         }
         rt.launch(f.verify_greedy, 1, 1, 32, &[self.ids, tokens, live as u64, 248320, e.reply, e.step])?;
-        if let Some(d) = &e.draft {
+        if let Some(d) = draft {
             if self.rows == 16 {
                 rt.launch(e.f.gdn_commit, 3112, 48, 256, &[e.state, d.journal, e.reply, live as u64])?;
             }
@@ -381,13 +454,14 @@ pub unsafe fn open_stream<R: std::io::Read>(ordinal: i32, images: Images<'_>, hy
 
 fn capture(mut rt: Runtime, f: HybridFunctions, weights: Weights,
            prepared: Option<(Package<'_>,Weights,u32)>, capacity: u32) -> Status<Hybrid> {
-    let mut scratch = Scratch::alloc(&mut rt, capacity, if prepared.is_some() { 16 } else { 1 })?;
+    let state = rt.alloc(TOTAL*4)?;
+    let mut scratch = Scratch::alloc(&mut rt, capacity, if prepared.is_some() { 16 } else { 1 }, state)?;
     let step;
     let reply;
     let draft = if let Some((package,d,block)) = prepared {
         let shape = Shape { layers: 5, width: 5120, ff: 17408, heads: 32, kv: 8,
                             eps: 1e-6, theta: 10000000.0 };
-        let config = Config { has_qk_norm: true, serial_kv: false, target: Shape { layers: 64, ..shape }, draft: shape,
+        let config = Config { dense: crate::model::Dense::default(), has_qk_norm: true, serial_kv: false, target: Shape { layers: 64, ..shape }, draft: shape,
             hybrid: true, quant: crate::KvQuant::Fp16, vocab: VOCAB, padded: VOCAB,
             mask: 248070, taps: vec![5,19,33,47,61], capacity };
         config.check()?;
@@ -408,8 +482,9 @@ fn capture(mut rt: Runtime, f: HybridFunctions, weights: Weights,
         None
     };
     let mut e = Hybrid {
-        step, reply, draft, state: rt.alloc(TOTAL*4)?,
+        step, reply, draft, state,
         backup: rt.alloc(TOTAL*4)?, rt, f, graph: 0, saved: None, pos: 0, capacity,
+        scratch, weights: weights.tensors.clone(), slots: None, lanes: Vec::new(),
     };
     e.reset()?;
     if e.draft.is_some() {

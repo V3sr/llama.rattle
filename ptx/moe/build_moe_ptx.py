@@ -1,4 +1,4 @@
-"""Build with nvcc and its sibling ptxas. --check leaves both artifacts intact."""
+"""Build with CUDA 12.4 nvcc and ptxas plus a newer ptxas for sm_120."""
 import argparse
 import hashlib
 import json
@@ -67,6 +67,7 @@ def resources(log, arch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nvcc", default=shutil.which("nvcc"))
+    parser.add_argument("--ptxas-newer", type=Path, required=True, help="ptxas supporting sm_120")
     parser.add_argument("--ccbin")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
@@ -86,24 +87,19 @@ def main():
 
         path = Path(work) / SOURCE.with_suffix(".ptx").name
         run(nvcc, *host, "-ptx", "-arch=sm_80", "-O3", SOURCE.name, "-o", path)
-        original = path.read_text(encoding="ascii")
-        # Match the driver JIT level of the other modules only if every
-        # target has byte-identical machine code at the lower PTX version.
-        ptx = re.sub(r"(?m)^\.version 9\.\d+$", ".version 9.0", original)
+        ptx = path.read_text(encoding="ascii")
+        if ".version 8.4" not in ptx.splitlines():
+            raise ValueError("expected PTX 8.4 from CUDA 12.4 nvcc")
         abi = layout(ptx)
-        cubin = Path(work) / "module.cubin"
+        # Relative paths also work with Windows ptxas.exe under WSL.
+        cubin = path.relative_to(ROOT).with_suffix(".cubin")
         stats = {}
         for arch in ARCHES:
-            cmd = [assembler, "-arch=" + arch, "-v", path, "-o", cubin]
-            path.write_bytes(original.encode("ascii"))
-            run(*cmd)
-            reference = cubin.read_bytes()
-            path.write_bytes(ptx.encode("ascii"))
-            stats[arch] = resources(run(*cmd), arch)
-            if reference != cubin.read_bytes():
-                raise ValueError(f"PTX compatibility change altered code on {arch}")
-        manifest = dict(target="sm_80", address_bits=64, modules={path.name: abi},
-                        sha256=hashlib.sha256(path.read_bytes()).hexdigest(), resources=stats)
+            tool = args.ptxas_newer.resolve() if arch == "sm_120" else assembler
+            log = run(tool, "-arch=" + arch, "-v", path.relative_to(ROOT), "-o", cubin)
+            stats[arch] = resources(log, arch)
+        manifest = dict(target="sm_80", address_bits=64, modules_ptx="8.4", modules={path.name: abi},
+                        sha256=hashlib.sha256(ptx.encode("ascii")).hexdigest(), resources=stats)
         files = {path.name: ptx, "moe_manifest.json": json.dumps(manifest, indent=2) + "\n"}
         for name, content in files.items():
             dest = ROOT / name

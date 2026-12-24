@@ -913,8 +913,12 @@ fn tool_requests() {
     let choice = |source: &str| tool_call::parse_tool_choice(&json(source));
     assert_eq!(choice("null"), Ok(ToolChoice::Auto));
     assert_eq!(choice(r#""none""#), Ok(ToolChoice::None));
+    assert_eq!(choice(r#""auto""#), Ok(ToolChoice::Auto));
     assert_eq!(choice(r#""required""#), Ok(ToolChoice::Required));
+    assert_eq!(choice(r#"{"type":"auto"}"#), Ok(ToolChoice::Auto));
+    assert_eq!(choice(r#"{"type":"none"}"#), Ok(ToolChoice::None));
     assert_eq!(choice(r#"{"type":"any"}"#), Ok(ToolChoice::Required));
+    assert_eq!(choice(r#"{"type":"auto","disable_parallel_tool_use":true}"#), Ok(ToolChoice::Auto));
     for source in [r#"{"type":"function","function":{"name":"f"}}"#, r#"{"type":"function","name":"f"}"#, r#"{"type":"tool","name":"f"}"#] {
         assert_eq!(choice(source), Ok(ToolChoice::Function(String::from("f"))));
     }
@@ -923,4 +927,83 @@ fn tool_requests() {
     assert_eq!(tools("null"), Ok(Vec::new()));
     assert!(tools("{}").is_err() && tools("[{}]").is_err() && tools(r#"[{"name":"a"},{"name":"a"}]"#).is_err());
     assert!(tools(r#"[{"name":"a","parameters":3}]"#).is_err());
+}
+
+#[test]
+fn muse_channels_split_across_any_chunking() {
+    use crate::think::MuseStream;
+
+    let sample = " to=self<|message|>Plan: write fib.<|eom|><|start|>assistant to=user<|message|>def fib(n): return n";
+    let run_chunks = |chunks: &[&str]| -> (String, String, bool, bool) {
+        let mut s = MuseStream::new();
+        let (mut r, mut c) = (String::new(), String::new());
+        for ch in chunks {
+            let d = s.push(ch);
+            r.push_str(&d.reasoning_content);
+            c.push_str(&d.content);
+        }
+        let last = s.finish();
+        r.push_str(&last.reasoning_content);
+        c.push_str(&last.content);
+        (r, c, s.has_reasoning(), s.has_content())
+    };
+
+    let (r0, c0, hr, hc) = run_chunks(&[sample]);
+    assert_eq!(r0, "Plan: write fib.");
+    assert_eq!(c0, "def fib(n): return n");
+    assert!(hr && hc);
+
+    let chars: Vec<String> = sample.chars().map(|ch| ch.to_string()).collect();
+    let refs: Vec<&str> = chars.iter().map(|it| it.as_str()).collect();
+    let (r1, c1, _, _) = run_chunks(&refs);
+    assert_eq!((r1, c1), (r0.clone(), c0.clone()));
+
+    let awkward = [" to=", "sel", "f<|mes", "sage|>Plan:", " write fib.", "<|eo", "m|><|st", "art|>assis", "tant to=us", "er<|messa", "ge|>def fib(n): return n"];
+    let (r2, c2, _, _) = run_chunks(&awkward);
+    assert_eq!((r2, c2), (r0, c0));
+
+    let (rt, ct, _, _) = run_chunks(&[" to=self<|message|>thinking<|eom|><|start|>assistant to=us"]);
+    assert_eq!(rt, "thinking");
+    assert_eq!(ct, "");
+
+    let (rl, cl, _, _) = run_chunks(&[" to=user<|message|>Muse uses to=self and to=user."]);
+    assert_eq!(rl, "");
+    assert_eq!(cl, "Muse uses to=self and to=user.");
+
+    // Real partial headers at EOF are still dropped cleanly.
+    for partial in [" to=se", " to=self<|mess", "<|start|>assistant to=us"] {
+        let (rp, cp, _, _) = run_chunks(&[partial]);
+        assert_eq!((rp.as_str(), cp.as_str()), ("", ""), "{partial:?}");
+    }
+
+    // Headerless replies fall through as content, both whole-string and in 1-byte chunks.
+    for plain in [
+        r#"{"answer":"Paris"}"#,
+        "Paris.",
+        "apple pie",
+        "   {\"ok\":true}",
+        "assistant: hello",
+        "to=x\nhello",
+    ] {
+        let (rw, cw, _, hc) = run_chunks(&[plain]);
+        assert_eq!(rw, "", "{plain:?}");
+        assert_eq!(cw, plain, "{plain:?}");
+        assert!(hc, "{plain:?}");
+
+        let one_char: Vec<String> = plain.chars().map(|ch| ch.to_string()).collect();
+        let one_refs: Vec<&str> = one_char.iter().map(|it| it.as_str()).collect();
+        let (r1, c1, _, _) = run_chunks(&one_refs);
+        assert_eq!((r1, c1), (rw, cw), "1-char {plain:?}");
+    }
+
+    // Headerless reply ending with `<|eot|>` still keeps its content.
+    let (re, ce, _, _) = run_chunks(&[r#"{"a":1}<|eot|>"#]);
+    assert_eq!((re.as_str(), ce.as_str()), ("", r#"{"a":1}"#));
+
+    // `new_content()` starts directly in Content even if the text begins like a header.
+    let mut direct = MuseStream::new_content();
+    let d1 = direct.push(" to=self or assistant");
+    let d2 = direct.finish();
+    assert_eq!(d1.reasoning_content + &d2.reasoning_content, "");
+    assert_eq!(d1.content + &d2.content, " to=self or assistant");
 }

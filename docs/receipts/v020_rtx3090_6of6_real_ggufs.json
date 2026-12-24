@@ -1,0 +1,77 @@
+{
+  "schema": "llama-rattle-v020-6of6-real-ggufs/1",
+  "commit": "e97f63e7294f11c112ddd3890a04c2a55b97f917",
+  "recorded_at": "2026-12-24T16:40:45Z",
+  "runs": 1,
+  "note": "Single-run (r=1) verification on final binaries. GPU repacks GGUF weights to W4A8; CPU runs un-repacked GGUF weights directly, so raw CPU-vs-GPU token streams diverge numerically while both backends generate coherent replies.",
+  "models": {
+    "Llama-3.2-1B": {
+      "file": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "cpu_rc": 0,
+      "cpu_stderr": "prompt: 19 tokens at 400.48/s, generated: 48 tokens at 53.33/s",
+      "cpu_chat_out": "A hash map is a data structure that stores key-value pairs in an array using a hash function to map keys to indices, allowing for efficient lookup, insertion, and deletion of elements. Each key is ass",
+      "gpu_rc": 0,
+      "gpu_stderr": "prompt: 19 tokens at 5031.23/s, generated: 48 tokens at 541.45/s",
+      "gpu_chat_out": "Here is a two-sentence explanation of a hash map:\n\nA hash map is a data structure that stores a collection of key-value pairs, where each key is unique and maps to a specific value. When you insert a "
+    },
+    "Qwen2.5-1.5B": {
+      "file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "cpu_rc": 0,
+      "cpu_stderr": "prompt: 17 tokens at 212.56/s, generated: 25 tokens at 46.04/s",
+      "cpu_chat_out": "A hash map is a data structure that stores key-value pairs and allows for efficient retrieval of values based on their keys.\n",
+      "gpu_rc": 0,
+      "gpu_stderr": "prompt: 17 tokens at 2947.34/s, generated: 48 tokens at 339.25/s",
+      "gpu_chat_out": "A hash map is a data structure that stores key-value pairs, allowing for efficient retrieval of values based on their keys. It uses a hash function to map keys to indices in an array, allowing for con"
+    },
+    "Ministral-3-3B": {
+      "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+      "cpu_rc": 0,
+      "cpu_stderr": "prompt: 12 tokens at 107.68/s, generated: 48 tokens at 20.46/s",
+      "cpu_chat_out": "A **hash map** (or hash table) is a data structure that stores key-value pairs using a **hash function** to compute an index into an array of buckets, enabling average-case constant-time lookups, inse",
+      "gpu_rc": 0,
+      "gpu_stderr": "prompt: 12 tokens at 1633.32/s, generated: 48 tokens at 261.30/s",
+      "gpu_chat_out": "A **hash map** (or hash table) is a data structure that stores key-value pairs for efficient lookup, insertion, and deletion by hashing those keys into fixed-size values (hashes) for quick retrieval.\n"
+    },
+    "Phi-3.5-mini": {
+      "file": "Phi-3.5-mini-instruct-Q4_K_M.gguf",
+      "cpu_rc": 0,
+      "cpu_stderr": "prompt: 18 tokens at 112.64/s, generated: 48 tokens at 16.20/s",
+      "cpu_chat_out": "A hash map is a data structure that implements an associative array abstract data type, which stores key-value pairs, allowing for efficient data retrieval based on keys through a hashing function tha",
+      "gpu_rc": 0,
+      "gpu_stderr": "prompt: 18 tokens at 2211.00/s, generated: 48 tokens at 219.88/s",
+      "gpu_chat_out": "A hash map, also known as a hash table, is a data structure that implements an associative array or an abstract map, which stores key-value pairs, where each key is unique, allowing for efficient data"
+    },
+    "Gemma-2-2B": {
+      "file": "gemma-2-2b-it-Q4_K_M.gguf",
+      "cpu_rc": 0,
+      "cpu_stderr": "prompt: 17 tokens at 183.29/s, generated: 48 tokens at 25.18/s",
+      "cpu_chat_out": "A hash map is a data structure that stores key-value pairs, where each key is mapped to a unique value. It uses a hash function to quickly retrieve the value associated with a given key, making it eff",
+      "gpu_rc": 0,
+      "gpu_stderr": "prompt: 17 tokens at 203.52/s, generated: 45 tokens at 167.85/s",
+      "gpu_chat_out": "A hash map is a data structure that uses a hash function to map keys to values. It allows for efficient lookups and storage of data by providing a fast way to retrieve values based on their unique key"
+    },
+    "Gemma-3-4B": {
+      "file": "google_gemma-3-4b-it-Q4_K_M.gguf",
+      "cpu_rc": 0,
+      "cpu_stderr": "prompt: 17 tokens at 130.02/s, generated: 48 tokens at 16.95/s",
+      "cpu_chat_out": "A hash map is a data structure that stores data in key-value pairs, allowing you to quickly retrieve values based on their associated keys. It uses a hashing function to calculate an index for each ke",
+      "gpu_rc": 0,
+      "gpu_stderr": "prompt: 17 tokens at 129.69/s, generated: 48 tokens at 128.53/s",
+      "gpu_chat_out": "A hash map is a data structure that stores key-value pairs, allowing you to quickly retrieve a value based on its associated key. It uses a hashing function to map keys to specific locations in memory"
+    }
+  },
+  "extra_checks": {
+    "phi35_ctx4097": {
+      "file": "Phi-3.5-mini-instruct-Q4_K_M.gguf",
+      "rc": 0,
+      "out": " Paris.\n\nParis is the capital of France, a country located in\n",
+      "stderr": "prompt: 5 tokens at 661.18/s, generated: 16 tokens at 278.51/s"
+    },
+    "ministral3_ctx16385": {
+      "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+      "rc": 0,
+      "out": " Paris. The capital of France is located in the north of France. The capital\n",
+      "stderr": "prompt: 6 tokens at 927.05/s, generated: 16 tokens at 313.11/s"
+    }
+  }
+}

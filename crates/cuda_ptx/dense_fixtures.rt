@@ -1,0 +1,200 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::fs;
+use gguf_repack::{Model, load_or_repack_in, placeholder_draft};
+
+pub const ARCHES: [&str; 7] = ["qwen3", "qwen2", "llama", "mistral", "phi3", "gemma2", "gemma3"];
+pub fn prompts(arch: &str) -> Vec<Vec<u32>> {
+    let prompt = vec![1, 3, 8, 4, 17, 2, 6];
+    let mut cases = vec![prompt.clone()];
+    if matches!(arch, "mistral" | "gemma2" | "gemma3") {
+        // Cross the 128-row tile and wrap a window+128 KV ring.
+        let mut long: Vec<u32> = (0..128).map(|i| (i*11+3)%32).collect();
+        long.extend(prompt);
+        cases.push(long);
+    }
+    cases
+}
+
+#[derive(Default)]
+struct Writer {
+    values: Vec<u8>,
+    value_count: u64,
+    table: Vec<u8>,
+    data: Vec<u8>,
+    tensor_count: u64,
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+impl Writer {
+    fn value(&mut self, key: &str, kind: u32, bytes: &[u8]) {
+        put_text(&mut self.values, key);
+        self.values.extend_from_slice(&kind.to_le_bytes());
+        self.values.extend_from_slice(bytes);
+        self.value_count += 1;
+    }
+
+    fn number(&mut self, key: &str, value: u32) {
+        self.value(key, 4, &value.to_le_bytes());
+    }
+
+    fn tensor(&mut self, name: &str, shape: &[usize], kind: u32, bytes: &[u8]) {
+        put_text(&mut self.table, name);
+        self.table.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for &size in shape {
+            self.table.extend_from_slice(&(size as u64).to_le_bytes());
+        }
+        self.table.extend_from_slice(&kind.to_le_bytes());
+        self.table.extend_from_slice(&(self.data.len() as u64).to_le_bytes());
+        self.data.extend_from_slice(bytes);
+        self.data.resize(self.data.len().next_multiple_of(32), 0);
+        self.tensor_count += 1;
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut out = b"GGUF\x03\0\0\0".to_vec();
+        out.extend_from_slice(&self.tensor_count.to_le_bytes());
+        out.extend_from_slice(&self.value_count.to_le_bytes());
+        out.extend_from_slice(&self.values);
+        out.extend_from_slice(&self.table);
+        out.resize(out.len().next_multiple_of(32), 0);
+        out.extend_from_slice(&self.data);
+        out
+    }
+}
+
+
+const H: usize = 256;
+pub const V: usize = 32;
+
+fn fixture(arch: &str, phi96: bool) -> Vec<u8> {
+    let mut w = Writer::default();
+    let mut name = Vec::new();
+    put_text(&mut name, arch);
+    w.value("general.architecture", 8, &name);
+    let gemma = matches!(arch, "gemma2" | "gemma3");
+    let dim = if phi96 { 96 } else if gemma { 256 } else if arch == "qwen2" { 64 } else { 128 };
+    let heads = if phi96 { 8 } else if dim == 64 { 4 } else { 2 };
+    let q = heads*dim;
+    let layers = if arch == "gemma3" { 2 } else { 1 };
+    for (key, n) in [("block_count", layers), ("embedding_length", H), ("feed_forward_length", H),
+                     ("attention.head_count", heads), ("attention.head_count_kv", 1),
+                     ("attention.key_length", dim), ("attention.value_length", dim), ("context_length", 256)] {
+        w.number(&format!("{arch}.{key}"), n as u32);
+    }
+    w.value(&format!("{arch}.attention.layer_norm_rms_epsilon"), 6, &1e-6f32.to_le_bytes());
+    w.value(&format!("{arch}.rope.freq_base"), 6, &500000f32.to_le_bytes());
+    if gemma || arch == "mistral" { w.number(&format!("{arch}.attention.sliding_window"), 3); }
+    if arch == "gemma3" {
+        w.number("gemma3.attention.sliding_window_pattern", 2);
+        w.value("gemma3.rope.freq_base_swa", 6, &10000f32.to_le_bytes());
+    }
+    if arch == "gemma2" {
+        w.value("gemma2.attn_logit_softcapping", 6, &0.5f32.to_le_bytes());
+        w.value("gemma2.final_logit_softcapping", 6, &2f32.to_le_bytes());
+    }
+    if arch == "phi3" {
+        let mut long = Vec::new();
+        put_text(&mut long, "longrope");
+        w.value("phi3.rope.scaling.type", 8, &long);
+        w.number("phi3.rope.scaling.original_context_length", 128);
+        w.value("phi3.rope.scaling.attn_factor", 6, &1.125f32.to_le_bytes());
+        w.tensor("rope_factors_short.weight", &[dim/2], 0, &1f32.to_le_bytes().repeat(dim/2));
+        w.tensor("rope_factors_long.weight", &[dim/2], 0, &2f32.to_le_bytes().repeat(dim/2));
+    }
+    if arch == "mistral3" {
+        let mut yarn = Vec::new();
+        put_text(&mut yarn, "yarn");
+        w.value("mistral3.rope.scaling.type", 8, &yarn);
+        w.value("mistral3.rope.scaling.factor", 6, &16f32.to_le_bytes());
+        w.number("mistral3.rope.scaling.original_context_length", 16);
+        w.value("mistral3.attention.temperature_scale", 6, &0.1f32.to_le_bytes());
+    }
+    if arch == "llama" {
+        let mut linear = Vec::new();
+        put_text(&mut linear, "linear");
+        w.value("llama.rope.scaling.type", 8, &linear);
+        w.value("llama.rope.scaling.factor", 6, &2f32.to_le_bytes());
+    }
+    // Binary fractions on a 16-level grid isolate activation and KV rounding.
+    let mut seed = 97u32;
+    let mut matrix = |w: &mut Writer, name: &str, cols: usize, rows: usize, scale: f32| {
+        let mut bytes = Vec::with_capacity(rows*cols*4);
+        for _ in 0..rows*cols {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = ((seed>>28) as f32-7.5)*scale;
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        w.tensor(name, &[cols, rows], 0, &bytes);
+    };
+    let vector = |w: &mut Writer, key: &str, n: usize, value: f32| {
+        w.tensor(key, &[n], 0, &value.to_le_bytes().repeat(n));
+    };
+    matrix(&mut w, "token_embd.weight", H, V, 0.03125);
+    if arch != "qwen3" { matrix(&mut w, "output.weight", H, V, 1.0/128.0); }
+    vector(&mut w, "output_norm.weight", H, 0.875);
+    for i in 0..layers {
+        let at = |key: &str| format!("blk.{i}.{key}.weight");
+        for key in ["attn_norm", "ffn_norm"] { vector(&mut w, &at(key), H, 1.0); }
+        if gemma {
+            for key in ["post_attention_norm", "post_ffw_norm"] { vector(&mut w, &at(key), H, 0.75); }
+        }
+        if matches!(arch, "gemma3" | "qwen3") {
+            for key in ["attn_q_norm", "attn_k_norm"] { vector(&mut w, &at(key), dim, 0.875); }
+        }
+        if arch == "phi3" {
+            matrix(&mut w, &at("attn_qkv"), H, q+2*dim, 1.0/128.0);
+            matrix(&mut w, &at("ffn_up"), H, 2*H, 1.0/256.0);
+        } else {
+            for (part, rows, bias) in [("q", q, 0.125), ("k", dim, -0.25), ("v", dim, 0.375)] {
+                matrix(&mut w, &at(&format!("attn_{part}")), H, rows, 1.0/128.0);
+                if arch == "qwen2" { vector(&mut w, &format!("blk.{i}.attn_{part}.bias"), rows, bias); }
+            }
+            for key in ["ffn_gate", "ffn_up"] { matrix(&mut w, &at(key), H, H, 1.0/256.0); }
+        }
+        matrix(&mut w, &at("attn_output"), q, H, 1.0/256.0);
+        matrix(&mut w, &at("ffn_down"), H, H, 1.0/256.0);
+    }
+    w.finish()
+}
+
+pub fn compare(name: &str, expected: &[f32], got: &[f32], tolerance: f32) -> bool {
+    assert_eq!(expected.len(), V);
+    assert_eq!(got.len(), V);
+    let mut max = 0.0f32;
+    for (&x, &y) in expected.iter().zip(got) {
+        assert!(x.is_finite() && y.is_finite());
+        max = max.max((x-y).abs());
+    }
+    let best = |row: &[f32]| (0..V).fold(0, |a,b| if row[b] > row[a] { b } else { a });
+    eprintln!("{name} max_abs={max} top1={}/{}", best(expected), best(got));
+    assert!(max <= tolerance, "{name} logit error exceeds {tolerance}");
+    best(expected) == best(got)
+}
+
+pub fn cases(check: impl FnMut(&str, &str, &[u8], &[u8])) {
+    run(&ARCHES, false, check);
+}
+
+pub fn extended_cases(check: impl FnMut(&str, &str, &[u8], &[u8])) {
+    run(&["phi3", "mistral3"], true, check);
+}
+
+fn run(arches: &[&str], extended: bool, mut check: impl FnMut(&str, &str, &[u8], &[u8])) {
+    let root = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| String::from("/tmp"));
+    let folder = format!("{root}/dense_parity_{extended}_{}", std::process::id());
+    fs::create_dir(&folder).unwrap();
+    for &arch in arches {
+        let path = format!("{folder}/{arch}.gguf");
+        fs::write(&path, fixture(arch, extended && arch == "phi3")).unwrap();
+        let bytes = load_or_repack_in(&folder, &Model::open(&path).unwrap(), 2).unwrap();
+        let draft = placeholder_draft(&bytes).unwrap();
+        check(arch, &path, &bytes, &draft);
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}

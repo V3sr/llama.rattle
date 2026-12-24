@@ -1,0 +1,50 @@
+-- `q4k_vnni` in AVX-512 VNNI: one Q4_K block (128 packed bytes = 256 weights) against 256 u8 activations.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, at, imm, mov, rax, rcx, rdi, rdx, ret, rsi, size16, size32, size8, vaddress, vand,
+    vextract, vinsert, vmov, vmovd, vpadd, vpbroadcast, vpmull, vpsrl, vreg, vstore, vxor, vzeroupper
+from RattleAssembly.WideNotation use vpdpbusd, wide
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Unpacks group `g` (32 packed bytes -> 64 nibbles in zmm1), runs two 512-bit `vpdpbusd`s
+-- (dot with `x` and sum with ones), scales by `[s[2g] x 8 | s[2g+1] x 8]`, and accumulates into zmm10/zmm11.
+abbrev pub group : Bool → ℕ → List Instruction
+group is_first g =
+    vmov 0 (vaddress (at rdi (32 * g)))
+    ∷ vand size8 1 0 (vreg 15)
+    ∷ vpsrl size16 2 0 4
+    ∷ vand size8 2 2 (vreg 15)
+    ∷ wide (vinsert 1 1 2)
+    ∷ wide (vmov 3 (vaddress (at rsi (64 * g))))
+    ∷ wide (vxor size32 4 4 (vreg 4))
+    ∷ vpdpbusd 4 3 (vreg 1)
+    ∷ wide (vxor size32 5 5 (vreg 5))
+    ∷ vpdpbusd 5 14 (vreg 1)
+    ∷ vpbroadcast size32 6 (vaddress (at rdx (8 * g)))
+    ∷ vpbroadcast size32 7 (vaddress (at rdx (8 * g + 4)))
+    ∷ wide (vinsert 6 6 7)
+    ∷ cond is_first
+        [ wide (vpmull size32 10 4 (vreg 6)), wide (vpmull size32 11 5 (vreg 6)) ]
+        [ wide (vpmull size32 4 4 (vreg 6)), wide (vpadd size32 10 10 (vreg 4)),
+          wide (vpmull size32 5 5 (vreg 6)), wide (vpadd size32 11 11 (vreg 5)) ]
+
+-- `w` is in rdi, `x` in rsi, `s` in rdx, `out` in rcx.
+abbrev pub code : List Instruction
+code =
+    mov rax (imm 0x0f0f_0f0f)
+    ∷ vmovd 15 rax
+    ∷ vpbroadcast size32 15 (vreg 15)
+    ∷ mov rax (imm 0x0101_0101)
+    ∷ vmovd 14 rax
+    ∷ vpbroadcast size32 14 (vreg 14)
+    ∷ wide (vinsert 14 14 14)
+    ∷ group true 0 ++ group false 1 ++ group false 2 ++ group false 3
+    ++ [ wide (vextract 12 10), vpadd size32 10 10 (vreg 12), vstore (at rcx 0) 10,
+         wide (vextract 12 11), vpadd size32 11 11 (vreg 12), vstore (at rcx 32) 11,
+         vzeroupper, ret ]
+
+abbrev pub body : Body
+body = record { code = code; Claims = Unit }

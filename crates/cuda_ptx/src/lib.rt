@@ -13,6 +13,7 @@ pub mod ptx_emit;
 pub mod dense_gpu;
 pub mod hybrid_gpu;
 pub mod qwen_hybrid_gpu;
+pub mod multi_slot;
 
 pub use container::{Package, read_header};
 pub use model::Shape;
@@ -39,8 +40,19 @@ impl KvQuant {
     }
 }
 
+// Softcapping is monotone, so greedy device reductions can use raw scores.
+// Apply it once to every vocabulary row returned for sampling.
+pub(crate) fn cap_logits(mut values: Vec<f32>, cap: f32) -> Vec<f32> {
+    if cap > 0.0 {
+        for value in &mut values { *value = cap*(*value/cap).tanh(); }
+    }
+    values
+}
+
 pub struct Engine {
     kv_quant: KvQuant,
+    ring: bool,
+    logit_cap: f32,
     rt: Runtime,
     work: Work,
     single: u64,
@@ -51,6 +63,7 @@ pub struct Engine {
     speculative: u64,
     short_single: u64,
     short_speculative: u64,
+    short_pastree: u64,
     external: u64,
     external32: u64,
     external64: u64,
@@ -64,6 +77,10 @@ pub struct Engine {
     hybrid: bool,
     state: SpecState,
     vocab: u32,
+    // Track D: what more slots need, see multi_slot.
+    target: model::Model,
+    config: Config,
+    slots: Option<multi_slot::Reserved>,
 }
 
 // Do not cross the direct/split attention cutoff in a speculative block.
@@ -72,16 +89,23 @@ fn decode_rows(pos: usize, room: usize, hybrid: bool, speculative: bool) -> u32 
     if room < 16 || !speculative || (hybrid && pos > 1008 && pos < 1024) { 1 } else { 16 }
 }
 
-fn compact_graph(rt: &Runtime, work: &Work, target: &model::Model,
-                 draft: &model::Model, c: &Config) -> Status<()> {
-    for (net,shape) in [(target,c.target),(draft,c.draft)] {
-        for layer in &net.layers {
-            rt.launch(rt.f.qk_norm_rope_kv_store, 2, 1, 64,
-                &[0, 0, 0, work.step, 0, layer.k, layer.v, 0, shape.kv as u64, 8,
-                  layer.window as u64, 0, 0, 0, 0, 0])?;
-        }
-    }
-    Ok(())
+// The environment value is the inverse temperature itself. Zero selects
+// the linear graph, including for same-binary comparisons.
+fn pastree_scale(value: Option<&str>) -> Status<f32> {
+    let scale = value.unwrap_or("0.75").parse::<f32>().map_err(|_| -5)?;
+    if scale.is_finite() && scale >= 0.0 { Ok(scale) } else { Err(-5) }
+}
+
+// A full path visits every row in order. For shorter paths the verifier
+// puts the final physical row in the unused last prediction slot.
+fn pastree_row(panel: &driver::Verification) -> Status<usize> {
+    let row = if panel.count == 16 { 15 } else { panel.targets[15] };
+    if row >= 16 || row+1 < panel.count { return Err(-9); }
+    Ok(row as usize)
+}
+
+fn compact_graph(rt: &Runtime, work: &Work) -> Status<()> {
+    rt.launch(rt.f.compact_tree_all, work.cache_count, 1, 64, &[work.step, work.cache_layers])
 }
 
 impl Engine {
@@ -92,6 +116,7 @@ impl Engine {
         let d = draft.parse(if c.hybrid { b"GLIM4D01" } else { b"GLIM4D02" })?;
         let mut rt = Runtime::default();
         rt.init(ordinal, images)?;
+        if c.dense.extended() { rt.f.check_dense()?; }
         let target = target.upload(&mut rt, t)?.bind(&mut rt, &c, false)?;
         Self::finish_build(rt,target,draft,d,c)
     }
@@ -103,6 +128,7 @@ impl Engine {
         let d = draft.parse(if c.hybrid { b"GLIM4D01" } else { b"GLIM4D02" })?;
         let mut rt = crate::runtime::Runtime::default();
         rt.init(ordinal, images)?;
+        if c.dense.extended() { rt.f.check_dense()?; }
         let target = crate::container::stream_weights(&mut rt,reader,t,header.bytes.len() as u64,len)?;
         let target = target.bind(&mut rt,&c,false)?;
         Engine::finish_build(rt,target,draft,d,c)
@@ -111,6 +137,7 @@ impl Engine {
     fn finish_build(mut rt: Runtime, target: model::Model, draft: Package<'_>,
                     d: model::Weights, mut c: Config) -> Status<Self> {
         let placeholder = draft.placeholder(&d);
+        if c.dense.extended() && !placeholder { return Err(-5); }
         let draft = if placeholder {
             d.check_placeholder(&c)?;
             c.taps.clear();
@@ -119,7 +146,22 @@ impl Engine {
         } else {
             draft.upload(&mut rt, d)?.bind(&mut rt, &c, true)?
         };
-        let work = Work::allocate(&mut rt, &c)?;
+        let mut work = Work::allocate(&mut rt, &c)?;
+        if c.quant == KvQuant::Fp16 && !c.dense.extended() {
+            // CacheLayer ABI, stable for the lifetime of both captured graphs.
+            let mut table = Vec::new();
+            for (net, shape) in [(&target, c.target), (&draft, c.draft)] {
+                for layer in &net.layers {
+                    table.extend_from_slice(&layer.k.to_le_bytes());
+                    table.extend_from_slice(&layer.v.to_le_bytes());
+                    table.extend_from_slice(&shape.kv.to_le_bytes());
+                    table.extend_from_slice(&layer.window.to_le_bytes());
+                }
+            }
+            work.cache_count = (table.len()/24) as u32;
+            work.cache_layers = rt.alloc(table.len())?;
+            Runtime::write(work.cache_layers, &table)?;
+        }
         let mut capture = |rows: u32, external: bool, direct: bool| -> Status<u64> {
             if !external && rows != 64 && c.capacity < rows { return Ok(0); }
             rt.begin()?;
@@ -137,7 +179,7 @@ impl Engine {
         let external64 = capture(64, true, false)?;
         // The direct path is exact for dense FP16 and short Muse prefixes.
         // Long/packed prefixes keep the production split-reduction order.
-        let trees = if c.quant == KvQuant::Fp16 {
+        let trees = if c.quant == KvQuant::Fp16 && !c.dense.extended() {
             [capture(16,true,true)?, capture(32,true,true)?, capture(64,true,true)?]
         } else { [0; 3] };
         let prompt32 = capture(32, false, false)?;
@@ -150,7 +192,7 @@ impl Engine {
             let launch = pass.scores();
             rt.finish(launch)
         };
-        let single_scores = scores(1)?;
+        let single_scores = if c.dense.post_norm { 0 } else { scores(1)? };
         let block_scores = if speculative == 0 { 0 } else { scores(16)? };
         let proposal = if speculative == 0 || trees[0] == 0 { 0 } else {
             rt.begin()?;
@@ -163,26 +205,56 @@ impl Engine {
         // One ordered graph compacts all FP16 caches, including draft taps.
         let compact = if trees[0] == 0 { 0 } else {
             rt.begin()?;
-            let launch = compact_graph(&rt, &work, &target, &draft, &c);
+            let launch = compact_graph(&rt, &work);
             rt.finish(launch)?
         };
+        let scale = if c.hybrid && c.quant == KvQuant::Fp16 && !placeholder && c.capacity >= 16 {
+            pastree_scale(std::env::var("LLAMA_RATTLE_PASTREE_TAU").ok().as_deref())?
+        } else { 0.0 };
+        let short_pastree = if scale > 0.0 {
+            rt.begin()?;
+            let pass = Pass { rt: &rt, w: &work, c: &c, target: &target, draft: &draft,
+                              rows: 16, external: false, direct: true };
+            let launch = pass.record_pastree(scale);
+            rt.finish(launch)?
+        } else { 0 };
         let state = SpecState { committed_len: 0, max_ctx: c.capacity as usize };
-        Ok(Self { kv_quant: c.quant, rt, work, single, single_scores, block_scores,
+        Ok(Self { ring: c.hybrid || c.dense.windows.iter().any(|&w| w > 0),
+                  logit_cap: c.dense.logit_cap, kv_quant: c.quant, rt, work, single, single_scores, block_scores,
                   scores_pending: 0, target_only: placeholder, speculative, short_single,
-                  short_speculative, external, external32, external64, trees, compact, proposal, prompt32,
+                  short_speculative, short_pastree, external, external32, external64, trees, compact, proposal, prompt32,
                   last_row: None, prompt64, prompt128, hybrid: c.hybrid,
-                  state, vocab: c.vocab })
+                  state, vocab: c.vocab, target, config: c, slots: None })
+    }
+
+    /// Makes `count` slots for `feed_slot`, each with a cache and graphs of its own. If the device has too little
+    /// memory for them, this fails and the engine has to be closed.
+    pub fn reserve_slots(&mut self, count: usize) -> Status<()> {
+        if self.slots.is_some() { return Err(-8); }
+        self.slots = Some(multi_slot::reserve(&mut self.rt, &self.work, &self.target, &self.config, count)?);
+        Ok(())
+    }
+
+    pub fn slot_count(&self) -> usize { self.slots.as_ref().map_or(0, |it| it.slots.len()) }
+
+    /// All slots start again. The engine's own text ends as well, since the first slot has its cache.
+    pub fn clear_slots(&mut self) {
+        self.reset();
+        if let Some(it) = &mut self.slots { it.slots.clear(); }
+    }
+
+    /// Runs tokens in a slot from position `start` on, without a draft. See `multi_slot::Slots::feed`.
+    pub fn feed_slot(&mut self, slot: usize, tokens: &[u32], start: usize,
+                     wants_scores: bool) -> Status<(u32, Vec<f32>)> {
+        self.reset();
+        let slots = self.slots.as_mut().ok_or(-8)?;
+        slots.feed(&self.rt, &self.work, self.hybrid, self.vocab, self.single_scores, self.logit_cap, slot, tokens, start, wants_scores)
     }
 
     fn set_position(&self, anchor: u32, active: u32) -> Status<()> {
         let pos = self.state.committed_len;
         let slot = if self.hybrid { state::swa_ring_slot(pos, 2048+64) } else { pos };
-        let mut input = [0u8; 16];
-        input[..4].copy_from_slice(&anchor.to_le_bytes());
-        input[4..8].copy_from_slice(&(pos as u32).to_le_bytes());
-        input[12..].copy_from_slice(&active.to_le_bytes());
-        input[8..12].copy_from_slice(&(slot as u32).to_le_bytes());
-        Runtime::write(self.work.step, &input)
+        Runtime::write(self.work.step, &multi_slot::step_words(anchor, pos, slot, active as usize))
     }
 
     /// Consume a prompt in ring-safe chunks. Partial tiles carry a live row count
@@ -236,7 +308,7 @@ impl Engine {
     /// Keep the first n inputs. Reconsume the last prompt token to obtain
     /// fresh scores. A sliding ring may have evicted the requested prefix.
     pub fn truncate(&mut self, n: usize) -> Status<()> {
-        if n > self.committed() || (self.hybrid && n != 0 && n != self.committed()) {
+        if n > self.committed() || (self.ring && n != 0 && n != self.committed()) {
             return Err(-8);
         }
         self.state.committed_len = n;
@@ -261,6 +333,7 @@ impl Engine {
         let room = state::suffix_window_width(limit, (self.state.max_ctx-pos).min(16));
         let rows = decode_rows(pos, room, self.hybrid, self.speculative != 0);
         let exec = match (pos + rows as usize <= 1024, rows == 16) {
+            (true, true) if self.short_pastree != 0 => self.short_pastree,
             (true, true) => self.short_speculative,
             (true, false) => self.short_single,
             (false, true) => self.speculative,
@@ -268,10 +341,15 @@ impl Engine {
         };
         self.last_row = None;
         self.set_position(anchor, rows)?;
-        let checked = self.rt.replay(exec, self.work.reply)?;
+        let mut checked = self.rt.replay(exec, self.work.reply)?;
         let accepted = checked_prefix(&checked, rows, anchor, self.vocab)?;
+        let row = if exec == self.short_pastree {
+            let physical = pastree_row(&checked)?;
+            if checked.count < 16 { checked.targets[15] = 0; }
+            physical
+        } else { accepted };
         self.state = state::apply_commit_rollback(self.state, accepted, true).ok_or(-9)?;
-        self.last_row = Some(accepted);
+        self.last_row = Some(row);
         self.scores_pending = if rows == 1 { self.single_scores } else { self.block_scores };
         Ok(Reply { count: checked.count, tokens: checked.targets })
     }
@@ -293,6 +371,7 @@ impl Engine {
         }
         let exec = match (pos+rows <= 1024, self.target_only) {
             (true, true) => self.short_single,
+            (true, false) if self.short_pastree != 0 => self.short_pastree,
             (true, false) => self.short_speculative,
             (false, true) => self.single,
             (false, false) => self.speculative,
@@ -303,8 +382,9 @@ impl Engine {
         let panels = self.rt.replay_many(exec, self.work.step, self.work.reply, ring, count)?;
         let (next, last, tokens) = checked_chain(&panels[..count], self.state,
                                                  rows as u32, anchor, self.vocab)?;
+        let row = if exec == self.short_pastree { pastree_row(&panels[0])? } else { last };
         self.state = next;
-        self.last_row = Some(last);
+        self.last_row = Some(row);
         self.scores_pending = if self.target_only { self.single_scores } else { self.block_scores };
         Ok((tokens, count))
     }
@@ -354,7 +434,8 @@ impl Engine {
             self.rt.replay(self.scores_pending, self.work.reply)?;
             self.scores_pending = 0;
         }
-        self.rt.read_logits(self.work.logits + 4*row as u64*self.vocab as u64, self.vocab as usize)
+        let values = self.rt.read_logits(self.work.logits + 4*row as u64*self.vocab as u64, self.vocab as usize)?;
+        Ok(cap_logits(values, self.logit_cap))
     }
 
     fn verify_inputs(&mut self, inputs: &[u32]) -> Status<driver::Verification> {
@@ -378,7 +459,8 @@ impl Engine {
     /// No commit. Replay accepted inputs with prefill_tokens after sampling.
     pub fn verify_draft_logits(&mut self, inputs: &[u32]) -> Status<Vec<f32>> {
         self.verify_inputs(inputs)?;
-        self.rt.read_logits(self.work.logits, inputs.len()*self.vocab as usize)
+        let values = self.rt.read_logits(self.work.logits, inputs.len()*self.vocab as usize)?;
+        Ok(cap_logits(values, self.logit_cap))
     }
 
     fn direct_tree(&self, n: usize) -> bool {
@@ -568,6 +650,34 @@ mod tests {
             assert_eq!(codec.capacity(1,0,2),None);
             assert_eq!(codec.capacity(1,usize::MAX,2),None);
         }
+    }
+
+    #[test]
+    fn pastree_switch_and_noncontiguous_chain() {
+        assert_eq!(pastree_scale(None), Ok(0.75));
+        assert_eq!(pastree_scale(Some("0")), Ok(0.0));
+        assert_eq!(pastree_scale(Some("1.5")), Ok(1.5));
+        for s in ["-1", "NaN", "inf", "bad"] { assert!(pastree_scale(Some(s)).is_err()); }
+        let mut panels: [driver::Verification; 2] = Default::default();
+        for i in 0..2 {
+            let v = &mut panels[i];
+            v.count = 2;
+            v.draft[0] = if i == 1 { 9 } else { 0 };
+            v.targets[0] = 3;
+            v.draft[1] = 3;
+            v.draft[2] = u32::MAX;
+            v.targets[15] = 12;
+        }
+        let state = SpecState { committed_len: 8, max_ctx: 64 };
+        let (next, last, tokens) = checked_chain(&panels, state, 16, 9, 10).unwrap();
+        assert_eq!(next.committed_len, 12);
+        assert_eq!(last, 1);
+        assert_eq!(tokens, vec![3, 0, 3, 0]);
+        assert_eq!(pastree_row(&panels[0]), Ok(12));
+        panels[0].targets[15] = 16;
+        assert!(pastree_row(&panels[0]).is_err());
+        panels[0].count = 16;
+        assert_eq!(pastree_row(&panels[0]), Ok(15));
     }
 
     #[test]

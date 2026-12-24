@@ -1,0 +1,22 @@
+//! Weights that the route kernel can't give. It always makes the chosen
+//! experts' weights add up to one, and some models are trained without that.
+
+/// Each chosen expert's part of a softmax over all of them, times `scale`.
+/// `logits` has a row per token, and `ids` has `k` per token.
+pub fn full_softmax(logits: &[f32], ids: &[i32], k: usize, scale: f32) -> Option<Vec<f32>> {
+    if k == 0 || ids.is_empty() || ids.len()%k != 0 { return None; }
+    let tokens = ids.len()/k;
+    let experts = logits.len()/tokens;
+    if experts == 0 || experts*tokens != logits.len() { return None; }
+    let mut out = Vec::with_capacity(ids.len());
+    for (row,chosen) in logits.chunks_exact(experts).zip(ids.chunks_exact(k)) {
+        if row.iter().any(|v| !v.is_finite()) { return None; }
+        let peak = row.iter().fold(f32::MIN,|a,&v| a.max(v));
+        let total: f32 = row.iter().map(|v| (v-peak).exp()).sum();
+        for &id in chosen {
+            let v = row.get(usize::try_from(id).ok()?)?;
+            out.push((v-peak).exp()/total*scale);
+        }
+    }
+    Some(out)
+}

@@ -43,7 +43,7 @@ fn config(capacity: u32, quant: crate::KvQuant) -> Config {
     let target_shape = Shape { layers: 52, width: 6656, ff: 19968, heads: 32, kv: 2,
                                eps: 1e-5, theta: 500000.0 };
     let draft_shape = Shape { layers: 5, kv: 8, ..target_shape };
-    Config { quant, has_qk_norm: true, serial_kv: false,
+    Config { dense: crate::model::Dense::default(), quant, has_qk_norm: true, serial_kv: false,
         target: target_shape, draft: draft_shape, hybrid: true, capacity,
         vocab: 202048, padded: 202048, mask: 201818, taps: vec![1, 13, 25, 37, 49],
     }

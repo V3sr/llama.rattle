@@ -87,23 +87,39 @@ const fn block_bytes(six: bool) -> usize {
     if six { 210 } else { 144 }
 }
 
-// A block of activations less their zero. For each 32 of them, those in even places and then the others.
+// A block of activations less their zero (512 bytes = 8 cache lines). For each 32 of them, those in
+// even places and then the others.
 type Columns = [i16x16; 16];
 
-fn columns(x: Bytes) -> Vec<Columns> {
-    let mut all = Vec::with_capacity(x.blocks.len());
+/// Pre-unpacked super-block activations shared across all worker tasks of one projection.
+#[derive(Drop)]
+pub struct Prepared {
+    cols: Vec<Columns>,
+}
+
+impl Prepared {
+    pub fn new() -> Self {
+        Self { cols: Vec::new() }
+    }
+
+    pub fn fill(&mut self, x: Bytes) {
+        let blocks = x.blocks.len();
+        assert!(x.x.len() == blocks * 256);
+        self.cols.resize(blocks, [i16x16::splat(0); 16]);
+        fill_columns(x, &mut self.cols);
+    }
+}
+
+fn fill_columns(x: Bytes, dst: &mut [Columns]) {
     let even = u32x8::splat(0x00FF_00FF);
-    for (x, own) in x.x.chunks_exact(256).zip(x.blocks) {
+    for ((x, own), to) in x.x.chunks_exact(256).zip(x.blocks).zip(dst) {
         let zero = i16x16::splat(own.zero as i16);
-        let mut to = [zero; 16];
         for (to, x) in to.chunks_exact_mut(2).zip(x.chunks_exact(32)) {
             let x = u32x8::from_le_bytes(u8x32::from_slice(x));
             to[0] = split(x & even) - zero;
             to[1] = split((x >> u32x8::splat(8)) & even) - zero;
         }
-        all.push(to);
     }
-    all
 }
 
 // The products of a Q4_K block's 256 weights, in eight lanes, and those of its minimums with the
@@ -234,22 +250,34 @@ fn one_row<const SIX: bool>(row: &[u8], x: &[Columns], shared: &[Shared], lut: &
 // From this size of a quarter on, the four rows come from distant parts of the matrix. That keeps
 // four of the core's prefetchers busy. A smaller part goes one row after the other.
 const FAR: usize = 128 << 10;
+const STACK_BLOCKS: usize = 32;
 
-fn project_rows<const SIX: bool>(out: &mut [f32], w: &[u8], x: Bytes, lut: &Halves) {
-    let blocks = x.blocks.len();
-    let stride = blocks * block_bytes(SIX);
-    assert!(blocks > 0 && w.len() == out.len() * stride && x.x.len() == blocks * 256);
-    let (x, own) = (columns(x), x.blocks);
+fn run_rows<const SIX: bool>(out: &mut [f32], w: &[u8], x: &[Columns], own: &[Shared], stride: usize, lut: &Halves) {
     let row = |i: usize| &w[i * stride..(i + 1) * stride];
     let quarter = if out.len() / 4 * stride >= FAR { out.len() / 4 } else { 0 };
     for k in 0..quarter {
-        let y = four_rows::<SIX>([row(k), row(k + quarter), row(k + 2 * quarter), row(k + 3 * quarter)], &x, own, lut);
+        let y = four_rows::<SIX>([row(k), row(k + quarter), row(k + 2 * quarter), row(k + 3 * quarter)], x, own, lut);
         for (j, y) in y.into_iter().enumerate() {
             out[k + j * quarter] = y;
         }
     }
     for i in quarter * 4..out.len() {
-        out[i] = one_row::<SIX>(row(i), &x, own, lut);
+        out[i] = one_row::<SIX>(row(i), x, own, lut);
+    }
+}
+
+fn project_rows<const SIX: bool>(out: &mut [f32], w: &[u8], x: Bytes, lut: &Halves) {
+    let blocks = x.blocks.len();
+    let stride = blocks * block_bytes(SIX);
+    assert!(blocks > 0 && w.len() == out.len() * stride && x.x.len() == blocks * 256);
+    if blocks <= STACK_BLOCKS {
+        let mut stack = [[i16x16::splat(0); 16]; STACK_BLOCKS];
+        fill_columns(x, &mut stack[..blocks]);
+        run_rows::<SIX>(out, w, &stack[..blocks], x.blocks, stride, lut);
+    } else {
+        let mut heap = vec![[i16x16::splat(0); 16]; blocks];
+        fill_columns(x, &mut heap);
+        run_rows::<SIX>(out, w, &heap, x.blocks, stride, lut);
     }
 }
 
@@ -257,6 +285,18 @@ fn project_rows<const SIX: bool>(out: &mut [f32], w: &[u8], x: Bytes, lut: &Halv
 /// disagree.
 pub fn project(six: bool, out: &mut [f32], w: &[u8], x: Bytes, lut: &Halves) {
     if six { project_rows::<true>(out, w, x, lut) } else { project_rows::<false>(out, w, x, lut) }
+}
+
+/// The same, using `Prepared` activations built once for all tasks sharing `x`.
+pub fn project_prepared(six: bool, out: &mut [f32], w: &[u8], x: &Prepared, own: &[Shared], lut: &Halves) {
+    let blocks = own.len();
+    let stride = blocks * block_bytes(six);
+    assert!(blocks > 0 && w.len() == out.len() * stride && x.cols.len() == blocks);
+    if six {
+        run_rows::<true>(out, w, &x.cols, own, stride, lut);
+    } else {
+        run_rows::<false>(out, w, &x.cols, own, stride, lut);
+    }
 }
 
 // `Shared` as the tiles read it, with the sums in pairs.
@@ -346,7 +386,7 @@ turned!(turn_floats, f32x8);
 
 // Lanes of 32 bits as twice as many of 16.
 #[inline(always)]
-fn split(a: u32x8) -> i16x16 {
+pub(crate) fn split(a: u32x8) -> i16x16 {
     i16x16::from_le_bytes(a.to_le_bytes())
 }
 

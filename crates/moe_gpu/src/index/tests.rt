@@ -1,0 +1,478 @@
+//! Synthetic checkpoints, written to disk and read back the way real ones are.
+//! `Cpu` stands in for the card: it does the W4A8 kernel's arithmetic on the
+//! pages that the pipeline uploads. No PTX runs here.
+use super::*;
+use moe_gpu::cache::Policy;
+use moe_gpu::dma::{Driver, Event, Pipeline, Stream};
+use moe_gpu::routing::full_softmax;
+
+enum Value { Int(u32), Float(f32), Text(&'static str) }
+
+struct Entry { name: String, shape: Vec<usize>, kind: u32, data: Vec<u8> }
+
+fn text(out: &mut Vec<u8>, it: &str) {
+    out.extend_from_slice(&(it.len() as u64).to_le_bytes());
+    out.extend_from_slice(it.as_bytes());
+}
+
+fn gguf(meta: &[(String, Value)], tensors: &[&Entry]) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+    for (key, value) in meta {
+        text(&mut out, key);
+        match value {
+            Value::Int(it) => { out.extend_from_slice(&4u32.to_le_bytes()); out.extend_from_slice(&it.to_le_bytes()); }
+            Value::Float(it) => { out.extend_from_slice(&6u32.to_le_bytes()); out.extend_from_slice(&it.to_le_bytes()); }
+            Value::Text(it) => { out.extend_from_slice(&8u32.to_le_bytes()); text(&mut out, it); }
+        }
+    }
+    let mut offset = 0usize;
+    for t in tensors {
+        text(&mut out, &t.name);
+        out.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+        for &n in &t.shape { out.extend_from_slice(&(n as u64).to_le_bytes()); }
+        out.extend_from_slice(&t.kind.to_le_bytes());
+        out.extend_from_slice(&(offset as u64).to_le_bytes());
+        offset += t.data.len().next_multiple_of(32);
+    }
+    out.resize(out.len().next_multiple_of(32), 0);
+    for t in tensors {
+        out.extend_from_slice(&t.data);
+        out.resize(out.len().next_multiple_of(32), 0);
+    }
+    out
+}
+
+const STEP: f32 = 0.0625;
+
+/// Whole numbers in -7..=7 times STEP, with a 7 in each block of 32, which
+/// is what makes packing them to W4 lossless.
+fn weight(seed: usize, i: usize) -> f32 {
+    if i%32 == 0 { return 7.0*STEP; }
+    let mut v = (seed.wrapping_mul(0x9e3779b1) ^ i.wrapping_mul(0x85ebca77)) & 0xffffffff;
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x2c1b3c6d) & 0xffffffff;
+    v ^= v >> 12;
+    ((v%15) as f32 - 7.0)*STEP
+}
+
+fn encode(kind: u32, values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if kind == 0 {
+        for v in values { out.extend_from_slice(&v.to_le_bytes()); }
+        return out;
+    }
+    // Q8_0: the scale as a half, then 32 bytes. 0x2c00 is 2^-4.
+    for block in values.chunks_exact(32) {
+        out.extend_from_slice(&0x2c00u16.to_le_bytes());
+        for v in block { out.push((v/STEP) as i32 as i8 as u8); }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    arch: &'static str,
+    hidden: usize, ff: usize, shared: usize, normalized: bool, experts: usize, k: usize, vocab: usize,
+    blocks: usize, kind: u32, shards: usize,
+}
+
+// The real expert counts and top-k of Qwen3-30B-A3B, Mixtral-8x7B,
+// Qwen1.5-MoE-A2.7B and OLMoE-1B-7B. The last two don't normalize.
+const QWEN: Shape = Shape { arch:"qwen3moe",hidden:32,ff:64,shared:0,normalized:true,experts:128,k:8,vocab:48,blocks:2,kind:8,shards:3 };
+const MIXTRAL: Shape = Shape { arch:"llama",hidden:64,ff:96,shared:0,normalized:true,experts:8,k:2,vocab:40,blocks:2,kind:0,shards:1 };
+const QWEN2: Shape = Shape { arch:"qwen2moe",hidden:64,ff:32,shared:128,normalized:false,experts:60,k:4,vocab:33,blocks:2,kind:8,shards:2 };
+const OLMOE: Shape = Shape { arch:"olmoe",hidden:32,ff:32,shared:0,normalized:false,experts:64,k:8,vocab:50,blocks:3,kind:8,shards:1 };
+
+fn seed(layer: usize, part: usize, expert: usize) -> usize { layer*10000 + part*1000 + expert + 1 }
+
+fn write(name: &str, s: Shape, meta: impl Fn(usize) -> Vec<(String, Value)>) -> String {
+    let mut all = vec![Entry { name:String::from("token_embd.weight"),shape:vec![s.hidden,s.vocab],kind:0,
+        data:encode(0,&(0..s.hidden*s.vocab).map(|i| i as f32).collect::<Vec<f32>>()) }];
+    for layer in 0..s.blocks {
+        for (part, tag, x, y) in [(0,"gate",s.hidden,s.ff),(1,"up",s.hidden,s.ff),(2,"down",s.ff,s.hidden)] {
+            let mut values = Vec::new();
+            for e in 0..s.experts { for i in 0..x*y { values.push(weight(seed(layer,part,e),i)); } }
+            all.push(Entry { name:format!("blk.{layer}.ffn_{tag}_exps.weight"),shape:vec![x,y,s.experts],kind:s.kind,
+                data:encode(s.kind,&values) });
+        }
+        let values: Vec<f32> = (0..s.hidden*s.experts).map(|i| weight(seed(layer,3,i/s.hidden),i%s.hidden+1)).collect();
+        all.push(Entry { name:format!("blk.{layer}.ffn_gate_inp.weight"),shape:vec![s.hidden,s.experts],kind:0,
+            data:encode(0,&values) });
+        if s.shared != 0 {
+            all.push(Entry { name:format!("blk.{layer}.ffn_up_shexp.weight"),shape:vec![s.hidden,s.shared],kind:0,
+                data:vec![0;s.hidden*s.shared*4] });
+        }
+    }
+    save(name,&all,s.shards,meta)
+}
+
+/// Deals the tensors out over the shards, so that one layer's experts are in
+/// different files. With several, the first has none of the embeddings.
+fn save(name: &str, all: &[Entry], shards: usize, meta: impl Fn(usize) -> Vec<(String, Value)>) -> String {
+    let dir = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| String::from("/tmp"));
+    let stem = format!("{dir}/{name}-{}",std::process::id());
+    let path = |no: usize| if shards == 1 { format!("{stem}.gguf") } else { format!("{stem}-{:05}-of-{:05}.gguf",no+1,shards) };
+    for no in 0..shards {
+        let part: Vec<&Entry> = all.iter().enumerate().filter(|(i,_)| (i+1)%shards == no).map(|(_,t)| t).collect();
+        let mut fields = meta(no);
+        if shards > 1 {
+            for (key, v) in [("split.no",no),("split.count",shards),("split.tensors.count",all.len())] {
+                fields.push((String::from(key),Value::Int(v as u32)));
+            }
+        }
+        std::fs::write(path(no),gguf(&fields,&part)).unwrap();
+    }
+    path(0)
+}
+
+fn header(s: Shape) -> Vec<(String, Value)> {
+    let key = |it: &str| format!("{}.{it}",s.arch);
+    let ff = if s.arch.starts_with("qwen") { "expert_feed_forward_length" } else { "feed_forward_length" };
+    let mut out = vec![(String::from("general.architecture"),Value::Text(s.arch)),
+        (key("attention.layer_norm_rms_epsilon"),Value::Float(1e-5))];
+    for (name, v) in [("embedding_length",s.hidden),(ff,s.ff),("expert_count",s.experts),
+                      ("expert_used_count",s.k),("block_count",s.blocks)] {
+        out.push((key(name),Value::Int(v as u32)));
+    }
+    out
+}
+
+fn first_only(s: Shape) -> impl Fn(usize) -> Vec<(String, Value)> {
+    move |no| if no == 0 { header(s) } else { Vec::new() }
+}
+
+type A8 = (f32, Vec<i32>);
+
+fn pack_a8(x: &[f32]) -> Vec<A8> {
+    x.chunks_exact(32).map(|b| {
+        let peak = b.iter().fold(0f32,|a,v| a.max(v.abs()));
+        (peak/127.0,b.iter().map(|v| if peak > 0.0 { (v/peak*127.0).round() as i32 } else { 0 }).collect())
+    }).collect()
+}
+
+/// `dot32` of the kernel, on one 20-byte block.
+fn dot(page: &[u8], block: usize, a: &A8) -> f32 {
+    let w = &page[block*20..block*20+20];
+    let mut acc = 0i32;
+    for j in 0..16 {
+        acc += ((w[4+j] & 15) as i32-8)*a.1[j] + ((w[4+j] >> 4) as i32-8)*a.1[j+16];
+    }
+    acc as f32 * f32::from_le_bytes([w[0],w[1],w[2],w[3]]) * a.0
+}
+
+fn silu(g: f32) -> f32 { g/(1.0+(-g).exp()) }
+
+/// `project` of the kernel: gate[F,H], up[F,H], down[H,F].
+fn expert(page: &[u8], x: &[A8], h: usize, f: usize) -> Vec<f32> {
+    let cols = h/32;
+    let mid: Vec<f32> = (0..f).map(|r| {
+        let row = |base: usize| (0..cols).map(|j| dot(page,base+r*cols+j,&x[j])).sum::<f32>();
+        silu(row(0))*row(f*cols)
+    }).collect();
+    let mid = pack_a8(&mid);
+    (0..h).map(|r| (0..f/32).map(|j| dot(page,2*f*cols+r*(f/32)+j,&mid[j])).sum()).collect()
+}
+
+/// `moe_topk_route_f32` without a bias: the largest first, a tie to the lower
+/// ID, and a softmax over the chosen ones.
+fn route(logits: &[f32], k: usize) -> (Vec<i32>, Vec<f32>) {
+    let mut ids: Vec<i32> = Vec::new();
+    for _ in 0..k {
+        let mut best = usize::MAX;
+        for e in 0..logits.len() {
+            if !ids.contains(&(e as i32)) && (best == usize::MAX || logits[e] > logits[best]) { best = e; }
+        }
+        ids.push(best as i32);
+    }
+    let raw: Vec<f32> = ids.iter().map(|&i| (logits[i as usize]-logits[ids[0] as usize]).exp()).collect();
+    let total: f32 = raw.iter().sum();
+    (ids,raw.iter().map(|w| w/total).collect())
+}
+
+struct Cpu {
+    model: Model,
+    vram: Vec<u8>,
+    held: Vec<Option<usize>>,
+    x: Vec<Vec<A8>>,
+    out: Vec<Vec<f32>>,
+    uploads: usize,
+    evictions: usize,
+}
+
+impl Driver for Cpu {
+    fn prepare(&mut self, _: usize, bytes: usize, slots: usize) -> bool {
+        self.vram = vec![0;bytes];
+        self.held = vec![None;slots];
+        true
+    }
+    fn wait(&mut self, _: Stream, _: Event, _: usize) -> bool { true }
+    fn record(&mut self, _: Stream, _: Event, _: usize) -> bool { true }
+    fn upload(&mut self, host: usize, device: usize, bytes: usize) -> bool {
+        let mut page = Vec::new();
+        if self.model.page(host/bytes,&mut page,0).is_err() || page.len() != bytes { return false; }
+        self.vram[device..device+bytes].copy_from_slice(&page);
+        self.uploads += 1;
+        if self.held[device/bytes].replace(host/bytes).is_some() { self.evictions += 1; }
+        true
+    }
+    fn launch(&mut self, page: usize, slot: usize, routes: &[i32], k: usize) -> bool {
+        if self.held[slot] != Some(page) { return false; }
+        let width = self.model.width();
+        for &r in routes {
+            let r = r as usize;
+            self.out[r] = expert(&self.vram[slot*width..(slot+1)*width],&self.x[r/k],self.model.latent,self.model.ff);
+        }
+        true
+    }
+    fn synchronize(&mut self) -> bool { true }
+}
+
+/// Activations that A8 holds exactly, so only the kernel's second rounding,
+/// of the values between its two projections, is left to bound.
+fn token(t: usize, h: usize) -> Vec<f32> {
+    (0..h).map(|i| if i%32 == 5 { 127.0/128.0 } else { ((i*37+t*101)%255) as f32/128.0-127.0/128.0 }).collect()
+}
+
+/// Straight from the checkpoint's numbers in f32, with a full softmax.
+/// Returns the output and a bound on what rounding `mid` to A8 can change.
+fn plain(s: Shape, layer: usize, x: &[f32]) -> (Vec<i32>, Vec<f32>, Vec<f32>) {
+    let (h,f) = (s.hidden,s.ff);
+    let logits: Vec<f32> = (0..s.experts).map(|e| (0..h).map(|i| weight(seed(layer,3,e),i+1)*x[i]).sum()).collect();
+    let peak = logits.iter().fold(f32::MIN,|a,&v| a.max(v));
+    let p: Vec<f32> = logits.iter().map(|v| (v-peak).exp()).collect();
+    let mut order: Vec<usize> = (0..s.experts).collect();
+    order.sort_by(|&a,&b| logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b)));
+    order.truncate(s.k);
+    let total: f32 = if s.normalized { order.iter().map(|&e| p[e]).sum() } else { p.iter().sum() };
+    let (mut out,mut bound) = (vec![0f32;h],vec![0f32;h]);
+    for &e in &order {
+        let row = |part: usize,r: usize| (0..h).map(|i| weight(seed(layer,part,e),r*h+i)*x[i]).sum::<f32>();
+        let mid: Vec<f32> = (0..f).map(|r| silu(row(0,r))*row(1,r)).collect();
+        for r in 0..h {
+            for (j,block) in mid.chunks_exact(32).enumerate() {
+                let half = block.iter().fold(0f32,|a,v| a.max(v.abs()))/254.0;
+                for (i,v) in block.iter().enumerate() {
+                    let w = weight(seed(layer,2,e),r*f+j*32+i);
+                    out[r] += p[e]/total*w*v;
+                    bound[r] += p[e]/total*w.abs()*half;
+                }
+            }
+        }
+    }
+    (order.iter().map(|&e| e as i32).collect(),out,bound)
+}
+
+/// Runs every layer for four tokens. Returns the outputs, uploads and evictions.
+fn run(path: &str, s: Shape, slots: usize) -> (Vec<Vec<f32>>, usize, usize) {
+    let model = Model::open(path,None,false).unwrap();
+    let (h,k,np) = (s.hidden,s.k,4);
+    let mut routers = Vec::new();
+    for layer in 0..s.blocks {
+        let at = model.locate(&format!("blk.{layer}.ffn_gate_inp.weight"),h,s.experts,1).unwrap();
+        routers.push(decode(at.3,&model.read(at,0).unwrap(),h*s.experts).unwrap());
+    }
+    let width = model.width();
+    let cpu = Cpu { model,vram:vec![],held:vec![],x:vec![],out:vec![vec![];np*k],uploads:0,evictions:0 };
+    let mut pipe = Pipeline::new(cpu,s.blocks,s.experts,slots,width,Policy::Lfu).unwrap();
+    let mut all = Vec::new();
+    for layer in 0..s.blocks {
+        let xs: Vec<Vec<f32>> = (0..np).map(|t| token(t+layer*np,h)).collect();
+        let (mut ids,mut weights) = (Vec::new(),Vec::new());
+        for x in &xs {
+            let logits: Vec<f32> = routers[layer].chunks_exact(h).map(|w| w.iter().zip(x).map(|(a,b)| a*b).sum()).collect();
+            let (a,mut b) = route(&logits,k);
+            if !pipe.driver().model.geometry.normalized { b = full_softmax(&logits,&a,k,1.0).unwrap(); }
+            ids.extend(a);
+            weights.extend(b);
+        }
+        pipe.driver_mut().x = xs.iter().map(|x| pack_a8(x)).collect();
+        pipe.submit(layer,k,&ids).unwrap();
+        for t in 0..np {
+            // `moe_weighted_scatter_add` without a shared expert.
+            let mut y = vec![0f32;h];
+            for r in t*k..(t+1)*k { for i in 0..h { y[i] += weights[r]*pipe.driver().out[r][i]; } }
+            let (order,want,bound) = plain(s,layer,&xs[t]);
+            assert_eq!(&ids[t*k..(t+1)*k],&order[..]);
+            for i in 0..h {
+                assert!((y[i]-want[i]).abs() <= bound[i]*1.001+1e-3,"layer {layer} token {t} row {i}: {} {} {}",y[i],want[i],bound[i]);
+            }
+            // The bound is for the worst case. In sum, rounding does far less.
+            let size: f32 = want.iter().map(|v| v.abs()).sum();
+            let error: f32 = y.iter().zip(&want).map(|(a,b)| (a-b).abs()).sum();
+            assert!(size > 0.0 && error < size*0.03,"{error} {size}");
+            all.push(y);
+        }
+    }
+    let d = pipe.driver();
+    (all,d.uploads,d.evictions)
+}
+
+// Catches a wrong shape, page order, expert stride, route or cache slot: any
+// of them changes the output by far more than A8 rounding does.
+#[test]
+fn routed_experts_match_plain_f32_in_each_family() {
+    for (name, s) in [("qwen",QWEN),("mixtral",MIXTRAL),("qwen2",QWEN2),("olmoe",OLMOE)] {
+        let path = write(name,s,first_only(s));
+        let m = Model::open(&path,None,false).unwrap();
+        let g = &m.geometry;
+        assert_eq!((g.arch.as_str(),g.hidden,g.latent,g.ff,g.layers),(s.arch,s.hidden,s.hidden,s.ff,s.blocks));
+        assert_eq!((g.experts,g.k,g.vocab,g.shared_ff,g.normalized),(s.experts,s.k,s.vocab,s.shared,s.normalized));
+        assert_eq!(m.blocks,(0..s.blocks).collect::<Vec<usize>>());
+        assert!(!m.mx() && g.prenorm && !m.partial);
+        assert_eq!(m.width(),3*s.hidden*s.ff/32*20);
+
+        let (roomy,uploads,evictions) = run(&path,s,s.blocks*s.experts);
+        assert_eq!(evictions,0);
+        // With fewer slots than one token routes to, pages are streamed.
+        let (tight,again,evicted) = run(&path,s,s.k-1);
+        assert_eq!(evicted,again-(s.k-1));
+        assert!(evicted > 0 && again >= uploads);
+        assert_eq!(roomy,tight);
+    }
+}
+
+#[test]
+fn pages_hold_the_experts_of_their_layer() {
+    let path = write("pages",QWEN,first_only(QWEN));
+    let m = Model::open(&path,None,false).unwrap();
+    let mut page = Vec::new();
+    for id in [0,127,128,255] {
+        m.page(id,&mut page,id%8).unwrap();
+        let mut at = 0;
+        for (part,n) in [(0,32*64),(1,32*64),(2,64*32)] {
+            for i in (0..n).step_by(32) {
+                assert_eq!(&page[at..at+4],&STEP.to_le_bytes()[..]);
+                for j in 0..16 {
+                    let low = (page[at+4+j] & 15) as f32-8.0;
+                    let high = (page[at+4+j] >> 4) as f32-8.0;
+                    let s = seed(id/128,part,id%128);
+                    assert_eq!((low*STEP,high*STEP),(weight(s,i+j),weight(s,i+j+16)));
+                }
+                at += 20;
+            }
+        }
+        assert_eq!(at,page.len());
+    }
+    assert!(m.page(256,&mut page,0).is_err());
+    // The embeddings' own shape says how many tokens there are.
+    let row = m.embeddings(&[47]).unwrap();
+    assert_eq!(&row[..4],&((47*32) as f32).to_le_bytes()[..]);
+    assert!(m.embeddings(&[48]).is_err());
+    // One layer for a block run, and no text generation.
+    let one = Model::open(&path,Some(1),false).unwrap();
+    assert_eq!((one.blocks.clone(),one.layer),(vec![1],1));
+    assert!(one.trunk().is_err());
+    assert!(Model::open(&path,Some(2),false).is_err());
+}
+
+#[test]
+fn bad_checkpoints_are_refused() {
+    let small = Shape { experts:16,..QWEN };
+    let without = |name: &str,change: &dyn Fn(&mut Vec<(String, Value)>)| {
+        let path = write(name,small,|no| {
+            let mut it = if no == 0 { header(small) } else { Vec::new() };
+            if no == 0 { change(&mut it); }
+            it
+        });
+        Model::open(&path,None,false)
+    };
+    assert!(without("plain",&|_| {}).is_ok());
+    let set = |it: &mut Vec<(String, Value)>,key: &str,v: u32| {
+        for f in it.iter_mut() { if f.0 == key { f.1 = Value::Int(v); } }
+    };
+    assert!(without("arch",&|it| it[0].1 = Value::Text("gpt-oss")).is_err());
+    assert!(without("k0",&|it| set(it,"qwen3moe.expert_used_count",0)).is_err());
+    assert!(without("k11",&|it| set(it,"qwen3moe.expert_used_count",11)).is_err());
+    assert!(without("experts",&|it| set(it,"qwen3moe.expert_count",32)).is_err());
+    assert!(without("ff",&|it| set(it,"qwen3moe.expert_feed_forward_length",48)).is_err());
+    // A sigmoid router, and an architecture whose rules nobody checked.
+    assert!(without("sigmoid",&|it| it.push((String::from("qwen3moe.expert_gating_func"),Value::Int(2)))).is_err());
+    assert!(without("other",&|it| {
+        it[0].1 = Value::Text("deepseek2");
+        it.push((String::from("deepseek2.expert_count"),Value::Int(16)));
+    }).is_err());
+    assert!(without("eps",&|it| { it.remove(1); }).is_err());
+
+    // A dense llama has no experts to route to.
+    let dense = write("dense",MIXTRAL,|_| header(MIXTRAL).into_iter().filter(|f| f.0 != "llama.expert_count").collect());
+    assert!(Model::open(&dense,None,false).is_err());
+
+    let path = write("gone",small,first_only(small));
+    std::fs::remove_file(path.replace("-00001-","-00003-")).unwrap();
+    assert!(Model::open(&path,None,false).is_err());
+    assert!(Model::open(&path.replace("-00001-","-00002-"),None,false).is_err());
+}
+
+/// Five layers: Mamba in 0, 1 and 3 and attention in 2 and 4. 1, 3 and 4 are
+/// routed, the others dense. None of the 95B model's counts.
+fn hybrid(name: &str, arch: &'static str, hidden: usize, connections: bool) -> (String, Vec<Vec<u8>>) {
+    let mut all = Vec::new();
+    let mut add = |name: String,shape: Vec<usize>,kind: u32,data: Vec<u8>| all.push(Entry { name,shape,kind,data });
+    let f32s = |n: usize| vec![0u8;n*4];
+    let mut experts = Vec::new();
+    add(String::from("token_embd.weight"),vec![hidden,10],0,f32s(hidden*10));
+    if connections { add(String::from("hc_head_read.weight"),vec![3],0,f32s(3)); }
+    for i in 0..5 {
+        if connections { add(format!("blk.{i}.hc_attn_read.weight"),vec![3],0,f32s(3)); }
+        add(format!("blk.{i}.attn_q.weight"),vec![hidden,2],0,f32s(hidden*2));
+        if matches!(i,0|1|3) { add(format!("blk.{i}.ssm_a.weight"),vec![24],0,f32s(24)); }
+        if matches!(i,0|2) {
+            add(format!("blk.{i}.ffn_up.weight"),vec![hidden,64+i],0,f32s(hidden*(64+i)));
+            continue;
+        }
+        for (part,x,y) in [("up",128,256),("down",256,128)] {
+            let data: Vec<u8> = (0..x*y/32*17*12).map(|j| (j*7+j/251+i*31+x) as u8).collect();
+            experts.push(data.clone());
+            add(format!("blk.{i}.ffn_{part}_exps.weight"),vec![x,y,12],39,data);
+        }
+    }
+    let path = save(name,&all,2,|no| {
+        let mut out = Vec::new();
+        if no == 0 {
+            out.push((String::from("general.architecture"),Value::Text(arch)));
+            out.push((format!("{arch}.attention.layer_norm_rms_epsilon"),Value::Float(1e-5)));
+            for (key, v) in [("embedding_length",hidden),("expert_count",12),("expert_used_count",3),("block_count",5)] {
+                out.push((format!("{arch}.{key}"),Value::Int(v as u32)));
+            }
+        }
+        out
+    });
+    (path,experts)
+}
+
+// Catches a layer count, kind or page size that still assumes the 95B model.
+#[test]
+fn hybrid_layers_come_from_the_checkpoint() {
+    for arch in ["nemochonk","nemotron_h"] {
+        let (path,experts) = hybrid(arch,arch,3072,true);
+        let m = Model::open(&path,None,false).unwrap();
+        let g = &m.geometry;
+        assert!(g.mx && g.normalized && g.shared_ff == 0);
+        assert_eq!((g.latent,g.ff,g.experts,g.k,g.layers,g.vocab),(128,256,12,3,5,10));
+        assert_eq!(m.blocks,vec![1,3,4]);
+        let kinds: Vec<_> = (0..6).map(|i| m.mixer(i)).collect();
+        let (s,a) = (Some(Mixer::Mamba),Some(Mixer::Attention));
+        assert_eq!(kinds,vec![s,s,a,s,a,None]);
+        assert_eq!((m.dense_ff(0),m.dense_ff(1),m.dense_ff(2)),(64,0,66));
+        m.trunk().unwrap();
+        // MXFP4 pages are the file's own bytes, up and then down.
+        let half = 128*256/32*17;
+        assert_eq!(m.width(),half*2);
+        let mut page = Vec::new();
+        for id in [0,11,12,35] {
+            m.page(id,&mut page,1).unwrap();
+            let (layer,e) = (id/12,id%12);
+            assert!(page[..half] == experts[layer*2][e*half..(e+1)*half]);
+            assert!(page[half..] == experts[layer*2+1][e*half..(e+1)*half]);
+        }
+    }
+    // The trunk kernels have one width and need the hyper-connections.
+    for (name,hidden,connections) in [("narrow",1024,true),("plain",3072,false)] {
+        let (path,_) = hybrid(name,"nemotron_h",hidden,connections);
+        let m = Model::open(&path,None,false).unwrap();
+        assert!(m.trunk().is_err());
+    }
+}

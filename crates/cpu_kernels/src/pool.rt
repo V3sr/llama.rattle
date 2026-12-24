@@ -32,13 +32,20 @@ fn large_slabs(height: usize) -> (usize, usize) {
     (large, large.checked_mul(SLAB).unwrap())
 }
 
-fn slabs(height: usize) -> usize {
+fn slabs(height: usize, single: bool) -> usize {
+    if single {
+        return height.div_ceil(SLAB);
+    }
     let (large, end) = large_slabs(height);
     height.checked_sub(end).unwrap().div_ceil(LAST).checked_add(large).unwrap()
 }
 
 // A task's first row and its number of rows.
-fn slab(height: usize, index: usize) -> (usize, usize) {
+fn slab(height: usize, index: usize, single: bool) -> (usize, usize) {
+    if single {
+        let first = index.checked_mul(SLAB).unwrap();
+        return (first, SLAB.min(height.checked_sub(first).unwrap()));
+    }
     let (large, end) = large_slabs(height);
     if index < large {
         return (index.checked_mul(SLAB).unwrap(), SLAB);
@@ -128,6 +135,7 @@ struct Batch {
     start: usize,
     // The first layer that it runs.
     first: usize,
+    single: bool,
     // One token's queries.
     input: Vec<f32>,
     keys: Vec<f32>,
@@ -147,6 +155,7 @@ struct Input {
     // them.
     bytes: Vec<u8>,
     blocks: Vec<super_blocks::Shared>,
+    prepared: super_blocks::Prepared,
 }
 
 impl Input {
@@ -154,7 +163,7 @@ impl Input {
     fn new() -> Self {
         Self {
             cols: 0, x: Vec::new(), wide: Vec::new(), scale: 0.0,
-            bytes: Vec::new(), blocks: Vec::new(),
+            bytes: Vec::new(), blocks: Vec::new(), prepared: super_blocks::Prepared::new(),
         }
     }
 }
@@ -261,6 +270,7 @@ mod routing {
             self.blocks.resize(blocks, super_blocks::Shared::none());
             if bytes {
                 super_blocks::round_bytes(source, &mut self.bytes, &mut self.blocks);
+                self.prepared.fill(Bytes { x: &self.bytes, blocks: &self.blocks });
             }
         }
 
@@ -282,7 +292,7 @@ mod routing {
             let stride = kind.row_bytes(n);
             let bytes = rows(m, stride, first, out.len());
             if let Some(kind) = kind.packed() {
-                wide::project(kind, out, bytes, self.rounded(), halves(w));
+                wide::project_prepared(kind, out, bytes, self.rounded(), &self.prepared, halves(w));
                 return;
             }
             // The other formats become floats, a row at a time.
@@ -390,9 +400,9 @@ mod routing {
         fn gather(&self, shared: &Shared, index: usize, height: usize, out: &mut Vec<f32>) {
             let live = self.live(index);
             grow(out, PANEL * height, 0.0);
-            for (k, chunk) in shared.chunks[..slabs(height)].iter().enumerate() {
+            for (k, chunk) in shared.chunks[..slabs(height, self.batch.single)].iter().enumerate() {
                 let chunk = chunk.read();
-                let (first, size) = slab(height, k);
+                let (first, size) = slab(height, k, self.batch.single);
                 let lanes = &chunk.wide[index * PANEL * size..][..PANEL * size];
                 for (t, row) in out.chunks_exact_mut(height).take(live).enumerate() {
                     for (y, lanes) in row[first..first + size].iter_mut().zip(lanes.chunks_exact(PANEL)) {
@@ -542,7 +552,7 @@ mod routing {
                 Stage::Out | Stage::Down => w.cfg.hidden,
                 Stage::GateUp => w.cfg.ff,
             };
-            let (first, size) = slab(height, index);
+            let (first, size) = slab(height, index, self.batch.single);
             let len = groups * size * PANEL;
             let mut chunk = shared.chunks[index].write();
             grow(&mut chunk.wide, BATCH * SLAB, 0.0);
@@ -682,7 +692,7 @@ mod routing {
                 job.width = 1;
                 s.arm(&mut job, epoch);
             }
-            s.complete(epoch, tasks, &mut self.own);
+            s.complete(epoch, tasks, self.threads == 1, &mut self.own);
         }
 
         /// Puts the hidden states of a batch's tokens into the panels. `fill` writes token `t`'s.
@@ -708,8 +718,9 @@ mod routing {
             let c = self.shared.weights.cfg;
             let groups = tokens.div_ceil(PANEL);
             let stride = c.q_width() + 2 * c.kv_width();
+            let single = self.threads == 1;
             self.run_tasks(Op::Pack(Stage::Qkv, i), groups);
-            self.run_tasks(Op::Wide(Stage::Qkv, i), slabs(stride));
+            self.run_tasks(Op::Wide(Stage::Qkv, i), slabs(stride, single));
             self.run_tasks(Op::Turn(i), groups);
             for t in 0..tokens {
                 let panel = self.shared.panels[t / PANEL].read();
@@ -719,11 +730,11 @@ mod routing {
             self.run_tasks(Op::AttendBatch, c.n_heads * groups);
             self.lend(kv);
             self.run_tasks(Op::Pack(Stage::Out, i), groups);
-            self.run_tasks(Op::Wide(Stage::Out, i), slabs(c.hidden));
+            self.run_tasks(Op::Wide(Stage::Out, i), slabs(c.hidden, single));
             self.run_tasks(Op::Pack(Stage::GateUp, i), groups);
-            self.run_tasks(Op::Wide(Stage::GateUp, i), slabs(c.ff));
+            self.run_tasks(Op::Wide(Stage::GateUp, i), slabs(c.ff, single));
             self.run_tasks(Op::Pack(Stage::Down, i), groups);
-            self.run_tasks(Op::Wide(Stage::Down, i), slabs(c.hidden));
+            self.run_tasks(Op::Wide(Stage::Down, i), slabs(c.hidden, single));
         }
 
         /// The hidden state that the last layer left for the batch's last token.
@@ -850,7 +861,11 @@ impl Shared {
 
     // Publish after releasing the write lock so woken readers never
     // queue behind the publisher. The job stamp rejects late readers.
-    fn complete(&self, epoch: usize, count: usize, own: &mut Own) {
+    fn complete(&self, epoch: usize, count: usize, single: bool, own: &mut Own) {
+        if single {
+            self.work(epoch, own);
+            return;
+        }
         self.publish(epoch);
         self.work(epoch, own);
         while self.queue.finished.load(Ordering::Acquire) != count {
@@ -921,9 +936,10 @@ impl ThreadPool {
         let width = c.hidden.max(c.ff).max(c.q_width());
         let qkv = c.q_width().checked_add(c.kv_width().checked_mul(2).unwrap()).unwrap();
         let len = width.max(qkv).div_ceil(TILE).max(c.vocab.div_ceil(HEAD))
-            .max(slabs(qkv)).max(slabs(c.hidden)).max(slabs(c.ff));
+            .max(slabs(qkv, false)).max(slabs(c.hidden, false)).max(slabs(c.ff, false));
         // A batch's attention has a task per head and panel.
         let len = len.max(c.n_heads.checked_mul(PANELS).unwrap());
+        let threads = threads.min(len);
         let mut chunks = Vec::with_capacity(len);
         for _ in 0..len {
             chunks.push(RwLock::new(Chunk { best: 0.0, index: 0, wide: Vec::new(), extra: Vec::new(), tops: Vec::new() }));
@@ -940,7 +956,7 @@ impl ThreadPool {
             job: RwLock::new(Job {
                 epoch: 1, op: Op::Head(true), rows: 0, width: 1, input: Input::new(),
                 batch: Batch {
-                    tokens: 0, start: 0, first: 0,
+                    tokens: 0, start: 0, first: 0, single: threads == 1,
                     input: Vec::new(), keys: Vec::new(), values: Vec::new(),
                 },
             }),
@@ -948,7 +964,6 @@ impl ThreadPool {
             epoch: AtomicUsize::new(1), sleeping: AtomicUsize::new(0),
             idle: Mutex::new(()), wake: Condvar::new(),
         });
-        let threads = threads.min(len);
         let mut pool = Self { shared, workers: Vec::new(), threads, own: Own::new() };
         // More workers than available chunks cannot contribute. Do not
         // query CPU affinity here: construction stays free of ambient IO.
@@ -985,7 +1000,7 @@ impl ThreadPool {
         }
         assert!(width > 0);
         let count = rows.div_ceil(width);
-        s.complete(epoch, count, &mut self.own);
+        s.complete(epoch, count, self.threads == 1, &mut self.own);
         let keep = !matches!(op, Op::Head(false));
         assert!(count <= s.chunks.len() && (!keep || rows <= out.len()));
         let mut index = 0;

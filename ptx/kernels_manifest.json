@@ -1,6 +1,8 @@
 {
   "target": "sm_80",
   "address_bits": 64,
+  "modules_ptx": "8.4",
+  "inline_ptx": "9.0",
   "modules": {
     "sm86_w4a8_imma.ptx": {
       "quantize_act_int8": [
@@ -991,6 +993,22 @@
       ]
     },
     "sm86_dense_gqa.ptx": {
+      "compact_tree_all": [
+        {
+          "name": "tree",
+          "type": "const TreeStep*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "layers",
+          "type": "const CacheLayer*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        }
+      ],
       "qk_norm_rope_kv_store": [
         {
           "name": "x",
@@ -1514,6 +1532,368 @@
           "ptx": ".u64",
           "bytes": 8,
           "offset": 48
+        }
+      ],
+      "dense_store": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "qw",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "kw",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "q",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "k",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "v",
+          "type": "half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        },
+        {
+          "name": "heads",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 56
+        },
+        {
+          "name": "kv",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 60
+        },
+        {
+          "name": "dim",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 64
+        },
+        {
+          "name": "window",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 68
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 72
+        },
+        {
+          "name": "freq",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 80
+        },
+        {
+          "name": "qb",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 88
+        },
+        {
+          "name": "kb",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 96
+        },
+        {
+          "name": "vb",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 104
+        }
+      ],
+      "dense_attention": [
+        {
+          "name": "q",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "k",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "v",
+          "type": "const half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "step",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "heads",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "kv",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "dim",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 40
+        },
+        {
+          "name": "window",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 44
+        },
+        {
+          "name": "scale",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "cap",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "temp_scale",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 56
+        },
+        {
+          "name": "orig_ctx",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 60
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "dense_activation": [
+        {
+          "name": "gu",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "ff",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "kind",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 20
+        }
+      ],
+      "dense_scale": [
+        {
+          "name": "data",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "factor",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 8
+        }
+      ],
+      "dense_product": [
+        {
+          "name": "x",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "w",
+          "type": "const unsigned*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "so",
+          "type": "const half2*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "y",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "n",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "k",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "last",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "ids",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 48
+        }
+      ],
+      "dense_residual": [
+        {
+          "name": "res",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "branch",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "post",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "next",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "h",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 32
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 36
+        },
+        {
+          "name": "out",
+          "type": "float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
         }
       ]
     },
@@ -2489,6 +2869,115 @@
           "bytes": 8,
           "offset": 32
         }
+      ],
+      "selector_pastree": [
+        {
+          "name": "gate_f32",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "pred_codebook",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "succ_codebook",
+          "type": "const __half*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 16
+        },
+        {
+          "name": "cand_ids",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "cand_unary",
+          "type": "const float*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        },
+        {
+          "name": "noise_toks",
+          "type": "const int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 40
+        },
+        {
+          "name": "K_tree",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 48
+        },
+        {
+          "name": "inv_tau",
+          "type": "float",
+          "ptx": ".f32",
+          "bytes": 4,
+          "offset": 52
+        },
+        {
+          "name": "tree_tokens_out",
+          "type": "int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 56
+        },
+        {
+          "name": "step_out",
+          "type": "int32_t*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 64
+        }
+      ],
+      "verify_tree_greedy": [
+        {
+          "name": "predictions",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 0
+        },
+        {
+          "name": "tokens",
+          "type": "const int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 8
+        },
+        {
+          "name": "vocab",
+          "type": "int",
+          "ptx": ".u32",
+          "bytes": 4,
+          "offset": 16
+        },
+        {
+          "name": "reply",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 24
+        },
+        {
+          "name": "step",
+          "type": "int*",
+          "ptx": ".u64",
+          "bytes": 8,
+          "offset": 32
+        }
       ]
     },
     "sm86_hybrid_gdn.ptx": {
@@ -3195,13 +3684,13 @@
           "spill_loads": 0
         },
         "w4a8_gemv": {
-          "registers": 63,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "w4a8_gemv_split": {
-          "registers": 62,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3225,7 +3714,7 @@
           "spill_loads": 0
         },
         "w4a8_imma": {
-          "registers": 56,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3243,13 +3732,13 @@
           "spill_loads": 0
         },
         "w4a8_persistent64_split": {
-          "registers": 173,
+          "registers": 168,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "lm_head_block": {
-          "registers": 72,
+          "registers": 80,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3267,13 +3756,13 @@
           "spill_loads": 0
         },
         "w4a8_prefill64": {
-          "registers": 126,
+          "registers": 128,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "w4a8_prefill128": {
-          "registers": 134,
+          "registers": 130,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3285,21 +3774,27 @@
           "spill_loads": 0
         },
         "draft_top16_reduce": {
-          "registers": 42,
+          "registers": 43,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         }
       },
       "sm86_dense_gqa.ptx": {
+        "compact_tree_all": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
         "qk_norm_rope_kv_store": {
           "registers": 38,
-          "stack_bytes": 40,
+          "stack_bytes": 48,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "direct_attention_quant": {
-          "registers": 54,
+          "registers": 55,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3333,6 +3828,42 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "dense_store": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_attention": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_activation": {
+          "registers": 15,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_scale": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_product": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_residual": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_glimmer_fused.ptx": {
@@ -3349,13 +3880,13 @@
           "spill_loads": 0
         },
         "post_res_quant": {
-          "registers": 40,
+          "registers": 120,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "res_rms_quant": {
-          "registers": 32,
+          "registers": 44,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3393,7 +3924,7 @@
           "spill_loads": 0
         },
         "draft_norm_quant": {
-          "registers": 32,
+          "registers": 44,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3433,6 +3964,18 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "selector_pastree": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_tree_greedy": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_hybrid_gdn.ptx": {
@@ -3455,13 +3998,13 @@
           "spill_loads": 0
         },
         "gdn_filter": {
-          "registers": 36,
+          "registers": 38,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "gdn_verify": {
-          "registers": 165,
+          "registers": 166,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3563,7 +4106,7 @@
           "spill_loads": 0
         },
         "w4a8_gemv": {
-          "registers": 63,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3593,7 +4136,7 @@
           "spill_loads": 0
         },
         "w4a8_imma": {
-          "registers": 56,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3617,7 +4160,7 @@
           "spill_loads": 0
         },
         "lm_head_block": {
-          "registers": 67,
+          "registers": 72,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3641,7 +4184,7 @@
           "spill_loads": 0
         },
         "w4a8_prefill128": {
-          "registers": 131,
+          "registers": 132,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3653,21 +4196,27 @@
           "spill_loads": 0
         },
         "draft_top16_reduce": {
-          "registers": 39,
+          "registers": 43,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         }
       },
       "sm86_dense_gqa.ptx": {
+        "compact_tree_all": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
         "qk_norm_rope_kv_store": {
           "registers": 38,
-          "stack_bytes": 40,
+          "stack_bytes": 48,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "direct_attention_quant": {
-          "registers": 54,
+          "registers": 58,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3701,6 +4250,42 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "dense_store": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_attention": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_activation": {
+          "registers": 15,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_scale": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_product": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_residual": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_glimmer_fused.ptx": {
@@ -3717,13 +4302,13 @@
           "spill_loads": 0
         },
         "post_res_quant": {
-          "registers": 46,
+          "registers": 116,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "res_rms_quant": {
-          "registers": 40,
+          "registers": 51,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3761,7 +4346,7 @@
           "spill_loads": 0
         },
         "draft_norm_quant": {
-          "registers": 40,
+          "registers": 41,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3801,6 +4386,18 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "selector_pastree": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_tree_greedy": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_hybrid_gdn.ptx": {
@@ -3823,13 +4420,13 @@
           "spill_loads": 0
         },
         "gdn_filter": {
-          "registers": 36,
+          "registers": 38,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "gdn_verify": {
-          "registers": 166,
+          "registers": 167,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3931,7 +4528,7 @@
           "spill_loads": 0
         },
         "w4a8_gemv": {
-          "registers": 63,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3961,7 +4558,7 @@
           "spill_loads": 0
         },
         "w4a8_imma": {
-          "registers": 56,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -3985,7 +4582,7 @@
           "spill_loads": 0
         },
         "lm_head_block": {
-          "registers": 67,
+          "registers": 72,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4009,7 +4606,7 @@
           "spill_loads": 0
         },
         "w4a8_prefill128": {
-          "registers": 131,
+          "registers": 132,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4021,21 +4618,27 @@
           "spill_loads": 0
         },
         "draft_top16_reduce": {
-          "registers": 39,
+          "registers": 43,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         }
       },
       "sm86_dense_gqa.ptx": {
+        "compact_tree_all": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
         "qk_norm_rope_kv_store": {
           "registers": 38,
-          "stack_bytes": 40,
+          "stack_bytes": 48,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "direct_attention_quant": {
-          "registers": 54,
+          "registers": 58,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4069,6 +4672,42 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "dense_store": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_attention": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_activation": {
+          "registers": 15,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_scale": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_product": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_residual": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_glimmer_fused.ptx": {
@@ -4085,13 +4724,13 @@
           "spill_loads": 0
         },
         "post_res_quant": {
-          "registers": 46,
+          "registers": 116,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "res_rms_quant": {
-          "registers": 40,
+          "registers": 51,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4129,7 +4768,7 @@
           "spill_loads": 0
         },
         "draft_norm_quant": {
-          "registers": 40,
+          "registers": 41,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4169,6 +4808,18 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "selector_pastree": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_tree_greedy": {
+          "registers": 22,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_hybrid_gdn.ptx": {
@@ -4191,13 +4842,13 @@
           "spill_loads": 0
         },
         "gdn_filter": {
-          "registers": 36,
+          "registers": 38,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "gdn_verify": {
-          "registers": 166,
+          "registers": 167,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4323,7 +4974,7 @@
           "spill_loads": 0
         },
         "w4a8_swiglu16": {
-          "registers": 60,
+          "registers": 62,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4341,19 +4992,19 @@
           "spill_loads": 0
         },
         "w4a8_imma_split": {
-          "registers": 56,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "w4a8_persistent64_split": {
-          "registers": 174,
+          "registers": 168,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "lm_head_block": {
-          "registers": 64,
+          "registers": 72,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4371,13 +5022,13 @@
           "spill_loads": 0
         },
         "w4a8_prefill64": {
-          "registers": 132,
+          "registers": 134,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "w4a8_prefill128": {
-          "registers": 128,
+          "registers": 130,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4389,16 +5040,22 @@
           "spill_loads": 0
         },
         "draft_top16_reduce": {
-          "registers": 40,
+          "registers": 47,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         }
       },
       "sm86_dense_gqa.ptx": {
+        "compact_tree_all": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
         "qk_norm_rope_kv_store": {
-          "registers": 37,
-          "stack_bytes": 40,
+          "registers": 38,
+          "stack_bytes": 48,
           "spill_stores": 0,
           "spill_loads": 0
         },
@@ -4421,19 +5078,55 @@
           "spill_loads": 0
         },
         "flashdecode_gate_quant": {
-          "registers": 37,
+          "registers": 39,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "kv_pack": {
-          "registers": 20,
+          "registers": 18,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "kv_flashdecode": {
           "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_store": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_attention": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_activation": {
+          "registers": 14,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_scale": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_product": {
+          "registers": 31,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_residual": {
+          "registers": 30,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4453,7 +5146,7 @@
           "spill_loads": 0
         },
         "post_res_quant": {
-          "registers": 46,
+          "registers": 96,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4465,7 +5158,7 @@
           "spill_loads": 0
         },
         "swiglu_quant": {
-          "registers": 21,
+          "registers": 20,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4509,7 +5202,7 @@
           "spill_loads": 0
         },
         "draft_split": {
-          "registers": 110,
+          "registers": 106,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4534,6 +5227,18 @@
         },
         "verify_greedy": {
           "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_pastree": {
+          "registers": 32,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_tree_greedy": {
+          "registers": 24,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4565,7 +5270,7 @@
           "spill_loads": 0
         },
         "gdn_verify": {
-          "registers": 167,
+          "registers": 166,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4613,7 +5318,7 @@
           "spill_loads": 0
         },
         "qsa_select": {
-          "registers": 31,
+          "registers": 32,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4673,7 +5378,7 @@
           "spill_loads": 0
         },
         "w4a8_gemv_split": {
-          "registers": 62,
+          "registers": 64,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4691,7 +5396,7 @@
           "spill_loads": 0
         },
         "w4a8_swiglu16": {
-          "registers": 56,
+          "registers": 60,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4709,7 +5414,7 @@
           "spill_loads": 0
         },
         "w4a8_imma_split": {
-          "registers": 56,
+          "registers": 60,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4721,7 +5426,7 @@
           "spill_loads": 0
         },
         "lm_head_block": {
-          "registers": 62,
+          "registers": 72,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4739,13 +5444,13 @@
           "spill_loads": 0
         },
         "w4a8_prefill64": {
-          "registers": 132,
+          "registers": 134,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
         },
         "w4a8_prefill128": {
-          "registers": 130,
+          "registers": 128,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4764,9 +5469,15 @@
         }
       },
       "sm86_dense_gqa.ptx": {
+        "compact_tree_all": {
+          "registers": 34,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
         "qk_norm_rope_kv_store": {
           "registers": 40,
-          "stack_bytes": 40,
+          "stack_bytes": 48,
           "spill_stores": 0,
           "spill_loads": 0
         },
@@ -4805,6 +5516,42 @@
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
+        },
+        "dense_store": {
+          "registers": 56,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_attention": {
+          "registers": 48,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_activation": {
+          "registers": 15,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_scale": {
+          "registers": 8,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_product": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "dense_residual": {
+          "registers": 40,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
         }
       },
       "sm86_glimmer_fused.ptx": {
@@ -4821,7 +5568,7 @@
           "spill_loads": 0
         },
         "post_res_quant": {
-          "registers": 56,
+          "registers": 95,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0
@@ -4902,6 +5649,18 @@
         },
         "verify_greedy": {
           "registers": 16,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "selector_pastree": {
+          "registers": 39,
+          "stack_bytes": 0,
+          "spill_stores": 0,
+          "spill_loads": 0
+        },
+        "verify_tree_greedy": {
+          "registers": 22,
           "stack_bytes": 0,
           "spill_stores": 0,
           "spill_loads": 0

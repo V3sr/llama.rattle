@@ -79,6 +79,7 @@ pub fn parse_tools(tools: &Json) -> Result<Vec<Tool>, String> {
 }
 
 /// Reads the `tool_choice` of a request, in OpenAI's or Anthropic's form.
+/// Extra members such as Anthropic's `disable_parallel_tool_use` are left for the request parser.
 pub fn parse_tool_choice(choice: &Json) -> Result<ToolChoice, String> {
     let kind = choice.as_text().or(choice.get("type").and_then(|it| it.as_text()));
     match kind {

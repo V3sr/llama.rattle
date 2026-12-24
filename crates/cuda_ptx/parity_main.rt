@@ -1,0 +1,67 @@
+//! Run from repo root with rebuilt PTX:
+//! bazel-bin/crates/cuda_ptx/dense_reference | bazel-bin/crates/cuda_ptx/dense_parity
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::fs;
+use std::io::Read;
+use cuda_ptx::{Images, Package, dense_gpu};
+use dense_fixtures::{cases, compare, prompts, V};
+
+fn main() {
+    let mut input = std::io::stdin();
+    let mut mismatches = 0;
+    let read = |s: &str| fs::read(format!("ptx/sm86_{s}.ptx")).unwrap();
+    let dense = read("dense_gqa");
+    let symbol = b".entry dense_product(";
+    assert!(dense.windows(symbol.len()).any(|s| s == symbol),
+            "rebuild sm86_dense_gqa.ptx from the current source before running dense parity");
+    let imma = read("w4a8_imma");
+    let fused = read("glimmer_fused");
+    let draft_image = read("dflash2");
+    cases(|arch, _, bytes, draft| {
+        let target = || Package { bytes };
+        let placeholder = || Package { bytes: draft };
+        let images = Images { imma: &imma, dense: &dense, fused: &fused, draft: &draft_image };
+        let mut engine = unsafe { dense_gpu::open(0, images, target(), placeholder(), 256).unwrap() };
+        let mut first_prompt_logits: Option<(Vec<u32>, Vec<f32>)> = None;
+        for prompt in prompts(arch) {
+            let mut row = [0u8; V*4];
+            input.read_exact(&mut row).unwrap();
+            let logits: Vec<f32> = row.chunks_exact(4)
+                .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect();
+            if first_prompt_logits.is_none() {
+                first_prompt_logits = Some((prompt.clone(), logits.clone()));
+            }
+            for batch in [true, false] {
+                engine.reset();
+                if batch {
+                    engine.prefill_tokens(&prompt).unwrap();
+                } else {
+                    for &t in &prompt { engine.prefill(t).unwrap(); }
+                }
+                let label = format!("{arch} n={} batch={batch}", prompt.len());
+                let tolerance = match arch {
+                    "gemma2" | "gemma3" => 0.002,
+                    "qwen3" => 0.1,
+                    _ => 0.03,
+                };
+                if !compare(&label, &logits, &engine.logits_host().unwrap(), tolerance) { mismatches += 1; }
+            }
+        }
+        if matches!(arch, "gemma2" | "gemma3") {
+            let (prompt, logits) = first_prompt_logits.unwrap();
+            engine.reserve_slots(4).unwrap();
+            let split = prompt.len() - 1;
+            // Interleave prompt + single-token sampled steps across two slots on post-norm + softcap models.
+            let _ = engine.feed_slot(0, &prompt[..split], 0, false).unwrap();
+            let _ = engine.feed_slot(1, &prompt[..split], 0, false).unwrap();
+            let (_, slot0_logits) = engine.feed_slot(0, &prompt[split..], split, true).unwrap();
+            let (_, slot1_logits) = engine.feed_slot(1, &prompt[split..], split, true).unwrap();
+            if !compare(&format!("{arch} slot0 sampled"), &logits, &slot0_logits, 0.002) { mismatches += 1; }
+            if !compare(&format!("{arch} slot1 sampled"), &logits, &slot1_logits, 0.002) { mismatches += 1; }
+        }
+        engine.close().unwrap();
+    });
+    assert_eq!(mismatches, 0, "GPU versus CPU top-1 mismatches");
+}

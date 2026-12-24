@@ -117,5 +117,82 @@ pub asm fn meet_six_vnni8(w: &[u8; 256], x: &[u8; 512], s: &[i32; 16], out: &mut
     }
 }
 
+#[inline(always)]
+#[total]
+fn q4k_nib(w: &[u8; 128], g: usize, h: usize, j: usize) -> u32
+    requires { g < 4 × h < 2 × j < 32 }
+    ensures { result ≡ specs.nib w.now g h j × result ≤ 15 }
+{
+    let b = w[32 * g + j] as u32;
+    if h == 0 { b % 16 } else { (b / 16) % 16 }
+}
+
+#[inline(always)]
+#[total]
+fn q4k_quad_ref(w: &[u8; 128], x: &[u8; 256], g: usize, h: usize, r: usize) -> u32
+    requires { g < 4 × h < 2 × r < 8 }
+    ensures { result ≡ specs.q4k_quad w.now x.now g h r × result ≤ 15300 }
+{
+    let base = 64 * g + 32 * h + 4 * r;
+    (x[base] as u32) * q4k_nib(w, g, h, 4 * r)
+        + (x[base + 1] as u32) * q4k_nib(w, g, h, 4 * r + 1)
+        + (x[base + 2] as u32) * q4k_nib(w, g, h, 4 * r + 2)
+        + (x[base + 3] as u32) * q4k_nib(w, g, h, 4 * r + 3)
+}
+
+#[inline(always)]
+#[total]
+fn q4k_wsum_ref(w: &[u8; 128], g: usize, h: usize, r: usize) -> u32
+    requires { g < 4 × h < 2 × r < 8 }
+    ensures { result ≡ specs.q4k_quad_sum w.now g h r × result ≤ 60 }
+{
+    q4k_nib(w, g, h, 4 * r)
+        + q4k_nib(w, g, h, 4 * r + 1)
+        + q4k_nib(w, g, h, 4 * r + 2)
+        + q4k_nib(w, g, h, 4 * r + 3)
+}
+
+#[inline(always)]
+#[total]
+fn q4k_half_dot_ref(w: &[u8; 128], x: &[u8; 256], s: &[u32; 8], h: usize, r: usize) -> u32
+    requires { h < 2 × r < 8 }
+    ensures { result ≡ specs.q4k_half_dot w.now x.now s.now h r }
+{
+    q4k_quad_ref(w, x, 0, h, r).wrapping_mul(s[h])
+        .wrapping_add(q4k_quad_ref(w, x, 1, h, r).wrapping_mul(s[2 + h]))
+        .wrapping_add(q4k_quad_ref(w, x, 2, h, r).wrapping_mul(s[4 + h]))
+        .wrapping_add(q4k_quad_ref(w, x, 3, h, r).wrapping_mul(s[6 + h]))
+}
+
+#[inline(always)]
+#[total]
+fn q4k_half_wsum_ref(w: &[u8; 128], s: &[u32; 8], h: usize, r: usize) -> u32
+    requires { h < 2 × r < 8 }
+    ensures { result ≡ specs.q4k_half_wsum w.now s.now h r }
+{
+    q4k_wsum_ref(w, 0, h, r).wrapping_mul(s[h])
+        .wrapping_add(q4k_wsum_ref(w, 1, h, r).wrapping_mul(s[2 + h]))
+        .wrapping_add(q4k_wsum_ref(w, 2, h, r).wrapping_mul(s[4 + h]))
+        .wrapping_add(q4k_wsum_ref(w, 3, h, r).wrapping_mul(s[6 + h]))
+}
+
+/// Exact Q4_K block dot products (`out[0..8]`) and weight sums (`out[8..16]`) in AVX-512 VNNI.
+#[total]
+pub asm fn q4k_vnni(w: &[u8; 128], x: &[u8; 256], s: &[u32; 8], out: &mut [u32; 16])
+    ensures { specs.IsQ4k w.now x.now s.now out.new }
+    for "x86-64-v4+vbmi2+vnni+vpopcntdq" { specs.q4k_in_vnni }
+{
+    let mut i = 0usize;
+    while i < 16 {
+        if i < 8 {
+            out[i] = q4k_half_dot_ref(w, x, s, 0, i).wrapping_add(q4k_half_dot_ref(w, x, s, 1, i));
+        } else {
+            let r = i - 8;
+            out[i] = q4k_half_wsum_ref(w, s, 0, r).wrapping_add(q4k_half_wsum_ref(w, s, 1, r));
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests;

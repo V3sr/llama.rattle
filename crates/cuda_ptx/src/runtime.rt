@@ -17,6 +17,13 @@ pub struct Images<'a> {
 
 #[derive(Default)]
 pub(crate) struct Functions {
+    pub dense_store: u64,
+    pub dense_attention: u64,
+    pub dense_activation: u64,
+    pub dense_scale: u64,
+    pub dense_product: u64,
+    pub dense_residual: u64,
+
     pub quantize_act_int8: u64,
     pub w4a8_gemv: u64,
     pub w4a8_gemv_split: u64,
@@ -34,6 +41,7 @@ pub(crate) struct Functions {
     pub w4a8_prefill128: u64,
     pub draft_top16: u64,
     pub draft_top16_reduce: u64,
+    pub compact_tree_all: u64,
     pub qk_norm_rope_kv_store: u64,
     pub kv_pack: u64,
     pub kv_flashdecode: u64,
@@ -55,8 +63,10 @@ pub(crate) struct Functions {
     pub draft_split: u64,
     pub draft_combine_quant: u64,
     pub selector_walk: u64,
+    pub selector_pastree: u64,
     pub advance_greedy: u64,
     pub verify_greedy: u64,
+    pub verify_tree_greedy: u64,
 }
 
 #[derive(Default)]
@@ -89,6 +99,18 @@ pub(crate) struct Runtime {
     memory: Vec<u64>,
     graphs: Vec<u64>,
     pub f: Functions,
+}
+
+impl Functions {
+    // Fail before uploading a multi-GB target when an older PTX image is
+    // supplied. Older images remain usable for their original graphs.
+    pub fn check_dense(&self) -> Status<()> {
+        if [self.dense_store, self.dense_attention, self.dense_activation,
+            self.dense_scale, self.dense_product, self.dense_residual].contains(&0) {
+            return Err(-5);
+        }
+        Ok(())
+    }
 }
 
 fn symbol(module: u64, name: &[u8]) -> Status<u64> {
@@ -164,6 +186,15 @@ impl Runtime {
         let fused = self.load(images.fused)?;
         let draft = self.load(images.draft)?;
         self.f = Functions {
+            // Older PTX still runs legacy containers. launch rejects a missing entry
+            // before an extended graph can run.
+            dense_store: symbol(dense, b"dense_store\0").unwrap_or(0),
+            dense_attention: symbol(dense, b"dense_attention\0").unwrap_or(0),
+            dense_activation: symbol(dense, b"dense_activation\0").unwrap_or(0),
+            dense_scale: symbol(dense, b"dense_scale\0").unwrap_or(0),
+            dense_product: symbol(dense, b"dense_product\0").unwrap_or(0),
+            dense_residual: symbol(dense, b"dense_residual\0").unwrap_or(0),
+
             quantize_act_int8: symbol(imma, b"quantize_act_int8\0")?,
             w4a8_gemv: symbol(imma, b"w4a8_gemv\0")?,
             w4a8_gemv_split: symbol(imma, b"w4a8_gemv_split\0")?,
@@ -181,6 +212,7 @@ impl Runtime {
             w4a8_prefill128: symbol(imma, b"w4a8_prefill128\0")?,
             draft_top16: symbol(imma, b"draft_top16\0")?,
             draft_top16_reduce: symbol(imma, b"draft_top16_reduce\0")?,
+            compact_tree_all: symbol(dense, b"compact_tree_all\0")?,
             qk_norm_rope_kv_store: symbol(dense, b"qk_norm_rope_kv_store\0")?,
             kv_pack: symbol(dense, b"kv_pack\0")?,
             kv_flashdecode_split: symbol(dense, b"kv_flashdecode_split\0")?,
@@ -202,11 +234,15 @@ impl Runtime {
             draft_split: symbol(draft, b"draft_split\0")?,
             draft_combine_quant: symbol(draft, b"draft_combine_quant\0")?,
             selector_walk: symbol(draft, b"selector_walk\0")?,
+            selector_pastree: symbol(draft, b"selector_pastree\0")?,
             advance_greedy: symbol(draft, b"advance_greedy\0")?,
             verify_greedy: symbol(draft, b"verify_greedy\0")?,
+            verify_tree_greedy: symbol(draft, b"verify_tree_greedy\0")?,
         };
-        // Opt in before capture. The split kernel stages 80 KiB per CTA.
+        // Opt in before capture. Split attention uses 80 KiB and prefill128 uses 60 KiB.
         if self.f.flashdecode_split == 0 || self.f.kv_flashdecode_split == 0 { return Err(-1); }
+        if self.f.w4a8_prefill128 == 0 { return Err(-1); }
+        check(unsafe { cuFuncSetAttribute(self.f.w4a8_prefill128, 8, 81920) })?;
         check(unsafe { cuFuncSetAttribute(self.f.kv_flashdecode_split, 8, 81920) })?;
         check(unsafe { cuFuncSetAttribute(self.f.flashdecode_split, 8, 81920) })
     }
@@ -241,7 +277,8 @@ impl Runtime {
             slots[i] = arg;
         }
         let p = Params { slots };
-        let shared = if func == self.f.flashdecode_split || func == self.f.kv_flashdecode_split { 81920 } else { 0 };
+        let shared = if func == self.f.flashdecode_split || func == self.f.kv_flashdecode_split { 81920 }
+                     else if func == self.f.w4a8_prefill128 { 61440 } else { 0 };
         check(unsafe { cuLaunchKernel(func, x, y, 1, threads, 1, 1, shared, self.stream, &p, 0) })
     }
 
@@ -276,16 +313,17 @@ impl Runtime {
         // Blocking copy after graph synchronization. The allocation stays
         // exclusively borrowed for exactly n contiguous float elements.
         unsafe {
-            check(crate::driver::scores::cuMemcpyDtoH_v2(out.as_mut_ptr(), ptr, n*4))?;
+            check(crate::driver::copy_scores(out.as_mut_ptr(), ptr, n*4))?;
         }
         Ok(out)
     }
 
     pub fn read_panel(&self, ptr: u64) -> Status<Verification> {
         if ptr == 0 { return Err(-4); }
-        let mut host = Verification::default();
-        check(unsafe { cuMemcpyDtoH_v2(&mut host, ptr, 132) })?;
-        Ok(host)
+        let mut host = [Verification::default()];
+        check(unsafe { copy_verification(host.as_mut_ptr(), ptr, 132) })?;
+        let [panel] = host;
+        Ok(panel)
     }
 
     // Each launch sees the preceding verified count on the same stream.
@@ -302,7 +340,7 @@ impl Runtime {
         }
         let mut host: [Verification; 4] = Default::default();
         // Work::reply and host each hold four contiguous 132-byte panels.
-        check(unsafe { crate::driver::panels::cuMemcpyDtoH_v2(host.as_mut_ptr(), reply, count*132) })?;
+        check(unsafe { crate::driver::copy_panels(host.as_mut_ptr(), reply, count*132) })?;
         Ok(host)
     }
 

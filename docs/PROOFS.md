@@ -1,42 +1,37 @@
 # What is proved, and what is trusted
 
-llama.rattle is written in Rattle, whose compiler turns contracts (`requires`, `ensures`) into AnTT theorems and refuses to build a crate that doesn't meet them. A successful `bazel build` is the proof check. This page lists those theorems, what they leave out, and what you have to trust.
+**Both CPU binaries are proved memory safe down to the x86-64 bytes (0 FFI).** The GPU host proof depends on 35 foreign axioms. The GPU executable and all 81 PTX kernels remain unproved. Neither proof rules out wrong answers or panics.
 
-In short:
-
-- **The two CPU programs are proved memory safe down to the bytes of the x86-64 executable**, with no FFI, no `unsafe` and no axioms.
-- **The Rattle host code of the GPU program is proved only if every foreign contract is true.** There is one axiom for each foreign function that is used.
-- **The GPU PTX kernels and the GPU executable remain unproved.** All 72 of 72 production `.ptx`-file kernels pass a static checker whose rules are proved. Passing it is not a proof of the kernel.
+Rattle turns `requires` and `ensures` contracts into AnTT theorems. `bazel build` fails if a crate cannot prove them.
 
 ## Trust boundary
 
 | | CPU: `llama-rattle-cpu` (AVX2) and `llama-rattle-cpu-v4` (AVX-512 VNNI) | GPU: `llama-rattle-gpu` |
 |---|---|---|
-| Foreign code | None: no FFI and no `unsafe` | `libcuda.so` and `memmove`: 49 axioms for 35 foreign symbols, of which 34 are from the CUDA Driver API |
-| What the verdict covers | The whole program, from MIR to the bytes of the x86-64 executable, for each binary's instruction set | The Rattle host code, if every foreign contract is true. No theorem covers the resulting GPU executable |
-| Axioms | None | One for each foreign function that is used. The build prints them and writes them to [`llama_rattle_gpu.verdict.axioms`](llama_rattle_gpu.verdict.axioms) |
-| File parsing | Proved bounds (`format`) | Proved bounds (`format`), for GGUF v3 files and for packed W4A8 containers |
-| Arithmetic of the model | Rattle, including proved AVX2 and AVX-512 VNNI `asm fn` kernels. Memory safety and the integer dot products are proved. Floating-point accuracy is tested | PTX kernels, which are unproved. All 72 of 72 production `.ptx`-file kernels pass the static checker in `crates/ptx_verify` (see [`PTX_VERIFY_REPORT.md`](PTX_VERIFY_REPORT.md)) |
-| Speculative decoding | `spec-lossless` proves that speculation commits exactly the greedy tokens, **assuming `rows_exact`**: a row of a batch picks the same token as that row alone. `rows_exact` is tested, not proved | The shape of the draft tree is proved in `crates/spec_tree`. Drafting and verification run in unproved PTX. The host checks the counts they return and commits with proved arithmetic |
-| KV cache | Each row is proved to be inside its buffer | The host sizes each table with proved arithmetic. Which addresses a kernel then touches is not proved |
+| Scope | Whole program from MIR to x86-64 bytes for each instruction set | Rattle host code only, if every foreign contract holds; no verdict covers the GPU executable |
+| Foreign code | No FFI or `unsafe` | 35 axioms for 35 symbols (1:1, 34 CUDA Driver API symbols in `libcuda.so` plus `memmove`) |
+| Axioms | None | Build prints and saves [all 35](llama_rattle_gpu.verdict.axioms) |
+| Parsing | `format` proves bounds | `format` proves GGUF v3 and packed W4A8 bounds |
+| Arithmetic | Proved integer dot products and memory bounds through AVX2 (`meet`, `meet_six`) and AVX-512 VNNI (`meet_vnni8`, `meet_six_vnni8`) `asm fn` tiles. Floating-point accuracy tested | Tested 128/128 speculative token matches on Muse 30B and coherent replies across 6 HF dense families. GPU W4A8 and CPU Q4_K weights differ numerically |
+| Static checks | | PTX 8.4, 81/81 passed, 0 deferred. 405/405 pairs with 0 spills across `sm_80..sm_120` |
+| Speculation | Proves greedy tokens assuming `rows_exact` (tested, not proved) | Proved tree shape and host commit arithmetic. Host checks counts from unproved PTX drafting and verification |
+| KV cache | Every row fits its buffer | Proved host table sizing. Kernel addresses unchecked by the proof |
 
-The exact limit on the GPU side:
+One false axiom voids the GPU host guarantee. Each contract takes one or two lines in `crates/cuda_ptx/src/driver.rt`, re-exported by `crates/moe_gpu/src/cuda_driver.rt`.
 
-> GPU PTX kernels and the GPU executable remain unproved; runtime global load/store addresses, buffer contents, host launch-site integration, `ptxas`, `libcuda.so`, GPU hardware, and FP accuracy remain trusted; runtime global memory bounds are not proved for any kernel.
+**GPU assumptions:** runtime global load/store bounds, buffer contents, host launch integration, `ptxas`, `libcuda.so`, hardware and floating-point accuracy. No kernel has proved runtime global bounds.
 
-One false axiom voids every guarantee of the GPU build, including memory safety. Read `crates/cuda_ptx/src/driver.rt` and `crates/moe_gpu/src/cuda_driver.rt`, where each foreign contract is one or two lines.
+**Both builds trust** the AnTT kernel and elaborator, source-to-MIR front end, MIR semantics, `std` contracts, x86-64 and Linux models, build driver and Bazel.
 
-Every build also trusts what every Rattle program does: the AnTT kernel and elaborator, the front end that turns source into MIR, the semantics of MIR, the contracts of `std`, the models of x86-64 and Linux, the build driver and Bazel.
-
-The launcher `scripts/llama-rattle` is a shell script outside the proof. It reads `/proc/cpuinfo` and picks the AVX-512 program only if the CPU has every feature that program needs. The verdict of each program covers runs on a CPU with its instruction set.
+The unproved shell launcher `scripts/llama-rattle` checks `/proc/cpuinfo` before selecting AVX-512. Each verdict assumes all required CPU features.
 
 ## Theorems
 
-"Total" means that a function always returns: it can't panic, overflow, read out of bounds or loop forever.
+`#[total]` functions always terminate and return (given their `requires`), without panic, overflow or out-of-bounds reads.
 
 ### `crates/format`: file headers
 
-Every function here is total, for any input bytes.
+All functions are `#[total]` (parsers accept arbitrary bytes; `le_u*_at` require in-bounds `off`).
 
 | Function | What is stated |
 |---|---|
@@ -50,32 +45,32 @@ Every function here is total, for any input bytes.
 
 ### `crates/state`: cache, rollback and speculation
 
-Every function here is total.
+All functions except `settle_round` are `#[total]` (given their `requires`).
 
 | Function or theorem | What is stated |
 |---|---|
 | `swa_ring_slot` | The slot is `position % ring_len`, and inside the ring |
 | `prefill_chunk_size` | A chunk has 1 to 128 tokens and at most what is left. A chunk of 128 ends within the window and its 64 slots of padding |
 | `kv_slot_offset` | An accepted row is `(layer * max_ctx + position) * stride`, and all of it is inside the table |
-| `verify_draft_prefix` | The accepted length is the longest prefix on which the draft equals the target's choices |
-| `apply_commit_rollback` | The new length is the old one, plus accepted tokens, plus 1 for a bonus token, and at most `max_ctx` |
-| `spec-lossless`, `accepted-lossless`, `round-lossless`, `spec-progress`, `spec-lossless-cut`, `kv-rollback` | By induction, any number of speculative rounds with any drafter commits exactly the tokens of greedy decoding, **assuming `rows_exact`**. `settle_round` ties the theorem to the code |
+| `verify_draft_prefix` | Length of the longest draft prefix matching target choices |
+| `apply_commit_rollback` | Old length + accepted tokens + 1 bonus token, bounded by `max_ctx` |
+| `spec-lossless`, `accepted-lossless`, `round-lossless`, `spec-progress`, `spec-lossless-cut`, `kv-rollback` | Induction over rounds proves greedy output for any drafter **assuming `rows_exact`**. `settle_round` connects proof and implementation |
 | `suffix_window_width`, `kv_quant_row_bytes`, `gdn_state_offset`, `gdn_snapshot_offset` | Window width, bytes of an FP16, Q8 or Q4_1 cache row, and bounds of the live and rollback buffers of Gated DeltaNet |
 
 `kv_quant_row_bytes`, `gdn_state_offset`, `gdn_snapshot_offset` and `le_u16_at` are proved library functions that the engines don't call.
 
 ### `crates/cpu_kernels` and `crates/cpu_simd`: CPU arithmetic
 
-- **`cpu_kernels`**: `dot_i8_32` is the exact integer dot product and can't overflow. `argmax` returns a valid index. The slots and rows of the KV cache are in bounds. `verify_batch_at` checks a batch of drafted tokens row by row and rolls back what it rejects.
-- **`cpu_simd/meet` (AVX2)**: `meet` for `Q4_K` and `meet_six` for `Q6_K` are `asm fn` tiles, proved from the integer sum they compute (`IsMet`, `IsSixMet`) down to their machine code.
-- **`cpu_simd/meet_vnni` (AVX-512 VNNI)**: `meet_vnni8` and `meet_six_vnni8` are proved down to EVEX `vpdpbusd` machine code. They meet the same `IsMet` and `IsSixMet` contracts as the AVX2 tiles, so both give the same integers.
+- **`cpu_kernels`** proves exact overflow-free `dot_i8_32`, valid `argmax` indices and KV slot/row bounds. `verify_batch_at` checks draft rows and rolls back rejected tokens.
+- **AVX2** · `cpu_simd/meet` proves `asm fn` tiles `meet` (Q4_K) and `meet_six` (Q6_K) from integer sums (`IsMet`, `IsSixMet`) to machine code.
+- **AVX-512 VNNI** · `cpu_simd/meet_vnni` proves `meet_vnni8` and `meet_six_vnni8` (same contracts and integer results as AVX2; 24 EVEX `vpdpbusd` instructions in `llama-rattle-cpu-v4`, 0 axioms), plus proved library function `q4k_vnni` (unused by the engine).
 
 ### `crates/ptx_verify`: rules of the static PTX checker
 
 - **20 `pub` AnTT theorems and lemmas, 0 axioms:** `nat-trichotomy`, `nat-ne-order`, `aligned-sum`, `aligned-mul`, `global-access-physical`, `step-mul`, `stride-disjoint-1d`, `mixed-radix-2d-disjoint`, `mixed-radix-3d-disjoint`, `linear-tid-bound`, `linear-tid-injective`, `grid-1d-bounds-and-disjoint`, `single-writer-race-free`, `parity-split`, `cp-async-parity-disjoint`, `host-separation-non-aliasing`, `taint-join-uniform`, `quotient-uniformity`, `quotient-uniformity-mod` and `two-thread-safety-meta`.
-- **11 `#[total]` checkers** whose contracts are proved against those rules.
+- **11 `#[total]` checkers** with contracts proved against these rules.
 
-The theorems are about the rules and the checkers, not about the kernels. [`PTX_VERIFY_REPORT.md`](PTX_VERIFY_REPORT.md) has the full list of kernels, the checks and their limits.
+[Static checks](PTX_VERIFY_REPORT.md) · CUDA 12.4, 159 uniform barriers, 82 `cp.async` copies, 5 architectures, 0/0 spills. The proofs cover checker rules and contracts only.
 
 ### Other crates
 
@@ -90,9 +85,9 @@ The theorems are about the rules and the checkers, not about the kernels. [`PTX_
 
 ## What is not proved
 
-- **`rows_exact`.** `spec-lossless` assumes that each row of a batch picks the same token as that row alone. Floating-point sums can depend on their order, so tests compare the two bit for bit.
-- **The GPU kernels.** The static checker covers uniform barriers, writes to read-only parameters, alignment of fixed offsets, declared `.shared` and `.local` bounds, and the order of `cp.async` copies. It doesn't work out which global addresses a kernel touches at run time, look at what is in a buffer, or check a launch as it happens.
-- **Correct inference and freedom from panics.** Functions that aren't total can panic on a failed `assert!`. Any program can run out of memory or stack.
+- **`rows_exact`** assumes a batched row picks the same token as alone. Floating-point summation order can change results. Tests compare both bit for bit.
+- **Kernel behavior.** Static checks cover barriers, read-only parameters, fixed-offset alignment, declared shared/local bounds and `cp.async` staging. Device arithmetic remains trusted. Machine-checked W4A8 PTX correctness is future work (possible approach: Lean 4, `TensorLean`, arXiv:2612.05654).
+- **Correct inference or panic freedom.** Non-total functions can fail `assert!`. Any program can exhaust memory or stack.
 - **Speed and side channels.**
 
 ## Check it yourself
@@ -108,6 +103,6 @@ ls bazel-bin/llama_rattle_cpu*.verdict.axioms
 bazel build //:llama-rattle-gpu
 cat bazel-bin/llama_rattle_gpu.verdict.axioms
 
-# Run all test suites, including the static checker on every production PTX file.
+# Run all host and contract test suites.
 bazel test //...
 ```

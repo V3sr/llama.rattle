@@ -9,6 +9,7 @@ use cli_core::gguf::{Gguf, Tensor, Value};
 use cli_core::json::{self, Json, count, object, text};
 use format::{W4A8Kind, align_up, parse_w4a8_header, validate_toc_entry};
 
+use model_registry::{ArchConfig, ArchError, MetaValue, Mixer, RopeConfig, RopeLayout, RopeMode};
 use crate::dequant::{GROUP, Kind};
 use crate::index::q4k_row_bytes;
 use crate::pack::{GROUP_BYTES, TILE_ROWS};
@@ -71,6 +72,8 @@ pub enum Order {
     AsStored,
     /// By `index::rotary_row`, in each head.
     Rotary,
+    /// Neighbour pairs in a non-128-wide head.
+    SplitPairs(usize),
     /// By `Heads::stored`, over all of the part's rows.
     Grouped(Heads),
     /// The rows are as stored, and the columns of each are by `Heads::stored`.
@@ -89,6 +92,7 @@ pub struct Rows {
 
 /// What some blobs are filled with. They are named by their places in the plan's list.
 pub enum Fill {
+    Frequencies { blob: usize, rope: RopeConfig, factors: Option<Rows> },
     /// Tensors of the same width, one after another. `packed` has their codes and `so` their scales and offsets.
     Matrix { packed: usize, so: usize, width: usize, is_tiled: bool, parts: Vec<Rows> },
     /// Numbers that go `start` numbers into a blob, as binary16 if `is_half` is set and else as binary32.
@@ -101,6 +105,7 @@ pub enum Change {
     Nothing,
     /// The file has `-exp(x)`, and the engine needs `x`.
     LogOfNegated,
+    AddOne,
 }
 
 /// A tensor that isn't packed, since the engine has its value built in.
@@ -183,6 +188,7 @@ enum Style {
 struct Builder<'a> {
     gguf: Option<&'a Gguf>,
     style: Style,
+    offset_norms: bool,
     used: HashSet<String>,
     blobs: Vec<Blob>,
     fills: Vec<Fill>,
@@ -213,6 +219,7 @@ impl<'a> Builder<'a> {
             gguf,
             style,
             used: HashSet::new(),
+            offset_norms: false,
             blobs: Vec::new(),
             fills: Vec::new(),
             constants: Vec::new(),
@@ -308,7 +315,8 @@ impl<'a> Builder<'a> {
     }
 
     fn norm(&mut self, name: &str, source: &str, width: usize) -> Result<(), String> {
-        self.floats(name, source, vec![width], false)
+        let change = if self.offset_norms { Change::AddOne } else { Change::Nothing };
+        self.numbers(name, vec![width], &[whole(source, 1, Order::AsStored)], false, change)
     }
 
     fn constant(&mut self, source: &str, width: usize, value: f64) -> Result<(), String> {
@@ -470,45 +478,278 @@ fn kept(layer: usize, name: &str, rows: usize) -> Part {
 
 // ---- Dense models
 
-fn dense_layer(b: &mut Builder<'_>, shape: &Shape, layer: usize, order: Order, has_qk_norm: bool, is_draft: bool) -> Result<(), String> {
-    let (width, q, kv) = (shape.width, shape.q_rows(), shape.kv_rows());
+fn dense_layer(b: &mut Builder<'_>, shape: &Shape, layer: usize, order: Order, has_qk_norm: bool, is_draft: bool, dim: usize, plain_ff: bool) -> Result<(), String> {
+    let (width, q, kv) = (shape.width, shape.heads * dim, shape.kv * dim);
     let at = |name: &str| format!("layers.{layer}.{name}");
     b.norm(&at("input_layernorm"), &block(layer, "attn_norm"), width)?;
     b.norm(&at("post_attention_layernorm"), &block(layer, "ffn_norm"), width)?;
     if has_qk_norm {
-        b.norm(&at("q_norm"), &block(layer, "attn_q_norm"), HEAD_WIDTH)?;
-        b.norm(&at("k_norm"), &block(layer, "attn_k_norm"), HEAD_WIDTH)?;
+        b.norm(&at("q_norm"), &block(layer, "attn_q_norm"), dim)?;
+        b.norm(&at("k_norm"), &block(layer, "attn_k_norm"), dim)?;
     }
-    let query = whole(&block(layer, "attn_q"), q, order);
-    let key = whole(&block(layer, "attn_k"), kv, order);
-    let value = kept(layer, "attn_v", kv);
+    let joined = block(layer, "attn_qkv");
+    let fused = !is_draft && b.gguf.is_some_and(|g| g.tensor(&joined).is_some());
+    let projection = |name: &str, rows: usize, first: usize, order: Order| {
+        if fused { Part { name: joined.clone(), first, rows, of: q + 2*kv, order } }
+        else { whole(&block(layer, name), rows, order) }
+    };
+    let query = projection("attn_q", q, 0, order);
+    let key = projection("attn_k", kv, q, order);
+    let value = projection("attn_v", kv, q + kv, Order::AsStored);
     b.tiled(&at("qkv"), width, &[query, key.clone(), value.clone()])?;
     if is_draft {
         // The target's hidden states only become keys and values.
         b.tiled(&at("kv"), width, &[key, value])?;
     }
     b.tiled(&at("o_proj"), q, &[kept(layer, "attn_output", width)])?;
-    b.tiled(&at("mlp_gu"), width, &[kept(layer, "ffn_gate", shape.ff), kept(layer, "ffn_up", shape.ff)])?;
+    if plain_ff {
+        b.tiled(&at("mlp_gu"), width, &[kept(layer, "ffn_up", shape.ff)])?;
+    } else if !is_draft && b.gguf.is_some_and(|g| g.tensor(&block(layer, "ffn_gate")).is_none()) {
+        let half = |first| Part { name: block(layer, "ffn_up"), first, rows: shape.ff,
+                                  of: 2*shape.ff, order: Order::AsStored };
+        b.tiled(&at("mlp_gu"), width, &[half(0), half(shape.ff)])?;
+    } else {
+        b.tiled(&at("mlp_gu"), width, &[kept(layer, "ffn_gate", shape.ff), kept(layer, "ffn_up", shape.ff)])?;
+    }
     b.tiled(&at("mlp_down"), shape.ff, &[kept(layer, "ffn_down", width)])
 }
 
-fn dense_target(meta: &Metadata<'_>) -> Result<Plan, String> {
-    let shape = meta.shape()?;
-    let gguf = meta.gguf;
-    if gguf.integer(&meta.key("attention.sliding_window")).is_some_and(|it| it > 0) {
-        return Err(String::from("the engine has no sliding window for a dense model"));
+// For an unregistered architecture, reuse the registry's standard GQA and
+// RoPE parser. Only its key namespace is changed. Tensor names, geometry,
+// operation flags, and the original container family remain those of the file.
+fn dense_config(meta: &Metadata<'_>) -> Result<ArchConfig, String> {
+    let src = meta.gguf.metadata(meta.file);
+    let result = match ArchConfig::from_metadata(&src) {
+        Err(ArchError::UnknownArchitecture(_)) => {
+            let mut keys = model_registry::Metadata::new();
+            keys.set("general.architecture", MetaValue::Text(String::from("qwen2")));
+            for key in [
+                "block_count", "nextn_predict_layers", "embedding_length", "context_length",
+                "feed_forward_length", "attention.head_count", "attention.head_count_kv",
+                "attention.key_length", "attention.value_length", "attention.layer_norm_rms_epsilon",
+                "rope.dimension_count", "rope.freq_base", "rope.scale_linear",
+                "rope.scaling.type", "rope.scaling.factor", "rope.scaling.original_context_length",
+                "rope.scaling.attn_factor", "rope.scaling.yarn_log_multiplier",
+                "rope.scaling.yarn_beta_fast", "rope.scaling.yarn_beta_slow",
+            ] {
+                if let Some(value) = src.get(&meta.key(key)) { keys.set(&format!("qwen2.{key}"), value.clone()); }
+            }
+            ArchConfig::from_metadata(&keys)
+        }
+        other => other,
+    };
+    result.map_err(|error| format!("invalid {} dense metadata: {error:?}", meta.arch))
+}
+
+// QKV biases are vectors, so split a fused vector in elements rather than
+// rows. Reorder Q and K exactly as their projection rows, never V.
+fn dense_bias(b: &mut Builder<'_>, g: &Gguf, layer: usize, q: usize, kv: usize,
+              neighbours: bool, dim: usize) -> Result<(), String> {
+    let joined = format!("blk.{layer}.attn_qkv.bias");
+    let fused = g.tensor(&joined).is_some();
+    for (part, first, width) in [("q", 0, q), ("k", q, kv), ("v", q+kv, kv)] {
+        let src = if fused { joined.clone() } else { format!("blk.{layer}.attn_{part}.bias") };
+        if g.tensor(&src).is_none() { continue; }
+        let (kind, offset) = b.find(g, &src, if fused { q+2*kv } else { width }, 1)?;
+        if width % kind.block().0 != 0 { return Err(format!("unaligned bias `{src}`")); }
+        let offset = offset + if fused { kind.bytes(first) } else { 0 };
+        let order = if neighbours && part != "v" { Order::SplitPairs(dim) } else { Order::AsStored };
+        let source = Rows { name: src, kind, offset, count: 1, order };
+        let blob = b.blob(format!("layers.{layer}.{part}_bias"), "f32", vec![width], width*4)?;
+        b.fills.push(Fill::Floats { blob, start: 0, width, source, is_half: false, change: Change::Nothing });
     }
+    Ok(())
+}
+
+fn dense_target(meta: &Metadata<'_>) -> Result<Plan, String> {
+    let gguf = meta.gguf;
+    if gguf.integer(&meta.key("expert_count")).unwrap_or(0) > 0 {
+        return Err(String::from("MoE experts require a routed engine"));
+    }
+    for op in ["attention.kv_lora_rank", "attention.q_lora_rank", "attention.recurrent_layers",
+               "rope.dimension_sections", "attention.layer_norm_epsilon"] {
+        if gguf.value(&meta.key(op)).is_some() {
+            return Err(format!("unsupported dense operation `{op}`"));
+        }
+    }
+    let config = dense_config(meta)?;
+    let first = config.layers.first().ok_or("missing dense layers")?;
+    let dim = first.key_length;
+    let shape = Shape {
+        layers: config.layers.len(), width: config.embedding_length, ff: first.ff_length,
+        heads: first.heads, kv: first.kv_heads, eps: decimal(config.rms_epsilon),
+        theta: meta.float("rope.freq_base").unwrap_or(first.rope.freq_base),
+    };
+    let gemma = matches!(meta.arch, "gemma" | "gemma2" | "gemma3");
+    let gemma2 = meta.arch == "gemma2";
+    let post = gguf.tensor("blk.0.post_attention_norm.weight").is_some();
+    if matches!(meta.arch, "gemma2" | "gemma3") && !post {
+        return Err(String::from("missing post_attention_norm for Gemma 2/3"));
+    }
+    let value = |key: &str, default: f64| -> Result<f64, String> {
+        if gguf.value(&meta.key(key)).is_none() { return Ok(default); }
+        let v = meta.float(key)?;
+        if !(v as f32).is_finite() { return Err(format!("invalid `{key}`")); }
+        Ok(v)
+    };
+    let string = |key: &str| gguf.text(meta.file, &meta.key(key));
+    let plain_ff = gguf.tensor("blk.0.ffn_gate.weight").is_none() &&
+        gguf.tensor("blk.0.ffn_up.weight").is_some_and(|t| t.shape.get(1) == Some(&(shape.ff as u64)));
+    let activation = string("feed_forward_activation").or_else(|| string("activation_function"))
+        .or_else(|| string("hidden_act"));
+    let gelu = match activation {
+        Some("gelu" | "gelu_new" | "gelu_pytorch_tanh" | "geglu") => true,
+        Some("silu" | "swiglu") => false,
+        Some(other) => return Err(format!("unsupported dense activation `{other}`")),
+        None => gemma || meta.arch == "starcoder2" || meta.arch == "gptneox",
+    };
+    // 0 SwiGLU, 1 GeGLU, 2 SiLU, 3 GELU.
+    let act = 2*plain_ff as usize + gelu as usize;
+    let embedding_scale = value("embedding_scale", if gemma { (shape.width as f64).sqrt() } else { 1.0 })?;
+    let score = value("attn_logit_softcapping", if gemma2 { 50.0 } else { 0.0 })?;
+    let logits = value("final_logit_softcapping", if gemma2 { 30.0 } else { 0.0 })?;
     let vocab = gguf.tensor("token_embd.weight").and_then(|it| it.shape.get(1).copied()).unwrap_or(0) as usize;
     let padded = align_up(vocab as u64, TILE_ROWS as u64).unwrap_or(0) as usize;
+    let neighbours = match string("rope.type").or_else(|| string("rope.layout")) {
+        Some("neox" | "halves") => false,
+        Some("normal" | "neighbours") => true,
+        Some(other) => return Err(format!("unsupported rotary layout `{other}`")),
+        None => match meta.arch {
+            "llama" | "mistral" | "mistral3" => true,
+            "qwen2" | "qwen3" | "phi3" | "gemma2" | "gemma3" => false,
+            other => return Err(format!(
+                "the CUDA engine cannot infer the rotary layout for architecture `{other}` without `{other}.rope.type`"
+            )),
+        },
+    };
+    if !matches!(dim, 64 | 96 | 128 | 256) ||
+       shape.layers > 256 || shape.width == 0 || shape.width > 16384 || shape.width % GROUP != 0 ||
+       shape.ff == 0 || shape.ff > 262144 || shape.ff % GROUP != 0 ||
+       shape.heads == 0 || shape.heads > 256 || shape.heads*dim % GROUP != 0 ||
+       shape.kv == 0 || shape.heads % shape.kv != 0 || vocab == 0 || padded > 1048576 ||
+       config.experts.is_some() || config.mtp_layers != 0 || config.context_length == 0 ||
+       config.context_length > u32::MAX as usize {
+        return Err(format!("unsupported {} dense geometry (head dimension {dim}, 256-channel tiles required)", meta.arch));
+    }
+    let mut requested = if gguf.value(&meta.key("attention.sliding_window")).is_some() {
+        meta.integer("attention.sliding_window")?
+    } else { 0 };
+    // The engine refuses a window above its table. A window that already
+    // covers the context is full attention, including Phi-3.5's 262144.
+    if requested > 1048576 { return Err(String::from("unsupported sliding window size")); }
+    if requested >= config.context_length { requested = 0; }
+    for key in ["attention.key_length_swa", "attention.value_length_swa", "rope.dimension_count_swa"] {
+        if requested > 0 && gguf.value(&meta.key(key)).is_some() && meta.integer(key)? != dim {
+            return Err(format!("unsupported sliding head geometry: {key}"));
+        }
+    }
+    let by_share = (gemma2 && shape.layers == 46) || (meta.arch == "gemma3" && shape.layers == 62);
+    let share = if by_share { shape.width/shape.heads } else { dim };
+    let score_scale = value("attention.scale", (1.0f32/(share as f32).sqrt()) as f64)?;
+    if embedding_scale <= 0.0 || score < 0.0 || logits < 0.0 || score_scale <= 0.0 ||
+       (gemma2 && (score == 0.0 || logits == 0.0)) {
+        return Err(String::from("invalid dense scale or softcapping"));
+    }
+    let temperature = value("attention.temperature_scale", 0.0)?;
+    // YaRN uses this context for attention without selecting a LongRoPE table.
+    let temperature_context = if temperature != 0.0 {
+        let n = meta.integer("rope.scaling.original_context_length")?;
+        if meta.arch != "mistral3" || temperature <= 0.0 || n == 0 || n > i32::MAX as usize {
+            return Err(String::from("unsupported dense attention temperature"));
+        }
+        n
+    } else { 0 };
+    for (key, supported) in [("residual_scale", 1.0),
+                             ("logit_scale", 1.0), ("attention.clamp_kqv", 0.0)] {
+        if value(key, supported)? != supported { return Err(format!("unsupported dense operation `{key}`")); }
+    }
+    // LongRoPE selects a table for the configured context, not the token
+    // position. Keep both in the cache so different --ctx values can share it.
+    let long = string("rope.scaling.type") == Some("longrope") ||
+        gguf.tensor("rope_factors_long.weight").is_some() || gguf.tensor("rope_factors_short.weight").is_some();
+    let original = if long {
+        let n = gguf.integer(&meta.key("rope.scaling.original_context_length")).unwrap_or(config.context_length);
+        if n == 0 || n > u32::MAX as usize { return Err(String::from("invalid LongRoPE original context")); }
+        n
+    } else { 0 };
     let has_qk_norm = gguf.tensor("blk.0.attn_q_norm.weight").is_some();
-    // llama.cpp reorders the rows of these two for its own rotary positions.
-    let order = if meta.arch == "qwen3" { Order::AsStored } else { Order::Rotary };
-
+    let bias = gguf.tensors.iter().any(|t| t.name.ends_with(".bias"));
+    let order = match (neighbours, dim) {
+        (false, _) => Order::AsStored,
+        (true, HEAD_WIDTH) => Order::Rotary,
+        _ => Order::SplitPairs(dim),
+    };
+    let factors = gguf.tensor("rope_freqs.weight").is_some();
+    let extended = temperature != 0.0 || dim != HEAD_WIDTH || bias || post || act != 0 || embedding_scale != 1.0 ||
+        score != 0.0 || logits != 0.0 || gguf.value(&meta.key("attention.scale")).is_some() || requested > 0 ||
+        long || factors || first.rope.magnitude != 1.0 || first.rope.mode != RopeMode::Standard || !matches!(shape.heads/shape.kv, 1 | 2 | 4 | 8 | 16);
+    let mut windows = Vec::new();
     let mut b = Builder::new(Some(gguf), Style::Dense);
+    // Standard GGUF stores the effective weights. Only explicitly raw offsets
+    // need the HF-style +1 conversion, including output and per-head norms.
+    b.offset_norms = match string("norm_weight_form") {
+        None | Some("effective") => false,
+        Some("offset") => true,
+        Some(other) => return Err(format!("unsupported norm weight form `{other}`")),
+    };
     let embedding = whole("token_embd.weight", vocab, Order::AsStored);
     b.weights("embed_tokens", shape.width, vocab, false, &[embedding.clone()])?;
-    for layer in 0..shape.layers {
-        dense_layer(&mut b, &shape, layer, order, has_qk_norm, false)?;
+    for (layer, spec) in config.layers.iter().enumerate() {
+        let mut rope = spec.rope;
+        if spec.heads != shape.heads || spec.kv_heads != shape.kv || spec.key_length != dim ||
+           spec.value_length != dim || spec.ff_length != shape.ff || rope.rotated_dims != dim ||
+           !(rope.magnitude as f32).is_finite() || !rope.is_valid() || rope.layout != first.rope.layout {
+            return Err(format!("unsupported geometry or rotary scaling in layer {layer}"));
+        }
+        let window = match spec.mixer {
+            Mixer::SlidingAttention => config.sliding_window,
+            Mixer::Attention if !gemma => {
+                let key = "attention.sliding_window_pattern";
+                let local = if let Some(pattern) = meta.integers(key) {
+                    if pattern.len() != shape.layers { return Err(String::from("wrong sliding window pattern length")); }
+                    pattern[layer] != 0
+                } else {
+                    let period = if gguf.value(&meta.key(key)).is_some() { meta.integer(key)? } else { 0 };
+                    period == 0 || (layer+1) % period != 0
+                };
+                if local { requested } else { 0 }
+            }
+            Mixer::Attention => 0,
+            _ => return Err(format!("unsupported dense layer {layer}")),
+        };
+        if window > 1048576 { return Err(String::from("unsupported sliding window size")); }
+        let window = if window >= config.context_length { 0 } else { window };
+        if window > 0 && spec.mixer == Mixer::Attention {
+            rope.freq_base = value("rope.freq_base_swa", rope.freq_base)?;
+            if !rope.is_valid() { return Err(String::from("invalid sliding rotary base")); }
+        }
+        windows.push(count(window));
+        dense_layer(&mut b, &shape, layer, order, has_qk_norm, false, dim, plain_ff)?;
+        let at = |name: &str| format!("layers.{layer}.{name}");
+        if extended {
+            // Each table ends with the layer's rotary magnitude. Gemma 3
+            // local and global layers can have different scaling.
+            let mut table = |key: &str, name: Option<&str>| -> Result<(), String> {
+                let blob = b.blob(at(key), "f32", vec![dim/2+1], dim*2+4)?;
+                let source = match name {
+                    Some(name) => Some(b.part(gguf, &whole(name, 1, Order::AsStored), dim/2)?),
+                    None => None,
+                };
+                b.fills.push(Fill::Frequencies { blob, rope, factors: source });
+                Ok(())
+            };
+            if long {
+                table("frequencies", Some("rope_factors_short.weight"))?;
+                table("frequencies_long", Some("rope_factors_long.weight"))?;
+            } else {
+                table("frequencies", factors.then_some("rope_freqs.weight"))?;
+            }
+        }
+        if bias { dense_bias(&mut b, gguf, layer, shape.heads*dim, shape.kv*dim, neighbours, dim)?; }
+        if post {
+            b.norm(&at("attn_post_norm"), &block(layer, "post_attention_norm"), shape.width)?;
+            b.norm(&at("ffn_post_norm"), &block(layer, "post_ffw_norm"), shape.width)?;
+        }
     }
     b.norm("norm", "output_norm.weight", shape.width)?;
     // Without an output matrix of its own, a model reuses its embeddings.
@@ -520,6 +761,22 @@ fn dense_target(meta: &Metadata<'_>) -> Result<Plan, String> {
 
     let mut members = shape.members("GLIM4002");
     members.insert(1, ("arch_family", text(meta.arch)));
+    if extended {
+        members.retain(|(name, _)| *name != "head_dim");
+        members.push(("head_dim", count(dim)));
+        members.push(("dense_windows", Json::List(windows)));
+        members.push(("rope_original_context", count(original)));
+        members.push(("post_norm", count(post as usize)));
+        members.push(("activation", count(act)));
+        members.push(("embedding_scale", Json::Number(embedding_scale)));
+        members.push(("score_cap", Json::Number(score)));
+        members.push(("logit_cap", Json::Number(logits)));
+        members.push(("score_scale", Json::Number(score_scale)));
+        if temperature != 0.0 {
+            members.push(("temperature_scale", Json::Number(temperature)));
+            members.push(("temperature_context", count(temperature_context)));
+        }
+    }
     members.push(("vocab_size", count(vocab)));
     members.push(("padded_vocab_size", count(padded)));
     members.push(("max_position_embeddings", count(meta.integer("context_length")?)));
@@ -546,7 +803,7 @@ fn dense_draft(gguf: Option<&Gguf>, shape: &Shape, taps: &[usize], mask: usize) 
     b.tiled("fc", shape.width * taps.len(), &[whole("fc.weight", shape.width, Order::AsStored)])?;
     b.norm("hidden_norm", "enc.output_norm.weight", shape.width)?;
     for layer in 0..shape.layers {
-        dense_layer(&mut b, shape, layer, Order::AsStored, true, true)?;
+        dense_layer(&mut b, shape, layer, Order::AsStored, true, true, HEAD_WIDTH, false)?;
     }
     b.norm("norm", "output_norm.weight", shape.width)?;
 
@@ -964,14 +1221,13 @@ fn draft(meta: &Metadata<'_>) -> Result<Plan, String> {
 
 /// Plans the container for a GGUF file, of which `file` is the start.
 pub fn plan(file: &[u8], gguf: &Gguf) -> Result<Plan, String> {
-    let arch = gguf.text(file, "general.architecture").unwrap_or("none");
+    let arch = gguf.text(file, "general.architecture").ok_or("missing general.architecture")?;
     let meta = Metadata { file, gguf, arch };
     match arch {
-        "qwen3" | "llama" | "mistral" => dense_target(&meta),
         "muse-glimmer" => hybrid_target(&meta),
         "qwen35" | "qwen38" | "qwen3next" | "qwen4" | "qwen4exp" => gated_target(&meta),
         "dflash" => draft(&meta),
-        _ => Err(format!("the CUDA engine has no model for the architecture `{arch}`")),
+        _ => dense_target(&meta),
     }
 }
 
@@ -991,19 +1247,21 @@ pub fn placeholder_draft(target: &[u8]) -> Result<Vec<u8>, String> {
     let config = config.ok_or_else(missing)?;
     let size = |name: &str| config.get(name).and_then(|it| it.as_usize()).ok_or_else(missing);
     let number = |name: &str| config.get(name).and_then(|it| it.as_f64()).ok_or_else(missing);
+    let placeholder = config.get("dense_windows").is_some();
     let shape = Shape {
-        layers: DRAFT_LAYERS,
+        // Extended targets never run this draft. Minimize its zero body.
+        layers: if placeholder { 1 } else { DRAFT_LAYERS },
         width: size("hidden_size")?,
-        ff: size("intermediate_size")?,
-        heads: size("num_attention_heads")?,
-        kv: if is_hybrid { HYBRID_DRAFT_KV } else { size("num_key_value_heads")? },
+        ff: if placeholder { GROUP } else { size("intermediate_size")? },
+        heads: if placeholder { 2 } else { size("num_attention_heads")? },
+        kv: if placeholder { 1 } else if is_hybrid { HYBRID_DRAFT_KV } else { size("num_key_value_heads")? },
         eps: number("rms_norm_eps")?,
         theta: number("rope_theta")?,
     };
     let plan = if is_hybrid {
         hybrid_draft(None, &shape, size("vocab_size")?)?
     } else {
-        let taps: Vec<usize> = (0..size("num_hidden_layers")?.min(DRAFT_LAYERS)).collect();
+        let taps: Vec<usize> = (0..size("num_hidden_layers")?.min(shape.layers)).collect();
         dense_draft(None, &shape, &taps, 0)?
     };
     let start = plan.header()?;

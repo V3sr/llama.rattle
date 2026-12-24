@@ -3,6 +3,7 @@
 #
 #     llama-rattle [--cpu|--gpu] [COMMAND] [OPTIONS]
 #     llama-rattle -hf OWNER/REPO[:QUANT] [COMMAND] [OPTIONS]
+#     cli and server are aliases for run and serve. Links named llama-cli, llama-server and llama-bench also work.
 #     llama-rattle doctor
 #     llama-rattle --version
 #
@@ -21,8 +22,8 @@
 #     HF_TOKEN                 for a private or gated repo
 set -euo pipefail
 
-VERSION="0.1.0"
-MIN_DRIVER_MAJOR=580
+VERSION="0.2.0"
+MIN_DRIVER_MAJOR=550
 
 fail() {
     echo "llama-rattle: $*" >&2
@@ -231,7 +232,7 @@ doctor() {
         if driver_too_old; then
             local drv
             drv="$(driver_version || echo unknown)"
-            echo "NVIDIA driver $drv is too old for the GPU kernels (PTX 9.0 needs driver $MIN_DRIVER_MAJOR or newer)."
+            echo "NVIDIA driver $drv is too old for the GPU kernels (PTX 8.4 needs driver $MIN_DRIVER_MAJOR or newer)."
             echo "Update the NVIDIA driver to $MIN_DRIVER_MAJOR+, or run on CPU with --cpu or -ngl 0."
             problems=$((problems + 1))
         else
@@ -264,6 +265,12 @@ MODEL=""
 HAS_PTX=""
 LAYERS=""
 WORDS=()
+COMMAND=""
+case "${0##*/}" in
+    llama-cli) COMMAND=run ;;
+    llama-server) COMMAND=serve ;;
+    llama-bench) COMMAND=bench ;;
+esac
 
 # The first word can be a command of this script.
 case "${1:-}" in
@@ -280,7 +287,9 @@ esac
 # Options that take a value, so that a prompt that looks like one of this script's options stays a prompt.
 takes_value() {
     case "$1" in
-        --chat | --ignore-end | --suffix-anchor | --jinja | -i | --interactive | --spec | --no-spec) return 1 ;;
+        --chat | -cnv | --conversation | --no-warmup | --ignore-end | --suffix-anchor | --jinja | -i | --interactive | --spec | --no-spec) return 1 ;;
+        --metrics | --no-mmap | --mlock | --no-webui | --log-disable) return 1 ;;
+        --spec-type | -b | --batch-size | -ub | --ubatch-size | -np | --parallel | -c | --ctx-size | --timeout) return 0 ;;
         # Its value is optional, and is a word of its own here.
         -fa | --flash-attn | --moe-cache-fit) return 1 ;;
         # The flags of the GPU's program.
@@ -300,6 +309,18 @@ while (($# > 0)); do
             shift 2
             continue
             ;;
+        cli | server | run | serve | bench | repl | verify-gguf | llama-cli | llama-server | llama-bench)
+            if [[ -z "$COMMAND" ]]; then
+                case "$1" in
+                    cli | llama-cli) COMMAND=run ;;
+                    server | llama-server) COMMAND=serve ;;
+                    llama-bench) COMMAND=bench ;;
+                    *) COMMAND="$1" ;;
+                esac
+                shift
+                continue
+            fi
+            ;;
         --ptx) HAS_PTX=yes ;;
         -ngl | --n-gpu-layers | --gpu-layers) LAYERS="${2:-}" ;;
     esac
@@ -310,6 +331,9 @@ while (($# > 0)); do
     fi
     shift
 done
+
+# The binary wants its command first even when a launcher option preceded it.
+if [[ -n "$COMMAND" ]]; then WORDS=("$COMMAND" "${WORDS[@]}"); fi
 
 if [[ -z "$PLACE" ]]; then
     # Only the CPU's program has that command.
@@ -338,7 +362,7 @@ fi
 
 if [[ "$PLACE" == gpu ]] && driver_too_old; then
     DRV="$(driver_version || echo unknown)"
-    fail "NVIDIA driver $DRV is too old for the PTX 9.0 GPU kernels (needs driver $MIN_DRIVER_MAJOR or newer). Update the driver, or pass --cpu / -ngl 0."
+    fail "NVIDIA driver $DRV is too old for the PTX 8.4 GPU kernels (needs driver $MIN_DRIVER_MAJOR or newer). Update the driver, or pass --cpu / -ngl 0."
 fi
 
 if [[ "$PLACE" == gpu && -z "$HAS_PTX" ]]; then

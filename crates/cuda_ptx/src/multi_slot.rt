@@ -1,0 +1,462 @@
+//! Several texts at once over one set of weights, for `serve -np N`.
+//!
+//! Every slot has its own KV cache or recurrent state, and its own graphs, since a captured graph has its cache's
+//! addresses in it. The weights, the workspace and the vocabulary scores are shared. That is safe because a step runs to
+//! its end before the next one starts, and nothing in the workspace has to outlive a step.
+//!
+//! `Slots` knows how far each slot has got and which graph is next. It reaches the GPU only through `Device`, so the
+//! tests run it on a device that is made of plain vectors. Slots decode without a draft, as the CPU's lanes do.
+
+use crate::dense_gpu::{Pass, Work};
+use crate::driver::Verification;
+use crate::model::{Config, Layer, Model};
+use crate::runtime::{Runtime, Status};
+use state::SpecState;
+
+/// More slots than this would share one GPU too thinly. The command line's own limit is the same.
+pub const MOST_SLOTS: usize = 64;
+
+/// The sliding window's ring: 2048 visible positions and 64 spare ones.
+const RING: usize = 2048 + 64;
+
+/// What a model keeps of a text, which decides where a slot can go on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Memory {
+    /// All positions, so a slot can also go back.
+    Full,
+    /// A ring for most layers. Old positions are gone, so a slot only goes on or starts again.
+    Window,
+    /// A state that every token changes, one token at a time.
+    Recurrent,
+}
+
+/// The graphs of a slot. All but the first two take a prompt's tokens, with a count of the live rows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tile { One, ShortOne, Prompt32, Prompt64, Prompt128 }
+
+/// Tokens for one graph of one slot, whose first goes to position `pos`.
+pub struct Batch<'a> {
+    pub slot: usize,
+    pub tile: Tile,
+    pub pos: usize,
+    pub tokens: &'a [u32],
+}
+
+/// What the slots need of a GPU.
+pub trait Device {
+    /// A new text starts in a slot. Whatever isn't overwritten by position has to be cleared here.
+    fn start(&mut self, slot: usize) -> Status<()>;
+
+    /// Runs a batch, and gives the likeliest token after its last one.
+    fn run(&mut self, batch: &Batch<'_>) -> Status<u32>;
+
+    /// The scores that belong to the last `run`, whose graph was `tile`.
+    fn scores(&mut self, tile: Tile) -> Status<Vec<f32>>;
+}
+
+/// How far each slot has got.
+pub struct Slots {
+    memory: Memory,
+    vocab: u32,
+    max_ctx: usize,
+    /// None after a failed step. What the slot holds then is unknown, so it has to start again.
+    held: Vec<Option<usize>>,
+}
+
+impl Slots {
+    pub fn new(count: usize, max_ctx: usize, vocab: u32, memory: Memory) -> Slots {
+        Slots { memory, vocab, max_ctx, held: vec![Some(0); count] }
+    }
+
+    pub fn len(&self) -> usize { self.held.len() }
+
+    /// All slots start again.
+    pub fn clear(&mut self) {
+        for it in &mut self.held { *it = Some(0); }
+    }
+
+    // How many tokens are next, and their graph. These are the choices of the single-sequence engine.
+    fn tile(&self, pos: usize, left: usize) -> (Tile, usize) {
+        let one = if self.memory != Memory::Window || pos < 1024 { Tile::ShortOne } else { Tile::One };
+        if left < 2 || self.memory == Memory::Recurrent { return (one, 1); }
+        let hybrid = self.memory == Memory::Window;
+        let window = if hybrid { 2048 } else { self.max_ctx.max(64) };
+        let rows = state::prefill_chunk_size(pos, left, window);
+        let tile = if rows == 1 { one }
+                   else if rows == 128 { Tile::Prompt128 }
+                   else if hybrid && rows > 16 && rows <= 32 && self.max_ctx >= 32 { Tile::Prompt32 }
+                   else { Tile::Prompt64 };
+        (tile, rows)
+    }
+
+    /// Runs tokens in a slot from position `start` on, and gives the likeliest token after them, and all scores if they
+    /// are wanted. Position 0 starts a new text. No other slot changes, whatever happens here.
+    pub fn feed(&mut self, device: &mut dyn Device, slot: usize, tokens: &[u32], start: usize,
+                wants_scores: bool) -> Status<(u32, Vec<f32>)> {
+        let held = *self.held.get(slot).ok_or(-8)?;
+        let goes_on = match held {
+            _ if start == 0 => true,
+            Some(end) if self.memory == Memory::Full => start <= end,
+            Some(end) => start == end,
+            None => false,
+        };
+        if !goes_on || start > self.max_ctx || tokens.is_empty() || tokens.len() > self.max_ctx-start ||
+           tokens.iter().any(|t| *t >= self.vocab) { return Err(-8); }
+
+        self.held[slot] = None;
+        if start == 0 { device.start(slot)?; }
+        let mut state = SpecState { committed_len: start, max_ctx: self.max_ctx };
+        let mut at = 0;
+        let mut best = 0;
+        let mut last = Tile::One;
+        while at < tokens.len() {
+            let pos = state.committed_len;
+            let (tile, rows) = self.tile(pos, tokens.len()-at);
+            best = device.run(&Batch { slot, tile, pos, tokens: &tokens[at..at+rows] })?;
+            if best >= self.vocab { return Err(-9); }
+            state = state::apply_commit_rollback(state, rows, false).ok_or(-9)?;
+            last = tile;
+            at += rows;
+        }
+        let scores = if wants_scores { device.scores(last)? } else { Vec::new() };
+        self.held[slot] = Some(state.committed_len);
+        Ok((best, scores))
+    }
+}
+
+/// The step buffer's first four words: the first token, its position, its place in the ring and the live rows.
+pub(crate) fn step_words(anchor: u32, pos: usize, ring: usize, rows: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&anchor.to_le_bytes());
+    out[4..8].copy_from_slice(&(pos as u32).to_le_bytes());
+    out[8..12].copy_from_slice(&(ring as u32).to_le_bytes());
+    out[12..].copy_from_slice(&(rows as u32).to_le_bytes());
+    out
+}
+
+// ---- Dense and sliding-window models
+
+/// One slot's graphs. A graph is 0 if the context is too short for it.
+pub(crate) struct Graphs { one: u64, short_one: u64, prompt32: u64, prompt64: u64, prompt128: u64 }
+
+impl Graphs {
+    fn of(&self, tile: Tile) -> u64 {
+        match tile {
+            Tile::One => self.one,
+            Tile::ShortOne => self.short_one,
+            Tile::Prompt32 => self.prompt32,
+            Tile::Prompt64 => self.prompt64,
+            Tile::Prompt128 => self.prompt128,
+        }
+    }
+}
+
+pub(crate) struct Reserved {
+    pub slots: Slots,
+    graphs: Vec<Graphs>,
+}
+
+/// The same weights with another cache, which has keys and values for each layer.
+fn with_cache(target: &Model, cache: &[(u64, u64)]) -> Status<Model> {
+    if cache.len() != target.layers.len() { return Err(-5); }
+    let mut layers = Vec::with_capacity(cache.len());
+    for (layer, (k, v)) in target.layers.iter().zip(cache) {
+        layers.push(Layer { k: *k, v: *v, ..*layer });
+    }
+    Ok(Model { layers, ..*target })
+}
+
+/// Makes `count` slots. The first has the cache of the engine itself, and the others get new ones.
+pub(crate) fn reserve(rt: &mut Runtime, work: &Work, target: &Model, c: &Config, count: usize) -> Status<Reserved> {
+    if count == 0 || count > MOST_SLOTS { return Err(-5); }
+    // Without taps the graphs leave the draft alone, as they do for a target that has none.
+    let config = Config { dense: c.dense.clone(), taps: Vec::new(), draft: c.target, ..*c };
+    let none = Model::default();
+    let mut graphs = Vec::with_capacity(count);
+    for slot in 0..count {
+        let mut cache = Vec::with_capacity(target.layers.len());
+        for layer in &target.layers {
+            if slot == 0 {
+                cache.push((layer.k, layer.v));
+            } else {
+                let bytes = config.cache_bytes(c.target, layer.window, false)?;
+                cache.push((rt.alloc(bytes)?, rt.alloc(bytes)?));
+            }
+        }
+        let model = with_cache(target, &cache)?;
+        let mut capture = |rows: u32, direct: bool| -> Status<u64> {
+            if rows != 64 && config.capacity < rows { return Ok(0); }
+            rt.begin()?;
+            let pass = Pass { rt: &*rt, w: work, c: &config, target: &model, draft: &none,
+                              rows, external: false, direct };
+            let launch = pass.record();
+            rt.finish(launch)
+        };
+        let one = capture(1, false)?;
+        let short_one = if config.hybrid { capture(1, true)? } else { one };
+        graphs.push(Graphs { one, short_one, prompt32: capture(32, false)?,
+                             prompt64: capture(64, false)?, prompt128: capture(128, false)? });
+    }
+    let memory = if c.hybrid || c.dense.windows.iter().any(|&w| w > 0) { Memory::Window } else { Memory::Full };
+    Ok(Reserved { slots: Slots::new(count, c.capacity as usize, c.vocab, memory), graphs })
+}
+
+pub(crate) struct Gpu<'a> {
+    pub rt: &'a Runtime,
+    pub work: &'a Work,
+    pub hybrid: bool,
+    pub vocab: u32,
+    pub single_scores: u64,
+    pub logit_cap: f32,
+    graphs: &'a [Graphs],
+}
+
+impl Reserved {
+    pub fn feed(&mut self, rt: &Runtime, work: &Work, hybrid: bool, vocab: u32, single_scores: u64, logit_cap: f32,
+                slot: usize, tokens: &[u32], start: usize, wants_scores: bool) -> Status<(u32, Vec<f32>)> {
+        let mut gpu = Gpu { rt, work, hybrid, vocab, single_scores, logit_cap, graphs: &self.graphs };
+        self.slots.feed(&mut gpu, slot, tokens, start, wants_scores)
+    }
+}
+
+// A graph for one token repeats that token in its reply, so a wrong one can't pass for the slot's.
+fn successor(reply: &Verification, tile: Tile, anchor: u32) -> Status<u32> {
+    let is_one = matches!(tile, Tile::One | Tile::ShortOne);
+    if reply.count != 1 || (is_one && reply.draft[0] != anchor) { return Err(-9); }
+    Ok(reply.targets[0])
+}
+
+impl Device for Gpu<'_> {
+    // Rows from the new text's position on are never read before they are written.
+    fn start(&mut self, _slot: usize) -> Status<()> { Ok(()) }
+
+    fn run(&mut self, batch: &Batch<'_>) -> Status<u32> {
+        let graph = self.graphs.get(batch.slot).ok_or(-8)?.of(batch.tile);
+        let anchor = *batch.tokens.first().ok_or(-8)?;
+        let rows = batch.tokens.len();
+        if rows > 128 { return Err(-8); }
+        let ring = if self.hybrid { batch.pos%RING } else { batch.pos };
+        Runtime::write(self.work.step, &step_words(anchor, batch.pos, ring, rows))?;
+        if !matches!(batch.tile, Tile::One | Tile::ShortOne) {
+            let mut bytes = Vec::with_capacity(rows.max(64)*4);
+            for token in batch.tokens { bytes.extend_from_slice(&token.to_le_bytes()); }
+            bytes.resize(rows.max(64)*4, 0);
+            Runtime::write(self.work.tokens, &bytes)?;
+        }
+        successor(&self.rt.replay(graph, self.work.reply)?, batch.tile, anchor)
+    }
+
+    fn scores(&mut self, tile: Tile) -> Status<Vec<f32>> {
+        if matches!(tile, Tile::One | Tile::ShortOne) && self.single_scores != 0 {
+            self.rt.replay(self.single_scores, self.work.reply)?;
+        }
+        let values = self.rt.read_logits(self.work.logits, self.vocab as usize)?;
+        Ok(crate::cap_logits(values, self.logit_cap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VOCAB: u32 = 1009;
+
+    /// A device whose caches are vectors. As on the GPU, a cache is written by position or ring slot, a state is changed
+    /// by every token, and one workspace is shared. The next token depends on all that a slot can see.
+    struct Mock {
+        memory: Memory,
+        cache: Vec<Vec<u32>>,
+        state: Vec<u64>,
+        workspace: Vec<u32>,
+        best: u32,
+        fails_in: Option<usize>,
+        runs: Vec<(usize, Tile, usize, usize)>,
+    }
+
+    fn mix(sum: u64, token: u32) -> u64 { (sum*31 + token as u64 + 7)%1_000_003 }
+
+    impl Mock {
+        fn new(slots: usize, max_ctx: usize, memory: Memory) -> Mock {
+            let size = if memory == Memory::Window { RING } else { max_ctx };
+            // Leftovers of older texts, which nobody may ever see.
+            Mock { memory, cache: vec![vec![999; size]; slots], state: vec![5; slots], workspace: Vec::new(),
+                   best: 0, fails_in: None, runs: Vec::new() }
+        }
+    }
+
+    impl Device for Mock {
+        fn start(&mut self, slot: usize) -> Status<()> {
+            self.state[slot] = 0;
+            Ok(())
+        }
+
+        fn run(&mut self, batch: &Batch<'_>) -> Status<u32> {
+            self.runs.push((batch.slot, batch.tile, batch.pos, batch.tokens.len()));
+            self.workspace = batch.tokens.to_vec();
+            let cache = &mut self.cache[batch.slot];
+            let size = cache.len();
+            for (i, token) in self.workspace.iter().enumerate() {
+                cache[(batch.pos+i)%size] = *token;
+                self.state[batch.slot] = mix(self.state[batch.slot], *token);
+            }
+            if self.fails_in == Some(batch.slot) { return Err(700); }
+            let end = batch.pos+batch.tokens.len();
+            let sum = match self.memory {
+                Memory::Recurrent => self.state[batch.slot],
+                Memory::Full => cache[..end].iter().fold(0, |sum, it| mix(sum, *it)),
+                Memory::Window => (end.saturating_sub(2048)..end).fold(0, |sum, it| mix(sum, cache[it%size])),
+            };
+            self.best = (sum%VOCAB as u64) as u32;
+            Ok(self.best)
+        }
+
+        fn scores(&mut self, _tile: Tile) -> Status<Vec<f32>> {
+            let mut out = vec![0.0; VOCAB as usize];
+            out[self.best as usize] = 1.0;
+            Ok(out)
+        }
+    }
+
+    fn prompt(slot: usize, size: usize) -> Vec<u32> {
+        (0..size).map(|it| ((it*(slot+3)+slot*17) as u32)%VOCAB).collect()
+    }
+
+    /// What a text goes on with if nothing else ever ran: straight from the definition, without slots.
+    fn alone(prompt: &[u32], count: usize, memory: Memory) -> Vec<u32> {
+        let mut all = prompt.to_vec();
+        for _ in 0..count {
+            let from = if memory == Memory::Window { all.len().saturating_sub(2048) } else { 0 };
+            all.push((all[from..].iter().fold(0, |sum, it| mix(sum, *it))%VOCAB as u64) as u32);
+        }
+        all.split_off(prompt.len())
+    }
+
+    /// Four texts take turns as in the server: a part of 32 prompt tokens or one new token each. Catches caches, states,
+    /// positions or workspaces that slots share, and leftovers when a slot is used again.
+    #[test]
+    fn four_slots_keep_to_their_own_texts() {
+        for memory in [Memory::Full, Memory::Window, Memory::Recurrent] {
+            let mut device = Mock::new(4, 2400, memory);
+            let mut slots = Slots::new(4, 2400, VOCAB, memory);
+            // The third crosses the ring's end, and the second the cutoff at 1024. The second round reuses all slots.
+            for sizes in [[1, 1010, 2100, 33], [70, 5, 64, 2090]] {
+                let prompts: Vec<Vec<u32>> = (0..4).map(|slot| prompt(slot, sizes[slot])).collect();
+                let mut done = [0; 4];
+                let mut said = vec![Vec::new(); 4];
+                while said.iter().any(|it: &Vec<u32>| it.len() < 40) {
+                    for slot in 0..4 {
+                        let text = &prompts[slot];
+                        if done[slot] < text.len() {
+                            let end = (done[slot]+32).min(text.len());
+                            let (best, scores) = slots.feed(&mut device, slot, &text[done[slot]..end], done[slot], false).unwrap();
+                            assert!(scores.is_empty());
+                            done[slot] = end;
+                            if end == text.len() { said[slot].push(best); }
+                        } else if said[slot].len() < 40 {
+                            let token = said[slot][said[slot].len()-1];
+                            let at = text.len()+said[slot].len()-1;
+                            let (best, scores) = slots.feed(&mut device, slot, &[token], at, true).unwrap();
+                            assert_eq!(scores[best as usize], 1.0);
+                            said[slot].push(best);
+                        }
+                    }
+                }
+                for slot in 0..4 { assert_eq!(said[slot], alone(&prompts[slot], 40, memory), "{memory:?} {slot}"); }
+            }
+        }
+    }
+
+    /// A step that fails, or is refused, costs its own slot at most. Catches a half-written cache that is used on.
+    #[test]
+    fn a_failed_step_stays_in_its_slot() {
+        let mut device = Mock::new(2, 100, Memory::Full);
+        let mut slots = Slots::new(2, 100, VOCAB, Memory::Full);
+        slots.feed(&mut device, 0, &[1, 2, 3], 0, false).unwrap();
+        slots.feed(&mut device, 1, &[4, 5, 6], 0, false).unwrap();
+        device.fails_in = Some(0);
+        assert_eq!(slots.feed(&mut device, 0, &[7], 3, false), Err(700));
+        device.fails_in = None;
+        assert_eq!(slots.feed(&mut device, 0, &[7], 3, false), Err(-8));
+        assert_eq!(slots.feed(&mut device, 1, &[7], 3, false).unwrap().0, alone(&[4, 5, 6, 7], 1, Memory::Full)[0]);
+        assert_eq!(slots.feed(&mut device, 0, &[8], 0, false).unwrap().0, alone(&[8], 1, Memory::Full)[0]);
+
+        // These don't get as far as the device, and the slot can go on.
+        let runs = device.runs.len();
+        for (slot, tokens, start) in [(2, vec![1], 0), (1, vec![], 4), (1, vec![VOCAB], 4), (1, vec![1], 5),
+                                      (1, vec![1; 97], 4), (1, vec![1; 101], 0), (1, vec![1], usize::MAX)] {
+            assert_eq!(slots.feed(&mut device, slot, &tokens, start, false), Err(-8));
+        }
+        assert_eq!(device.runs.len(), runs);
+        assert!(slots.feed(&mut device, 1, &[1; 96], 4, false).is_ok());
+        assert_eq!(slots.feed(&mut device, 1, &[1], 100, false), Err(-8));
+    }
+
+    /// Only a cache with all positions can go back.
+    #[test]
+    fn going_back_needs_a_full_cache() {
+        for memory in [Memory::Full, Memory::Window, Memory::Recurrent] {
+            let mut device = Mock::new(1, 100, memory);
+            let mut slots = Slots::new(1, 100, VOCAB, memory);
+            slots.feed(&mut device, 0, &[1, 2, 3, 4], 0, false).unwrap();
+            let back = slots.feed(&mut device, 0, &[9], 2, false);
+            if memory == Memory::Full {
+                assert_eq!(back.unwrap().0, alone(&[1, 2, 9], 1, memory)[0]);
+            } else {
+                assert_eq!(back, Err(-8));
+                assert!(slots.feed(&mut device, 0, &[9], 4, false).is_ok());
+            }
+        }
+    }
+
+    /// The graphs that the single-sequence engine would take, with its cutoff at 1024 positions.
+    #[test]
+    fn tiles_match_the_single_sequence_engine() {
+        let tiles = |memory, size, start| {
+            let mut device = Mock::new(1, 4096, memory);
+            let mut slots = Slots::new(1, 4096, VOCAB, memory);
+            slots.held[0] = Some(start);
+            slots.feed(&mut device, 0, &vec![1; size], start, false).unwrap();
+            device.runs.iter().map(|it| (it.1, it.3)).collect::<Vec<_>>()
+        };
+        assert_eq!(tiles(Memory::Full, 225, 0), [(Tile::Prompt128, 128), (Tile::Prompt64, 64), (Tile::Prompt64, 33)]);
+        assert_eq!(tiles(Memory::Full, 32, 0), [(Tile::Prompt64, 32)]);
+        assert_eq!(tiles(Memory::Full, 1, 3000), [(Tile::ShortOne, 1)]);
+        assert_eq!(tiles(Memory::Window, 32, 96), [(Tile::Prompt32, 32)]);
+        assert_eq!(tiles(Memory::Window, 16, 96), [(Tile::Prompt64, 16)]);
+        assert_eq!(tiles(Memory::Window, 1, 1023), [(Tile::ShortOne, 1)]);
+        assert_eq!(tiles(Memory::Window, 1, 1024), [(Tile::One, 1)]);
+        // 128 rows would overwrite positions that are still visible.
+        assert_eq!(tiles(Memory::Window, 128, 1985), [(Tile::Prompt64, 64), (Tile::Prompt64, 64)]);
+        assert_eq!(tiles(Memory::Recurrent, 3, 5), [(Tile::ShortOne, 1); 3]);
+    }
+
+    /// Another cache changes nothing but the cache. Catches a slot whose graphs would write to another's.
+    #[test]
+    fn a_slot_has_the_weights_and_a_cache_of_its_own() {
+        let layer = |i: u64| Layer { pre: 10+i, mid: 20+i, qw: 30+i, k: 100+i, v: 200+i, window: i as u32, ..Layer::default() };
+        let target = Model { layers: vec![layer(0), layer(1)], norm: 7, packed_rows: 3, ..Model::default() };
+        let slot = with_cache(&target, &[(1, 2), (3, 4)]).unwrap();
+        assert!(slot.norm == 7 && slot.packed_rows == 3);
+        for (i, it) in slot.layers.iter().enumerate() {
+            let old = &target.layers[i];
+            assert!((it.pre, it.mid, it.qw, it.window) == (old.pre, old.mid, old.qw, old.window));
+            assert!((it.k, it.v) == (2*i as u64+1, 2*i as u64+2));
+        }
+        assert!(with_cache(&target, &[(1, 2)]).is_err());
+    }
+
+    #[test]
+    fn replies_are_checked() {
+        let mut reply = Verification::default();
+        reply.count = 1;
+        reply.draft[0] = 5;
+        reply.targets[0] = 8;
+        assert_eq!(successor(&reply, Tile::One, 5), Ok(8));
+        assert_eq!(successor(&reply, Tile::ShortOne, 6), Err(-9));
+        // A prompt's first token isn't repeated.
+        assert_eq!(successor(&reply, Tile::Prompt64, 6), Ok(8));
+        reply.count = 2;
+        assert_eq!(successor(&reply, Tile::Prompt64, 5), Err(-9));
+        assert_eq!(step_words(1, 258, 3, 32), [1, 0, 0, 0, 2, 1, 0, 0, 3, 0, 0, 0, 32, 0, 0, 0]);
+    }
+}

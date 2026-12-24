@@ -47,6 +47,14 @@ all_thirty_two : 0x2020_2020 ≡ joined size8 4 λ _. 32
 unfolding joined
 all_thirty_two = refl
 
+all_one : 0x0101_0101 ≡ joined size8 4 λ _. 1
+unfolding joined
+all_one = refl
+
+pub ones-byte : (j : ℕ) → j < 32 → lane size8 j (spread 0x0101_0101) ≡ 1
+ones-byte j is_in =
+    ap (λ n. lane size8 j (spread n)) all_one ∙ spread-byte (λ _. 1) j (λ _ _. omega) is_in
+
 pub fifteens-byte : (j : ℕ) → j < 32 → lane size8 j (spread 0x0f0f_0f0f) ≡ 15
 fifteens-byte j is_in =
     ap (λ n. lane size8 j (spread n)) all_fifteen ∙ spread-byte (λ _. 15) j (λ _ _. omega) is_in

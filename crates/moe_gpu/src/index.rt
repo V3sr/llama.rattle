@@ -54,28 +54,129 @@ pub struct Model {
     pub scale: f32,
     pub eps: f32,
     pub partial: bool,
+    pub geometry: Geometry,
+}
+
+/// What mixes the tokens of a hybrid model's layer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mixer { Mamba, Attention }
+
+/// The sizes of a checkpoint, from its metadata and the shapes of its tensors.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Geometry {
+    pub arch: String,
+    /// MXFP4 experts with up and down projections, a soft-capped squared ReLU
+    /// and a sigmoid router. All others are SwiGLU, repacked to W4A8.
+    pub mx: bool,
+    pub hidden: usize,
+    /// What the experts read and write. Only hybrids have it below `hidden`.
+    pub latent: usize,
+    pub ff: usize,
+    pub experts: usize,
+    pub k: usize,
+    pub layers: usize,
+    pub vocab: usize,
+    /// Zero without an expert that all tokens use.
+    pub shared_ff: usize,
+    /// Whether the feed-forward input goes through `ffn_norm`.
+    pub prenorm: bool,
+    /// Whether the chosen experts' weights add up to one. Without it they are
+    /// what a softmax over all the experts gives them.
+    pub normalized: bool,
+    pub scale: f32,
+    pub eps: f32,
+}
+
+fn find<'a>(shards: &'a [Shard], name: &str) -> Option<&'a crate::directory::Tensor> {
+    shards.iter().find_map(|s| s.index.tensor(name))
+}
+
+/// The first two dimensions of a tensor.
+fn extent(shards: &[Shard], name: &str) -> Option<(usize,usize)> {
+    let shape = &find(shards,name)?.shape;
+    Some((shape[0] as usize,shape.get(1).copied().unwrap_or(1) as usize))
+}
+
+fn routed(shards: &[Shard], layers: usize) -> Vec<usize> {
+    (0..layers).filter(|i| find(shards,&format!("blk.{i}.ffn_up_exps.weight")).is_some()).collect()
+}
+
+impl Geometry {
+    fn read(shards: &[Shard]) -> Result<Self> {
+        let index = &shards[0].index;
+        let counted = |arch: &str| index.integer(&format!("{arch}.expert_count")).unwrap_or(0) > 0;
+        let arch = if counted(&index.arch) { index.arch.clone() }
+            else if counted("nemochonk") { String::from("nemochonk") }
+            else if counted("qwen4exp") { String::from("qwen4exp") }
+            else { return Err(format!("`{}` has no mixture of experts",index.arch)); };
+        let hybrid = matches!(arch.as_str(),"nemochonk"|"nemotron_h"|"nemotron_h_moe");
+        // Others can differ in ways that no size shows, such as the router.
+        if !hybrid && !matches!(arch.as_str(),"qwen4exp"|"qwen3moe"|"qwen2moe"|"olmoe"|"llama"|"mixtral") {
+            return Err(format!("`{arch}` is not a supported mixture-of-experts architecture"));
+        }
+        let need = |key: &str| index.integer(&format!("{arch}.{key}")).ok_or_else(|| format!("missing {arch}.{key}"));
+        let scale = index.float(&format!("{arch}.expert_weights_scale")).unwrap_or(1.0) as f32;
+        let eps = index.float(&format!("{arch}.attention.layer_norm_rms_epsilon")).ok_or("missing RMS epsilon")? as f32;
+        if !scale.is_finite() || scale <= 0.0 || !eps.is_finite() || eps <= 0.0 { return Err("invalid metadata".into()); }
+        let (hidden,experts,k,layers) = (need("embedding_length")?,need("expert_count")?,need("expert_used_count")?,need("block_count")?);
+        if layers == 0 || layers > 1024 { return Err(format!("unsupported block count {layers}")); }
+
+        let first = *routed(shards,layers).first().ok_or("no routed layers")?;
+        let up = format!("blk.{first}.ffn_up_exps.weight");
+        let (latent,ff) = extent(shards,&up).ok_or("no routed layers")?;
+        let gated = find(shards,&format!("blk.{first}.ffn_gate_exps.weight")).is_some();
+        let mx = hybrid && !gated && find(shards,&up).is_some_and(|t| t.kind == 39);
+        if !mx && !gated { return Err(format!("`{arch}`: there is no kernel for its experts without a gate")); }
+        if !hybrid {
+            if latent != hidden { return Err("experts don't have the model's width".into()); }
+            if index.integer(&format!("{arch}.expert_feed_forward_length")).unwrap_or(ff) != ff {
+                return Err(format!("{arch}.expert_feed_forward_length is not what the experts have"));
+            }
+            // 1 is a softmax. Anything else would be routed wrongly.
+            if index.integer(&format!("{arch}.expert_gating_func")).unwrap_or(1) != 1 {
+                return Err(format!("unsupported {arch}.expert_gating_func"));
+            }
+        }
+        // The bounds of the router and expert kernels, which launch nothing beyond them.
+        let unit = if mx { 128 } else { 32 };
+        if latent%unit != 0 || ff%unit != 0 || hidden == 0 || hidden%32 != 0 || hidden > 1<<16 || ff > 1<<20 {
+            return Err(format!("unsupported expert sizes {latent}x{ff}"));
+        }
+        if k == 0 || k > 10 || k > experts || experts > 512 { return Err(format!("can't route to {k} of {experts} experts")); }
+        Ok(Self {
+            mx,hidden,latent,ff,experts,k,layers,scale,eps,
+            vocab: extent(shards,"token_embd.weight").map_or(0,|it| it.1),
+            shared_ff: extent(shards,&format!("blk.{first}.ffn_up_shexp.weight")).map_or(0,|it| it.1),
+            prenorm: arch != "qwen4exp",
+            normalized: !matches!(arch.as_str(),"qwen2moe"|"olmoe"),
+            arch,
+        })
+    }
 }
 
 impl Model {
     pub fn open(path: &str, layer: Option<usize>, partial: bool) -> Result<Self> {
         let mut shards = vec![Shard::open(path)?];
-        let count = shards[0].index.integer("split.count").unwrap_or(1);
+        let count = shards[0].index.integer("split.count").unwrap_or(1).max(1);
+        if count > 999 { return Err("too many shards".into()); }
         let mut incomplete = false;
-        if count == 2 {
-            let stem = path.strip_suffix("-00001-of-00002.gguf").ok_or("expected first shard")?;
+        if count > 1 {
+            let stem = path.strip_suffix(format!("-00001-of-{count:05}.gguf").as_str()).ok_or("expected first shard")?;
             if shards[0].index.integer("split.no") != Some(0) { return Err("wrong shard order".into()); }
-            let second = format!("{stem}-00002-of-00002.gguf");
-            if partial && !std::path::Path::new(&second).exists() {
-                incomplete = true;
-            } else {
-                let next = Shard::open(&second)?;
-                if next.index.integer("split.no") != Some(1) || next.index.integer("split.count") != Some(2)
+            for no in 1..count {
+                let name = format!("{stem}-{:05}-of-{count:05}.gguf",no+1);
+                if partial && !std::path::Path::new(&name).exists() {
+                    incomplete = true;
+                    continue;
+                }
+                let next = Shard::open(&name)?;
+                if next.index.integer("split.no") != Some(no) || next.index.integer("split.count") != Some(count)
                     || next.index.integer("split.tensors.count") != shards[0].index.integer("split.tensors.count") {
                     return Err("inconsistent split metadata".into());
                 }
                 shards.push(next);
             }
-        } else if count != 1 { return Err("expected one or two shards".into()); }
+        }
 
         let mut names = HashSet::new();
         for shard in &shards {
@@ -84,31 +185,42 @@ impl Model {
             }
         }
         let tensors = names.len();
-        let index = &shards[0].index;
-        if count == 2 && !incomplete && index.integer("split.tensors.count") != Some(tensors) {
+        if count > 1 && !incomplete && shards[0].index.integer("split.tensors.count") != Some(tensors) {
             return Err("wrong split tensor count".into());
         }
-        let mx = index.integer("nemochonk.expert_count").is_some();
-        let prefix = if mx { "nemochonk" } else { "qwen4exp" };
-        let (hidden, latent, ff, experts, k) = if mx { (3072,768,4096,512,10) } else { (2048,2048,512,256,8) };
-        for (key, value) in [("embedding_length",hidden), ("expert_count",experts), ("expert_used_count",k)] {
-            if index.integer(&format!("{prefix}.{key}")) != Some(value) {
-                return Err(format!("unsupported {prefix}.{key}"));
-            }
-        }
-        let layer = layer.unwrap_or(if mx { 3 } else { 0 });
-        let scale = index.float(&format!("{prefix}.expert_weights_scale")).unwrap_or(1.0) as f32;
-        let eps = index.float(&format!("{prefix}.attention.layer_norm_rms_epsilon")).ok_or("missing RMS epsilon")? as f32;
-        if !scale.is_finite() || scale <= 0.0 || !eps.is_finite() || eps <= 0.0 { return Err("invalid metadata".into()); }
-        let m = Self { blocks:vec![layer], shards, tensors, experts, k, hidden, latent, ff, layer, scale, eps, partial: incomplete };
-        for (name, x, y) in [("ffn_up_exps",latent,ff), ("ffn_down_exps",ff,latent), ("ffn_gate_exps",latent,ff)] {
-            if mx && name == "ffn_gate_exps" { continue; }
-            let (_,_,_,kind) = m.locate(&format!("blk.{layer}.{name}.weight"), x, y, experts)?;
-            if (mx && kind != 39) || (!mx && !matches!(kind,12|13|23)) {
+        let geometry = Geometry::read(&shards)?;
+        let mut blocks = routed(&shards,geometry.layers);
+        if let Some(it) = layer { blocks = vec![it]; }
+        else if incomplete { blocks.truncate(1); }
+        let first = *blocks.first().ok_or("no routed layers")?;
+        let Geometry { hidden,latent,ff,experts,k,scale,eps,.. } = geometry;
+        let m = Self { blocks, shards, tensors, experts, k, hidden, latent, ff, layer:first, scale, eps,
+            partial: incomplete, geometry };
+        for &layer in &m.blocks { m.check_experts(layer)?; }
+        Ok(m)
+    }
+
+    fn check_experts(&self, layer: usize) -> Result<()> {
+        for (name, x, y) in [("up",self.latent,self.ff), ("down",self.ff,self.latent), ("gate",self.latent,self.ff)] {
+            if self.mx() && name == "gate" { continue; }
+            let (_,_,_,kind) = self.locate(&format!("blk.{layer}.ffn_{name}_exps.weight"), x, y, self.experts)?;
+            // W4A8 pages are repacked, so any layout with a decoder will do.
+            if (self.mx() && kind != 39) || quant_kind_of_id(kind).is_none() {
                 return Err(format!("unexpected quant {kind} for {name}"));
             }
         }
-        Ok(m)
+        Ok(())
+    }
+
+    pub fn mixer(&self, layer: usize) -> Option<Mixer> {
+        if self.has(&format!("blk.{layer}.ssm_a.weight")) { Some(Mixer::Mamba) }
+        else if self.has(&format!("blk.{layer}.attn_q.weight")) { Some(Mixer::Attention) }
+        else { None }
+    }
+
+    /// The width of a layer's own feed-forward part, zero without one.
+    pub fn dense_ff(&self, layer: usize) -> usize {
+        extent(&self.shards,&format!("blk.{layer}.ffn_up.weight")).map_or(0,|it| it.1)
     }
 
     pub fn vocabulary(&self) -> Result<moe_gpu::vocab::Vocab> {
@@ -117,7 +229,7 @@ impl Model {
         index.vocabulary(&self.read((0,start,len,0),0)?)
     }
 
-    pub fn mx(&self) -> bool { self.experts == 512 }
+    pub fn mx(&self) -> bool { self.geometry.mx }
     pub fn width(&self) -> usize { self.latent * self.ff / 32 * if self.mx() { 34 } else { 60 } }
 
     fn locate(&self, name: &str, x: usize, y: usize, z: usize) -> Result<(usize,usize,usize,u32)> {
@@ -152,23 +264,19 @@ impl Model {
         file.read_exact(data).map_err(|e| format!("tensor read: {e}"))
     }
 
-    pub fn trunk(&mut self) -> Result<()> {
-        if !self.mx() || self.shards[0].index.integer("nemochonk.block_count") != Some(40) {
-            return Err("full decode requires the 40-block MXFP4 checkpoint".into());
+    /// Whether the trunk's kernels fit this model. How many layers there are,
+    /// and which kind each is, comes from the checkpoint. The widths of the
+    /// Mamba, attention and hyper-connection kernels are compiled in.
+    pub fn trunk(&self) -> Result<()> {
+        let arch = &self.geometry.arch;
+        if !self.mx() || self.partial { return Err(format!("`{arch}`: full decode requires a complete MXFP4 hybrid")); }
+        if self.hidden != 3072 || !self.has("blk.0.hc_attn_read.weight") || !self.has("hc_head_read.weight") {
+            return Err(format!("`{arch}`: the hybrid kernels need 3072-wide layers with hyper-connections"));
         }
-        self.blocks.clear();
-        for layer in 0..40 {
-            if self.has(&format!("blk.{layer}.ffn_up_exps.weight")) {
-                for part in ["up","down"] {
-                    let (x,y) = if part == "up" { (768,4096) } else { (4096,768) };
-                    let at = self.locate(&format!("blk.{layer}.ffn_{part}_exps.weight"),x,y,512)?;
-                    if at.3 != 39 { return Err("expected MXFP4".into()); }
-                }
-                self.blocks.push(layer);
-            }
+        match (0..self.geometry.layers).find(|&i| self.mixer(i).is_none()) {
+            Some(i) => Err(format!("layer {i} has neither Mamba nor attention")),
+            None => Ok(()),
         }
-        if self.blocks.len() != 28 { return Err("unexpected routed layer count".into()); }
-        Ok(())
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -201,7 +309,8 @@ impl Model {
     }
 
     pub fn embeddings(&self, ids: &[usize]) -> Result<Vec<u8>> {
-        let vocab = if self.mx() { 262144 } else { 248320 };
+        let vocab = self.geometry.vocab;
+        if vocab == 0 { return Err("missing token_embd.weight".into()); }
         let mut at = self.locate("token_embd.weight",self.hidden,vocab,1)?;
         if at.2 % vocab != 0 { return Err("bad embedding rows".into()); }
         at.2 /= vocab;
@@ -254,3 +363,6 @@ fn pack(dst: &mut Vec<u8>, values: &[f32]) {
         for j in 0..16 { dst.push(q(block[j]) | (q(block[j+16]) << 4)); }
     }
 }
+
+#[cfg(test)]
+mod tests;

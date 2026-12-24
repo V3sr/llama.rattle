@@ -481,6 +481,7 @@ fn read_window(keys: &Keys, shape: Shape) -> Result<(usize, Vec<bool>), ArchErro
     let pattern_key = "attention.sliding_window_pattern";
     // Every `period`th layer sees all tokens. With 0, none does.
     let (window, period) = match shape.family {
+        ModelFamily::Mistral => (keys.count(window_key, 0)?, 0),
         ModelFamily::Gemma2 => (keys.count(window_key, 4096)?, 2),
         ModelFamily::Gemma3 => (keys.count(window_key, 0)?, 6),
         ModelFamily::Gemma4 => match keys.get(pattern_key) {
@@ -742,7 +743,7 @@ impl Ropes {
         let sliding_dims = keys.count("rope.dimension_count_swa", rotated_dims)?;
         let sliding_base = keys.float("rope.freq_base_swa")?;
         let sliding = match family {
-            Gemma2 | GptOss => scale(plain(sliding_length, sliding_dims, sliding_base.unwrap_or(freq_base)))?,
+            Mistral | Gemma2 | GptOss => scale(plain(sliding_length, sliding_dims, sliding_base.unwrap_or(freq_base)))?,
             MuseGlimmer => plain(sliding_length, sliding_dims, sliding_base.unwrap_or(freq_base)),
             Gemma3 | Gemma4 => plain(sliding_length, sliding_dims, sliding_base.unwrap_or(10000.0)),
             // Its layers without an indexer turn at the plain base, unscaled.

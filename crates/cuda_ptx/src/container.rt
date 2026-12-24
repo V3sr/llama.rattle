@@ -165,6 +165,7 @@ impl Reader<'_> {
 }
 
 pub(crate) struct Metadata {
+    pub dense: crate::model::Dense,
     pub shape: Shape,
     pub has_qk_norm: bool,
     pub vocab: u32, pub padded: u32, pub mask: u32, pub taps: Vec<u32>,
@@ -229,6 +230,7 @@ impl Reader<'_> {
         let mut max_positions = u32::MAX;
         // Older GLIM4002 and GLIM4D02 containers always included both norms.
         let mut has_qk_norm = true;
+        let mut dense = crate::model::Dense::default();
         if !self.eat(b'{') { return Err(-7); }
         loop {
             let name = self.key(&mut keys)?;
@@ -243,7 +245,27 @@ impl Reader<'_> {
                 "intermediate_size" => shape.ff = self.small()?,
                 "num_attention_heads" => shape.heads = self.small()?,
                 "num_key_value_heads" => shape.kv = self.small()?,
-                "head_dim" => if self.small()? != 128 { return Err(-5); },
+                "head_dim" => {
+                    dense.dim = self.small()?;
+                    if dense.dim == 0 { return Err(-5); }
+                }
+                "rope_original_context" => dense.original_context = self.small()?,
+                "post_norm" => dense.post_norm = match self.small()? { 0 => false, 1 => true, _ => return Err(-5) },
+                "score_cap" => dense.score_cap = self.number()? as f32,
+                "logit_cap" => dense.logit_cap = self.number()? as f32,
+                "temperature_scale" => dense.temperature_scale = self.number()? as f32,
+                "temperature_context" => dense.temperature_context = self.small()?,
+                "score_scale" => dense.score_scale = self.number()? as f32,
+                "embedding_scale" => dense.embedding_scale = self.number()? as f32,
+                "activation" => dense.activation = self.small()?,
+                "dense_windows" => {
+                    if !self.eat(b'[') { return Err(-7); }
+                    loop {
+                        dense.windows.push(self.small()?);
+                        if self.eat(b']') { break; }
+                        if !self.eat(b',') || dense.windows.len() >= 256 { return Err(-7); }
+                    }
+                }
                 "rms_norm_eps" => shape.eps = self.number()? as f32,
                 "rope_theta" => shape.theta = self.number()?,
                 "vocab_size" => vocab = self.small()?,
@@ -264,7 +286,13 @@ impl Reader<'_> {
             if self.eat(b'}') { break; }
             if !self.eat(b',') { return Err(-7); }
         }
-        Ok(Metadata { shape, has_qk_norm, mask, taps, vocab, padded: padded.unwrap_or(vocab), block, max_positions })
+        if dense.extended() {
+            for required in ["rope_original_context", "post_norm", "activation", "embedding_scale", "score_cap", "logit_cap", "score_scale", "head_dim", "has_qk_norm"] {
+                if !keys.iter().any(|name| name == required) { return Err(-5); }
+            }
+        }
+        if !dense.valid(shape) { return Err(-5); }
+        Ok(Metadata { dense, shape, has_qk_norm, mask, taps, vocab, padded: padded.unwrap_or(vocab), block, max_positions })
     }
 }
 
@@ -492,6 +520,32 @@ mod tests {
         }
         assert!(parse(r#"{"has_qk_norm":2}"#).is_err());
         assert!(parse(r#"{"has_qk_norm":false,"has_qk_norm":true}"#).is_err());
+    }
+
+    #[test]
+    fn extended_dense_requires_consistent_metadata() {
+        let header = r#"{"num_hidden_layers":2,"hidden_size":256,"intermediate_size":512,
+            "num_attention_heads":1,"num_key_value_heads":1,"head_dim":256,
+            "has_qk_norm":1,"dense_windows":[3,0],"post_norm":1,"activation":1,
+            "embedding_scale":16,"score_scale":0.0625,"score_cap":0,
+            "logit_cap":0,"rope_original_context":0}"#;
+        let parse = |text: &str| {
+            let mut reader = Reader { text: text.as_bytes(), at: 0 };
+            reader.metadata().map(|m| m.dense)
+        };
+        let dense = parse(header).unwrap();
+        assert!(dense.post_norm && dense.width() == 256 && dense.windows == [3,0]);
+        for invalid in [r#""temperature_scale":0.1"#, r#""temperature_context":16384"#,
+                        r#""temperature_scale":-0.1,"temperature_context":16384"#] {
+            assert!(parse(&header.replace("{", &format!("{{{invalid},"))).is_err());
+        }
+        for (old, new) in [
+            ("head_dim", "bad_dim"), ("post_norm", "missing"), ("[3,0]", "[3]"),
+            ("[3,0]", "[1048577,0]"), ("0.0625", "0"), ("0.0625", "1e99"),
+            (r#""activation":1"#, r#""activation":4"#), (r#""head_dim":256"#, r#""head_dim":96"#),
+        ] {
+            assert!(parse(&header.replace(old, new)).is_err(), "{old} => {new}");
+        }
     }
 
     #[test]

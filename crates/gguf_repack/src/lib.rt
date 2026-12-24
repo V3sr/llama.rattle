@@ -18,6 +18,6 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
-pub use cache::{Model, load_or_repack_cached};
+pub use cache::{Model, load_or_repack_cached, load_or_repack_in};
 pub use map::Container;
 pub use plan::placeholder_draft;

@@ -1,0 +1,124 @@
+//! Reference rows for the manual GPU comparison. The test runs CPU only.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod cpu_load;
+mod cpu_dense;
+
+use std::sync::RwLock;
+use std::io::Write;
+use cli_core::shards::GgufShardSet;
+use dense_fixtures::{cases, compare, prompts};
+
+fn reference(model: &cpu_dense::Dense, prompt: &[u32], batch: usize) -> Vec<f32> {
+    let state = RwLock::new(model.new_state());
+    model.with_session(&state, &cpu_kernels::quant::build_f16_lut(), 1, |session| {
+        for (i, tokens) in prompt.chunks(batch).enumerate() {
+            session.feed(tokens, i*batch, true);
+        }
+        let mut logits = Vec::new();
+        session.logits_to(&mut logits);
+        logits
+    })
+}
+
+// Independently address each nibble in the W4 tiles. All fixture weights
+// lie on representable grids, so the packed and CPU tensors must match
+// exactly, including separated Phi projections and permuted rotary pairs.
+fn check_packed(bytes: &[u8], model: &cpu_dense::Dense) {
+    let mut size = [0u8; 8];
+    size.copy_from_slice(&bytes[8..16]);
+    let table = cli_core::json::parse(&bytes[16..16+u64::from_le_bytes(size) as usize]).unwrap();
+    let tensors = table.get("tensors").unwrap();
+    let blob = |name: &str| {
+        let entry = tensors.get(name).unwrap();
+        let start = entry.get("offset").unwrap().as_usize().unwrap();
+        &bytes[start..][..entry.get("nbytes").unwrap().as_usize().unwrap()]
+    };
+    let vector = |name: &str, data: &[f32]| {
+        if !data.is_empty() {
+            let expected: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+            assert!(blob(name) == expected, "{name} vector");
+        }
+    };
+    let lut = cpu_kernels::quant::build_f16_lut();
+    let matrix = |name: &str, first: usize, m: &cpu_dense::Matrix| {
+        let cpu_dense::Body::F32(values) = &m.body else { panic!("expected F32 fixture"); };
+        let codes = blob(&format!("{name}.packed"));
+        let so = blob(&format!("{name}.so"));
+        let half = |i: usize| lut[u16::from_le_bytes([so[i], so[i+1]]) as usize];
+        for (index, &expected) in values.iter().enumerate() {
+            let row = first + index/m.columns;
+            let col = index%m.columns;
+            let group = col/256;
+            let tile = row/8*(m.columns/256)+group;
+            let (byte, shift, factor) = if name == "embed_tokens" {
+                (index/2, index%2*4, index/256*4)
+            } else {
+                let lane = row%8*4+col%16/4;
+                let word = (col%256/128*32+lane)*4+col%128/32;
+                (tile*1024+word*4+col%4, col%32/16*4, tile*32+row%8*4)
+            };
+            let x = ((codes[byte] >> shift) & 15) as f32;
+            let actual = (x+half(factor+2))*half(factor);
+            assert!(actual == expected, "{name}[{row},{col}] {actual} != {expected}");
+        }
+    };
+    matrix("embed_tokens", 0, &model.embedding);
+    matrix("lm_head", 0, model.output.as_ref().unwrap_or(&model.embedding));
+    vector("norm", &model.norm);
+    for (i, l) in model.layers.iter().enumerate() {
+        let at = |key: &str| format!("layers.{i}.{key}");
+        matrix(&at("qkv"), 0, &l.q);
+        matrix(&at("qkv"), l.q.rows, &l.k);
+        matrix(&at("qkv"), l.q.rows+l.k.rows, &l.v);
+        matrix(&at("o_proj"), 0, &l.o);
+        matrix(&at("mlp_gu"), 0, &l.gate);
+        matrix(&at("mlp_gu"), l.gate.rows, &l.up);
+        matrix(&at("mlp_down"), 0, &l.down);
+        for (key, data) in [("input_layernorm", &l.attn_norm), ("post_attention_layernorm", &l.ffn_norm),
+            ("q_norm", &l.q_norm), ("k_norm", &l.k_norm), ("q_bias", &l.q.bias),
+            ("k_bias", &l.k.bias), ("v_bias", &l.v.bias), ("attn_post_norm", &l.attn_post_norm),
+            ("ffn_post_norm", &l.ffn_post_norm)] {
+            vector(&at(key), data);
+        }
+        if table.get("dense_windows").is_some() {
+            let turns = &model.turns[l.shape.turns];
+            let mut table_data = turns.frequencies.clone();
+            table_data.push(turns.magnitude);
+            let long = table.get("rope_original_context").unwrap().as_usize().unwrap();
+            vector(&at(if long > 0 && long < model.context { "frequencies_long" } else { "frequencies" }), &table_data);
+            let number = |key: &str| table.get(key).unwrap().as_f64().unwrap() as f32;
+            assert_eq!(number("embedding_scale"), model.embedding_scale);
+            assert_eq!(number("score_cap"), model.score_cap.unwrap_or(0.0));
+            assert_eq!(number("logit_cap"), model.logit_cap.unwrap_or(0.0));
+            assert_eq!(number("activation"), (model.activation == cpu_dense::Activation::Gelu) as u32 as f32);
+            assert!((number("score_scale")-l.shape.score_scale).abs() < 1e-7);
+        }
+    }
+}
+
+fn run(emit: bool) {
+    cases(|arch, path, bytes, _| {
+        let set = GgufShardSet::open(path).unwrap();
+        let (cpu, _) = cpu_load::read(&set, Some(256)).unwrap();
+        if arch == "mistral" { assert_eq!(cpu.layers[0].shape.window, Some(3)); }
+        check_packed(bytes, &cpu);
+        if arch == "phi3" {
+            let (short, _) = cpu_load::read(&set, Some(128)).unwrap();
+            check_packed(bytes, &short);
+        }
+        for prompt in prompts(arch) {
+            let logits = reference(&cpu, &prompt, 1);
+            assert!(compare(arch, &logits, &reference(&cpu, &prompt, prompt.len()), 0.0001));
+            if emit {
+                for value in logits { std::io::stdout().write_all(&value.to_le_bytes()).unwrap(); }
+            }
+        }
+    });
+}
+
+#[test]
+fn host_forward() { run(false); }
+
+fn main() { run(true); }

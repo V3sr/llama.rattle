@@ -4,13 +4,61 @@ pub mod Code
 pub from Code use body as in_vnni
 pub mod SixCode
 pub from SixCode use body as six_in_vnni
+pub mod Q4kCode
+pub from Q4kCode use body as q4k_in_vnni
 
 -- These say what `meet` and `meet_six` do. Here the same is said of factors that each row has once.
 pub from Rattle.meet.specs use IsMet, IsSixMet, at, cell, half, pair, part, quad, two
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from RattleIntegers.Integer use modulo, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use cond
 from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- Specification of `q4k_vnni`: nibbles, quads, per-group scaled sums, and folded 16-lane output.
+abbrev pub nib : List ℕ → (g h j : ℕ) → ℕ
+nib w g h j = cond (eqb h 0) (at w (32 * g + j) % 16) (at w (32 * g + j) / 16 % 16)
+
+abbrev pub q4k_quad : List ℕ → List ℕ → (g h r : ℕ) → ℕ
+q4k_quad w x g h r =
+    at x (64 * g + 32 * h + 4 * r + 0) * nib w g h (4 * r + 0)
+    + at x (64 * g + 32 * h + 4 * r + 1) * nib w g h (4 * r + 1)
+    + at x (64 * g + 32 * h + 4 * r + 2) * nib w g h (4 * r + 2)
+    + at x (64 * g + 32 * h + 4 * r + 3) * nib w g h (4 * r + 3)
+
+abbrev pub q4k_quad_sum : List ℕ → (g h r : ℕ) → ℕ
+q4k_quad_sum w g h r =
+    nib w g h (4 * r + 0) + nib w g h (4 * r + 1)
+    + nib w g h (4 * r + 2) + nib w g h (4 * r + 3)
+
+abbrev pub q4k_group_dot : List ℕ → List ℕ → List ℕ → (g h r : ℕ) → ℕ
+q4k_group_dot w x s g h r = q4k_quad w x g h r * at s (2 * g + h) % 2 ^ 32
+
+abbrev pub q4k_group_wsum : List ℕ → List ℕ → (g h r : ℕ) → ℕ
+q4k_group_wsum w s g h r = q4k_quad_sum w g h r * at s (2 * g + h) % 2 ^ 32
+
+abbrev pub q4k_half_dot : List ℕ → List ℕ → List ℕ → (h r : ℕ) → ℕ
+q4k_half_dot w x s h r =
+    (((q4k_group_dot w x s 0 h r + q4k_group_dot w x s 1 h r) % 2 ^ 32
+      + q4k_group_dot w x s 2 h r) % 2 ^ 32
+     + q4k_group_dot w x s 3 h r) % 2 ^ 32
+
+abbrev pub q4k_half_wsum : List ℕ → List ℕ → (h r : ℕ) → ℕ
+q4k_half_wsum w s h r =
+    (((q4k_group_wsum w s 0 h r + q4k_group_wsum w s 1 h r) % 2 ^ 32
+      + q4k_group_wsum w s 2 h r) % 2 ^ 32
+     + q4k_group_wsum w s 3 h r) % 2 ^ 32
+
+abbrev pub q4k_out : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+q4k_out w x s i =
+    cond (ltb i 8)
+      ((q4k_half_dot w x s 0 i + q4k_half_dot w x s 1 i) % 2 ^ 32)
+      ((q4k_half_wsum w s 0 (i - 8) + q4k_half_wsum w s 1 (i - 8)) % 2 ^ 32)
+
+abbrev pub IsQ4k : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsQ4k w x s after = (i : ℕ) → i < 16 → at after i ≡ q4k_out w x s i
 
 abbrev pub doubled : (ℤ → ℕ) → List ℤ → List ℕ
 doubled _ [] = []

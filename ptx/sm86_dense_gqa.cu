@@ -9,22 +9,30 @@ struct TreeStep {
 };
 static_assert(sizeof(TreeStep) == 656, "TreeStep ABI");
 
-// Each CTA owns one cache table. A lane copies the same columns for every
+struct CacheLayer {
+    uint4 *k, *v;
+    int kv, window;
+};
+static_assert(sizeof(CacheLayer) == 24, "CacheLayer ABI");
+
+// Each CTA owns one layer. A lane copies the same columns for every
 // row, in increasing path order. Earlier destinations never overlap a
 // later source, even across a ring wrap (64 spare slots).
-__device__ __forceinline__ void compact_tree(const int* step, half* k, half* v, int kv, int window)
+extern "C" __global__ void compact_tree_all(const TreeStep* tree, const CacheLayer* layers)
 {
-    const TreeStep* tree = reinterpret_cast<const TreeStep*>(step);
     const unsigned char* path = reinterpret_cast<const unsigned char*>(tree + 1);
-    uint4* table = reinterpret_cast<uint4*>(blockIdx.x ? v : k);
-    const int vectors = kv * 16;
+    if (tree->live <= 1 || path[tree->live-1] == tree->live-1) return;
+    const CacheLayer layer = layers[blockIdx.x];
+    const int vectors = layer.kv * 16, window = layer.window;
     for (int col = threadIdx.x; col < vectors; col += blockDim.x) {
         for (int i = 1; i < tree->live; ++i) {
             const int src = path[i];
             if (src == i) continue;
             const int from = window ? (tree->ring+src)%(window+64) : tree->pos+src;
             const int to = window ? (tree->ring+i)%(window+64) : tree->pos+i;
-            table[size_t(to)*vectors+col] = table[size_t(from)*vectors+col];
+            const size_t dst = size_t(to)*vectors+col, source = size_t(from)*vectors+col;
+            layer.k[dst] = layer.k[source];
+            layer.v[dst] = layer.v[source];
         }
     }
 }
@@ -37,7 +45,6 @@ extern "C" __global__ void qk_norm_rope_kv_store(
     half* q, half* k, half* v, int heads, int kv, int mode, int window,
     float eps, double theta, int hybrid, const int* valid, float2* rotation)
 {
-    if (mode == 8) { compact_tree(step, k, v, kv, window); return; }
     int b = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
     if (valid && r >= *valid) return;
     const bool tree = mode >= 4;
@@ -683,7 +690,9 @@ __device__ __forceinline__ void muse_split(
             float m_tile0 = -FLT_MAX;
             float m_tile1 = -FLT_MAX;
 
-            if (tile_all_valid) {
+            // Use one masking path for packed KV to avoid CUDA 12.4 spills
+            // at 512 threads per block on sm_90 and sm_120.
+            if (!Packed && tile_all_valid) {
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     S[nt][0] *= KQ_SCALE_LOG2;
@@ -1048,4 +1057,187 @@ extern "C" __global__ void kv_flashdecode(
     if (gated && !lane) { out[128] = peak; out[129] = mass; }
     #pragma unroll
     for (int i=0; i<4; ++i) out[lane+32*i] = gated ? a[i] : a[i]/mass;
+}
+
+// Extended dense targets use absolute positions and reserve a full 128-row
+// prompt tile beyond each window. No tentative write can evict a live key.
+// One warp per head. GGUF neighbour pairs were split into halves at pack time.
+extern "C" __global__ void dense_store(
+    const float* x, const float* qw, const float* kw, const int* step,
+    half* q, half* k, half* v, int heads, int kv, int dim, int window,
+    float eps, const float* freq, const float* qb, const float* kb, const float* vb)
+{
+    const int b = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
+    if (r >= step[3]) return;
+    const int pos = step[1]+r, slot = window ? pos % (window+128) : pos;
+    const bool query = b < heads, value = b >= heads+kv;
+    const int head = query ? b : b-heads-(value ? kv : 0);
+    const float* bias = query ? qb : (value ? vb : kb);
+    const float* src = x + (r*(heads+2*kv)+b)*dim;
+    half* dst = query ? q+(r*heads+head)*dim : (value ? v : k)+(size_t(slot)*kv+head)*dim;
+    const float* norm = value ? nullptr : (query ? qw : kw);
+    float scale = 1.f;
+    if (norm) {
+        float sum = 0;
+        for (int j=lane; j<dim; j+=32) {
+            float z = src[j]+(bias ? bias[head*dim+j] : 0.f);
+            sum += z*z;
+        }
+        for (int d=16; d; d/=2) sum += __shfl_xor_sync(0xffffffff, sum, d);
+        scale = rsqrtf(sum/dim+eps);
+    }
+    for (int j=lane; j<dim/2; j+=32) {
+        int t = j+dim/2;
+        float a = src[j]+(bias ? bias[head*dim+j] : 0.f);
+        float b1 = src[t]+(bias ? bias[head*dim+t] : 0.f);
+        if (value) { dst[j]=a; dst[t]=b1; continue; }
+        if (norm) { a *= scale*norm[j]; b1 *= scale*norm[t]; }
+        // Reduce the double-precision product before fast trig. Rounding
+        // pos*freq to float first loses phase at long context lengths.
+        const double angle = double(pos)*double(freq[j]);
+        const double turns = nearbyint(angle*0.15915494309189533577);
+        const float reduced = float(fma(-6.28318530717958647693, turns, angle));
+        float sn, cs;
+        sincosf(reduced, &sn, &cs);
+        sn *= freq[dim/2];
+        cs *= freq[dim/2];
+        dst[j] = a*cs-b1*sn;
+        dst[t] = b1*cs+a*sn;
+    }
+}
+
+template<int D>
+__device__ __forceinline__ void dense_online(
+    const half* q, const half* k, const half* v, const int* step, int heads,
+    int kv, int window, float scale, float cap, float temperature, float* out)
+{
+    const int r=blockIdx.y, h=blockIdx.x, lane=threadIdx.x;
+    if (r >= step[3]) return;
+    const int pos = step[1]+r;
+    const int start = window ? max(0,pos+1-window) : 0;
+    const int offset = (r*heads+h)*D+lane;
+    float acc[D/32] = {}, query[D/32];
+    #pragma unroll
+    for (int i=0; i<D/32; ++i) query[i] = __half2float(q[offset+32*i]);
+    float peak = -INFINITY, sum = 0;
+    for (int t=start; t<=pos; ++t) {
+        const int slot = window ? t%(window+128) : t;
+        const size_t base = (size_t(slot)*kv+h/(heads/kv))*D+lane;
+        float dot = 0;
+        #pragma unroll
+        for (int i=0; i<D/32; ++i) dot += query[i]*__half2float(k[base+32*i]);
+        for (int d=16; d; d/=2) dot += __shfl_xor_sync(0xffffffff, dot, d);
+        float score = dot*scale*temperature;
+        if (cap > 0) score = cap*tanhf(score/cap);
+        float next = fmaxf(peak, score), a = __expf(peak-next), p = __expf(score-next);
+        sum = a*sum+p;
+        #pragma unroll
+        for (int i=0; i<D/32; ++i) acc[i] = a*acc[i]+p*__half2float(v[base+32*i]);
+        peak = next;
+    }
+    #pragma unroll
+    for (int i=0; i<D/32; ++i) out[offset+32*i] = acc[i]/sum;
+}
+
+extern "C" __global__ void dense_attention(
+    const half* q, const half* k, const half* v, const int* step, int heads,
+    int kv, int dim, int window, float scale, float cap,
+    float temp_scale, int orig_ctx, float* out)
+{
+    float temperature = 1.f;
+    if (temp_scale > 0.f && orig_ctx > 0) {
+        const int pos = step[1] + int(blockIdx.y);
+        temperature += temp_scale * floorf(logf(1.f + float(pos) / float(orig_ctx)));
+    }
+    if (dim == 64) dense_online<64>(q,k,v,step,heads,kv,window,scale,cap,temperature,out);
+    else if (dim == 96) dense_online<96>(q,k,v,step,heads,kv,window,scale,cap,temperature,out);
+    else if (dim == 128) dense_online<128>(q,k,v,step,heads,kv,window,scale,cap,temperature,out);
+    else dense_online<256>(q,k,v,step,heads,kv,window,scale,cap,temperature,out);
+}
+
+// The output lives in the idle attention/activation workspace.
+extern "C" __global__ void dense_activation(const float* gu, float* out, int ff, int kind)
+{
+    int row = blockIdx.y, j = blockIdx.x*256+threadIdx.x;
+    int i = row*(kind < 2 ? 2*ff : ff)+j;
+    float g = gu[i];
+    float exponent = kind & 1 ? -1.5957691216f*g*(1.f+0.044715f*g*g) : -g;
+    out[row*ff+j] = g/(1.f+expf(exponent))*(kind < 2 ? gu[i+ff] : 1.f);
+}
+
+extern "C" __global__ void dense_scale(float* data, float factor)
+{
+    data[blockIdx.x*256+threadIdx.x] *= factor;
+}
+
+// Post-normalized layers amplify rounding of small branch outputs. Preserve
+// FP32 activations here, reading the same W4 tiles as the IMMA path. Each
+// warp owns eight output rows, four lanes per row, two uint4s per lane.
+// The head can select only the last live prompt row, and supplies matching
+// vocabulary indices for the shared lm_head_reduce kernel.
+extern "C" __global__ void dense_product(
+    const float* x, const unsigned* w, const half2* so, float* y, int n, int k,
+    const int* last, int* ids)
+{
+    const int tile = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x%32;
+    if (tile*8 >= n) return;
+    const int j = tile*8+lane/4, r = blockIdx.y;
+    const int input = last ? last[3]-1 : r;
+    x += input*k;
+    float sum = 0.f;
+    for (int g=0; g<k/256; ++g) {
+        const size_t t = size_t(tile)*(k/256)+g;
+        float2 a = __half22float2(so[t*8+lane/4]);
+        #pragma unroll
+        for (int i=0; i<8; ++i) {
+            unsigned word = w[t*256+(i/4*32+lane)*4+i%4];
+            const float* group = x+g*256+i*32+(lane%4)*4;
+            #pragma unroll
+            for (int b=0; b<4; ++b) {
+                float lo = float((word>>(8*b))&15);
+                float hi = float((word>>(8*b+4))&15);
+                sum = fmaf(group[b], (lo+a.y)*a.x, sum);
+                sum = fmaf(group[b+16], (hi+a.y)*a.x, sum);
+            }
+        }
+    }
+    sum += __shfl_xor_sync(0xffffffff, sum, 2);
+    sum += __shfl_xor_sync(0xffffffff, sum, 1);
+    if (lane%4 == 0 && j < n) {
+        y[r*n+j] = sum;
+        if (ids) ids[r*n+j] = j;
+    }
+}
+
+__device__ __forceinline__ float dense_rms(const float* row, int h, float eps, float* partial)
+{
+    int tid = threadIdx.x;
+    float sum = 0.f;
+    for (int j=tid; j<h; j+=256) sum = fmaf(row[j], row[j], sum);
+    for (int d=16; d; d/=2) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    if (tid%32 == 0) partial[tid/32] = sum;
+    __syncthreads();
+    sum = tid%32 < 8 ? partial[tid%32] : 0.f;
+    for (int d=4; d; d/=2) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    __syncthreads();
+    return rsqrtf(__shfl_sync(0xffffffff, sum, 0)/h+eps);
+}
+
+extern "C" __global__ void dense_residual(
+    float* res, const float* branch, const float* post, const float* next,
+    int h, float eps, float* out)
+{
+    __shared__ float partial[8];
+    const int offset = blockIdx.x*h;
+    res += offset;
+    if (branch) {
+        branch += offset;
+        float scale = dense_rms(branch, h, eps, partial);
+        for (int j=threadIdx.x; j<h; j+=256)
+            res[j] = fmaf(branch[j]*scale, post[j], res[j]);
+        __syncthreads();
+    }
+    float scale = dense_rms(res, h, eps, partial);
+    for (int j=threadIdx.x; j<h; j+=256)
+        out[offset+j] = res[j]*scale*next[j];
 }

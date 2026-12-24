@@ -614,6 +614,30 @@ fn runs_llama_and_mistral_whose_pairs_are_neighbours() {
 }
 
 #[test]
+fn runs_mistral_sliding_window_past_window() {
+    let mut file = File::usual("mistral3");
+    file.key("attention.sliding_window", Key::Number(3));
+    let swa_rules = Rules { is_neighbours: true, windows: [3, 3], ..rules(1e4) };
+    check("mistral-swa", &file, &swa_rules, 128, false);
+
+    // Past the window (40+ tokens > 3), full-attention logits must differ from SWA logits.
+    let full_rules = Rules { is_neighbours: true, ..rules(1e4) };
+    let t = tokens();
+    assert!(error_of(&expect(&file, &swa_rules, &t).iter().map(|&x| x as f32).collect::<Vec<_>>(), &expect(&file, &full_rules, &t)) > 1e-2);
+
+    // Mistral-7B-v0.1 style GGUF (`general.architecture = "llama"` + Mistral name).
+    let mut v01 = File::usual("llama");
+    v01.keys.push((String::from("general.name"), Key::Text("Mistral 7B v0.1")));
+    v01.key("attention.sliding_window", Key::Number(3));
+    check("mistral-v01-swa", &v01, &swa_rules, 128, false);
+
+    // Per-layer periodic pattern (window on layer 0, global on layer 1).
+    file.key("attention.sliding_window_pattern", Key::Number(2));
+    let mixed = Rules { is_neighbours: true, windows: [3, usize::MAX], ..rules(1e4) };
+    check("mistral-swa-pattern", &file, &mixed, 128, false);
+}
+
+#[test]
 fn runs_llama_with_the_files_own_factors() {
     let factors = [1.0f32, 1.0, 1.5, 2.0, 4.0, 8.0, 8.0, 8.0];
     let mut file = File::usual("llama");
@@ -854,26 +878,24 @@ fn runs_models_of_every_quant() {
     let tokens = tokens();
     let folder = Folder::new("quants");
     for kind in KINDS {
-        let gen_rounding = match kind {
-            QuantKind::F32 | QuantKind::F16 | QuantKind::BF16 | QuantKind::Q6_K => Rounding::None,
-            QuantKind::Q8_0 | QuantKind::Q4_0 => Rounding::Input(32),
-            QuantKind::Q4_K => Rounding::Input(256),
-            _ => Rounding::InputAndWeights,
-        };
         let turns = frequencies(1e4, head);
-        let fast_rules = Rules { hidden, head, frequencies: [turns.clone(), turns.clone()], rounding: Rounding::None, ..rules(1e4) };
-        let gen_rules = Rules { hidden, head, frequencies: [turns.clone(), turns], rounding: gen_rounding, ..rules(1e4) };
+        let exact_rules = Rules { hidden, head, frequencies: [turns.clone(), turns], rounding: Rounding::None, ..rules(1e4) };
         let mut fast_errors = Vec::new();
         let mut gen_errors = Vec::new();
         for seed in 11..16 {
             let file = file_of(kind, hidden, head, seed);
-            let exp_fast = expect(&file, &fast_rules, &tokens[..40]);
-            let exp_gen = expect(&file, &gen_rules, &tokens[..40]);
+            let expected = expect(&file, &exact_rules, &tokens[..40]);
             let set = file.open(&folder);
             let fast = load(&set, Some(128), 2).unwrap();
             let general = Loaded::General(read(&set, Some(128)).unwrap().0);
-            fast_errors.push(error_of(&run(fast, &tokens, 2)[0], &exp_fast));
-            gen_errors.push(error_of(&run(general, &tokens, 2)[0], &exp_gen));
+            let fast_out = run(fast, &tokens, 2)[0].clone();
+            let gen_out = run(general, &tokens, 2)[0].clone();
+            fast_errors.push(error_of(&fast_out, &expected));
+            gen_errors.push(error_of(&gen_out, &expected));
+            // General and fast share the same `cpu_simd::wide` kernels, so they must agree closely.
+            let fast_f64: Vec<f64> = fast_out.iter().map(|&x| x as f64).collect();
+            let diff = error_of(&gen_out, &fast_f64);
+            assert!(diff <= 1e-3, "{kind:?} seed {seed} general vs fast: {diff}");
         }
         fast_errors.sort_by(f64::total_cmp);
         gen_errors.sort_by(f64::total_cmp);
@@ -882,7 +904,7 @@ fn runs_models_of_every_quant() {
             _ => (0.05, 0.30),
         };
         assert!(fast_errors[2] <= f_med && fast_errors[4] <= f_max, "{kind:?} fast: {fast_errors:?}");
-        assert!(gen_errors[2] <= 1e-4 && gen_errors[4] <= 0.02, "{kind:?} general: {gen_errors:?}");
+        assert!(gen_errors[2] <= f_med && gen_errors[4] <= f_max, "{kind:?} general: {gen_errors:?}");
     }
 }
 
@@ -992,6 +1014,9 @@ fn reads_the_draft_switches() {
         let words: Vec<String> = line.split(' ').map(|it| String::from(it)).collect();
         drafting(&Options::parse(&words, &commands::NAMED, &[&commands::FLAGS[..], &DRAFTING[..]].concat()).unwrap())
     };
+    assert!(drafting("--spec-type ngram-cache") == Ok(Some(true)));
+    assert!(drafting("--spec-type none") == Ok(Some(false)));
+    assert!(drafting("--spec-type dflash").is_err() && drafting("--spec-type ngram --no-spec").is_err());
     assert!(drafting("-n 3") == Ok(None) && drafting("--spec -n 3") == Ok(Some(true)));
     assert!(drafting("-n 3 --no-spec") == Ok(Some(false)) && drafting("--spec --no-spec").is_err());
 }

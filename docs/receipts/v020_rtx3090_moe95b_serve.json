@@ -1,0 +1,54 @@
+{
+  "startup_s": 94.27,
+  "endpoints": {
+    "health": {
+      "status": 200,
+      "body": "{\"status\":\"ok\"}"
+    },
+    "models": {
+      "status": 200,
+      "body": "{\"object\":\"list\",\"data\":[{\"id\":\"NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-MXFP4.gguf\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}]}"
+    },
+    "metrics_ok": true,
+    "webui_ok": true
+  },
+  "openai_pair": {
+    "run1": {
+      "status": 200,
+      "wall_s": 50.58,
+      "content": "42",
+      "reasoning_preview": "I need respond just number 42. Should comply. No need analysis more.",
+      "usage": {
+        "prompt_tokens": 29,
+        "completion_tokens": 20,
+        "total_tokens": 49
+      }
+    },
+    "run2": {
+      "status": 200,
+      "wall_s": 1.01,
+      "content": "42",
+      "reasoning_preview": "I need respond just number 42. Should comply. No need analysis more.",
+      "usage": {
+        "prompt_tokens": 29,
+        "completion_tokens": 20,
+        "total_tokens": 49
+      }
+    },
+    "reset_exact": true
+  },
+  "openai_sse": {
+    "status": 200,
+    "wall_s": 0.89,
+    "bytes": 4901,
+    "has_done": true
+  },
+  "anthropic_sse": {
+    "status": 200,
+    "wall_s": 0.9,
+    "bytes": 768,
+    "ok": true,
+    "tail": "\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":20}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+  },
+  "metrics_after": "# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total 116\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total 80\n# TYPE llamacpp:prompt_seconds_total counter\nllamacpp:prompt_seconds_total 39.632529446\n# TYPE llamacpp:tokens_predicted_seconds_total counter\nllamacpp:tokens_predicted_seconds_total 17.563403157\n# TYPE llamacpp:prompt_tokens_seconds gauge\nllamacpp:prompt_tokens_seconds 2.9268886347022587\n# TYPE llamacpp:predicted_tokens_seconds gauge\nllamacpp:predicted_tokens_seconds 4.327179608680209\n# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing 0\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred 0\n"
+}

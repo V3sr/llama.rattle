@@ -461,20 +461,32 @@ fn mixed_model(arch: &str, numbers: &[u32]) -> Writer {
     for name in ["attn_norm", "ffn_norm"] {
         out.tensor(&format!("blk.0.{name}.weight"), &[WIDTH], 0, &ones(WIDTH));
     }
-    if arch != "llama" {
+    if matches!(arch, "qwen3" | "gemma3" | "dflash") {
         for name in ["attn_q_norm", "attn_k_norm"] {
             out.tensor(&format!("blk.0.{name}.weight"), &[128], 0, &ones(128));
         }
     }
-    for (name, rows) in [
-        ("attn_q", 512),
-        ("attn_k", 256),
-        ("attn_v", 256),
-        ("attn_output", 512),
-        ("ffn_gate", 256),
-        ("ffn_up", 256),
-    ] {
-        matrix(&mut out, &format!("blk.0.{name}.weight"), rows);
+    if matches!(arch, "phi3" | "unregistered") {
+        matrix(&mut out, "blk.0.attn_qkv.weight", 1024);
+        matrix(&mut out, "blk.0.attn_output.weight", 512);
+        matrix(&mut out, "blk.0.ffn_up.weight", 512);
+    } else {
+        for (name, rows) in [
+            ("attn_q", 512),
+            ("attn_k", 256),
+            ("attn_v", 256),
+            ("attn_output", 512),
+            ("ffn_gate", 256),
+            ("ffn_up", 256),
+        ] {
+            if arch == "plain" && name == "ffn_gate" { continue; }
+            matrix(&mut out, &format!("blk.0.{name}.weight"), rows);
+        }
+    }
+    if matches!(arch, "gemma2" | "gemma3") {
+        for name in ["post_attention_norm", "post_ffw_norm"] {
+            out.tensor(&format!("blk.0.{name}.weight"), &[WIDTH], 0, &ones(WIDTH));
+        }
     }
     out.tensor("blk.0.ffn_down.weight", &[256, WIDTH], 12, &fixture(Kind::Q4K, 256, false));
     out
@@ -502,6 +514,104 @@ fn blob<'a>(container: &'a [u8], name: &str) -> &'a [u8] {
     let entry = table.get("tensors").and_then(|it| it.get(name)).unwrap();
     let member = |name: &str| entry.get(name).and_then(|it| it.as_usize()).unwrap();
     &container[member("offset")..][..member("nbytes")]
+}
+
+// Contract: all seven dense GGUF families must survive actual packing and
+// host binding, with the same Q/K order and effective norms as cpu_load.
+#[test]
+fn dense_families() {
+    let folder = temporary("families");
+    for arch in ["qwen2", "mistral", "phi3", "gemma2", "gemma3", "llama", "qwen3"] {
+        let mut model = small_model(arch);
+        if matches!(arch, "mistral" | "gemma3") {
+            model.number(&format!("{arch}.attention.sliding_window"), 3);
+        }
+        if arch == "qwen2" {
+            for (part, n) in [("q", 512), ("k", 256), ("v", 256)] {
+                model.tensor(&format!("blk.0.attn_{part}.bias"), &[n], 0, &0.25f32.to_le_bytes().repeat(n));
+            }
+            model.tensor("output.weight", &[WIDTH, 12], 0, &0.5f32.to_le_bytes().repeat(WIDTH*12));
+        }
+        let bytes = repack(&folder, &model.finish()).unwrap();
+        let draft = placeholder_draft(&bytes).unwrap();
+        assert!(!draft.is_empty());
+        assert!(blob(&bytes, "norm") == 1f32.to_le_bytes().repeat(WIDTH));
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn phi3_ignores_a_window_that_covers_the_context() {
+    let folder = temporary("phi3_window");
+    let plain = repack(&folder, &small_model("phi3").finish()).unwrap();
+    let mut model = small_model("phi3");
+    // Phi-3.5 stores 262144 here. The registry already ignores the key, and a
+    // window at least as wide as this fixture's 64-token context is full attention.
+    model.number("phi3.attention.sliding_window", 262144);
+    let packed = repack(&folder, &model.finish()).unwrap();
+    let windows = |container: &[u8]| {
+        let header = parse_w4a8_header(container, container.len() as u64).unwrap();
+        let table = cli_core::json::parse(&container[16..header.data_offset as usize]).unwrap();
+        table.get("dense_windows").and_then(|it| it.as_list()).map(|rows| {
+            rows.iter().map(|it| it.as_usize().unwrap()).collect::<Vec<_>>()
+        })
+    };
+    assert!(windows(&plain) == windows(&packed));
+    if let Some(rows) = windows(&packed) {
+        assert!(rows.iter().all(|&window| window == 0));
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn dense_dispatch_uses_features() {
+    let folder = temporary("features");
+    // Unregistered architecture without explicit rope.type must fail closed.
+    let no_rope = small_model("unregistered").finish();
+    assert!(repack(&folder, &no_rope).unwrap_err().contains("rotary layout"));
+    let mut model = small_model("unregistered");
+    let mut form = Vec::new();
+    put_text(&mut form, "offset");
+    model.value("unregistered.norm_weight_form", 8, &form);
+    let mut neox = Vec::new();
+    put_text(&mut neox, "neox");
+    model.value("unregistered.rope.type", 8, &neox);
+    model.number("unregistered.attention.sliding_window", 7);
+    let bias: Vec<u8> = (0..1024).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    model.tensor("blk.0.attn_qkv.bias", &[1024], 0, &bias);
+    let packed = repack(&folder, &model.finish()).unwrap();
+    assert!(blob(&packed, "layers.0.k_bias") == &bias[2048..3072]);
+    assert!(blob(&packed, "layers.0.v_bias") == &bias[3072..]);
+    assert!(blob(&packed, "norm") == 2f32.to_le_bytes().repeat(WIDTH));
+    let mut plain = small_model("plain");
+    let mut gelu = Vec::new();
+    put_text(&mut gelu, "gelu");
+    plain.value("plain.activation_function", 8, &gelu);
+    plain.value("plain.rope.type", 8, &neox);
+    let packed = repack(&folder, &plain.finish()).unwrap();
+    assert_eq!(blob(&packed, "layers.0.mlp_gu.packed").len(), 256*WIDTH/2);
+    let mut llama = small_model("llama");
+    llama.tensor("blk.0.attn_q.bias", &[512], 0, &bias[..2048]);
+    llama.tensor("rope_freqs.weight", &[64], 0, &2f32.to_le_bytes().repeat(64));
+    let reordered = repack(&folder, &llama.finish()).unwrap();
+    assert!(blob(&reordered, "layers.0.q_bias")[4..8] == 2f32.to_le_bytes());
+    assert!(blob(&reordered, "layers.0.frequencies")[..4] == 0.5f32.to_le_bytes());
+
+    // Llama 3 scaling without an explicit factor tensor scales the low
+    // frequencies only. The highest frequency remains unchanged.
+    let mut scaled = small_model("llama");
+    let mut kind = Vec::new();
+    put_text(&mut kind, "llama3");
+    scaled.value("llama.rope.scaling.type", 8, &kind);
+    scaled.value("llama.rope.scaling.factor", 6, &8f32.to_le_bytes());
+    scaled.number("llama.rope.scaling.original_context_length", 8192);
+    let packed = repack(&folder, &scaled.finish()).unwrap();
+    let frequencies = blob(&packed, "layers.0.frequencies");
+    assert!(frequencies[..4] == 1f32.to_le_bytes());
+    let mut last = [0u8; 4];
+    last.copy_from_slice(&frequencies[63*4..64*4]);
+    assert!((f32::from_le_bytes(last) - 1e6f32.powf(-63.0/64.0)/8.0).abs() < 1e-11);
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]
@@ -788,14 +898,24 @@ fn finds_an_unchanged_file_by_its_index() {
 fn refuses_what_the_engine_lacks() {
     let folder = temporary("refusals");
     let mut model = small_model("qwen3");
-    model.tensor("blk.0.attn_q.bias", &[512], 0, &[0; 2048]);
+    model.tensor("blk.0.attn_q.bias", &[511], 0, &[0; 2044]);
     assert!(repack(&folder, &model.finish()).unwrap_err().contains("blk.0.attn_q.bias"));
 
     let mut model = small_model("llama");
-    model.number("llama.attention.sliding_window", 4096);
+    model.number("llama.attention.sliding_window", 1048577);
     assert!(repack(&folder, &model.finish()).unwrap_err().contains("sliding window"));
-    assert!(repack(&folder, &small_model("gemma").finish()).unwrap_err().contains("gemma"));
+    let mut model = small_model("unregistered");
+    model.number("unregistered.expert_count", 8);
+    assert!(repack(&folder, &model.finish()).unwrap_err().contains("MoE"));
 
+    let mut model = small_model("unregistered");
+    let mut act = Vec::new();
+    put_text(&mut act, "relu2");
+    model.value("unregistered.activation_function", 8, &act);
+    assert!(repack(&folder, &model.finish()).unwrap_err().contains("relu2"));
+    let mut model = small_model("phi3");
+    model.number("phi3.rope.dimension_count", 64);
+    assert!(repack(&folder, &model.finish()).unwrap_err().contains("rotary"));
     let mut model = small_model("qwen3");
     model.tensor("output.weight", &[WIDTH, 12], 0, &f32::INFINITY.to_le_bytes().repeat(WIDTH * 12));
     assert!(repack(&folder, &model.finish()).unwrap_err().contains("output.weight"));

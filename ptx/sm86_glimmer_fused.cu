@@ -182,6 +182,46 @@ __device__ __forceinline__ float post_sum(float v, float * smem8) {
 }
 
 
+// Issue independent weight and residual reads before the first reduction.
+// The full Muse width needs no per-group predicates. Keep both RMS sums
+// in ascending group order for every thread, including smaller widths.
+template<int Groups, bool Full>
+__device__ __forceinline__ float post_res_update(
+    const float *sub_row, const float *post_norm_w, float *res_row,
+    int H, float post_eps, float *tap, int stride, float *saved, float *smem_f)
+{
+    const int m = blockIdx.x, tid = threadIdx.x, n_groups = H >> 8;
+    float reg[Groups], weight[Groups], prior[Groups];
+
+    float sq1 = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        if (Full || g < n_groups) {
+            const float v = __ldg(sub_row + (g << 8) + tid);
+            reg[g] = v;
+            weight[g] = __ldg(post_norm_w + (g << 8) + tid);
+            prior[g] = res_row[(g << 8) + tid];
+            sq1 += v * v;
+        }
+    }
+    const float rrms_post =
+        rsqrtf(post_sum(sq1, smem_f) / static_cast<float>(H) + post_eps);
+
+    float sq2 = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        if (Full || g < n_groups) {
+            const int j = (g << 8) + tid;
+            const float nr = fmaf(reg[g] * rrms_post, weight[g], prior[g]);
+            saved[j] = nr;
+            res_row[j] = nr;
+            if (tap) tap[m*stride+j] = nr;
+            sq2       += nr * nr;
+        }
+    }
+    return sq2;
+}
+
 // Fuse the normalized residual, optional feature tap and next projection input.
 extern "C" __global__ void post_res_quant(
     const float* sublayer_out_f32,
@@ -199,8 +239,9 @@ extern "C" __global__ void post_res_quant(
     const int m        = blockIdx.x;
     const int tid      = threadIdx.x;
     const int n_groups = H >> 8;
-    // Reuse the updated row after the block-wide RMS reduction.
-    __shared__ float saved[6656];
+    // Keep the strided RMS accumulation order. The second post_sum
+    // synchronizes the shared handoff to contiguous quantization lanes.
+    __shared__ __align__(16) float saved[MAX_H_GROUPS * 256];
 
     const float * sub_row = sublayer_out_f32 + static_cast<size_t>(m) * H;
     float *       res_row = residual_io + static_cast<size_t>(m) * H;
@@ -209,33 +250,9 @@ extern "C" __global__ void post_res_quant(
 
     __shared__ float smem_f[8];
     if (n_groups <= MAX_H_GROUPS) {
-        float reg[MAX_H_GROUPS];
-
-        float sq1 = 0.0f;
-        #pragma unroll
-        for (int g = 0; g < MAX_H_GROUPS; ++g) {
-            if (g < n_groups) {
-                const float v = sub_row[(g << 8) + tid];
-                reg[g] = v;
-                sq1 += v * v;
-            }
-        }
-        const float rrms_post =
-            rsqrtf(post_sum(sq1, smem_f) / static_cast<float>(H) + post_eps);
-
-        float sq2 = 0.0f;
-        #pragma unroll
-        for (int g = 0; g < MAX_H_GROUPS; ++g) {
-            if (g < n_groups) {
-                const int j = (g << 8) + tid;
-                const float wp = post_norm_w[j];
-                const float nr = fmaf(reg[g] * rrms_post, wp, res_row[j]);
-                res_row[j] = nr;
-                if (tap) tap[m*stride+j] = nr;
-                saved[j] = nr;
-                sq2       += nr * nr;
-            }
-        }
+        const float sq2 = n_groups == MAX_H_GROUPS
+            ? post_res_update<MAX_H_GROUPS, true>(sub_row, post_norm_w, res_row, H, post_eps, tap, stride, saved, smem_f)
+            : post_res_update<MAX_H_GROUPS, false>(sub_row, post_norm_w, res_row, H, post_eps, tap, stride, saved, smem_f);
         const float rrms_pre =
             rsqrtf(post_sum(sq2, smem_f) / static_cast<float>(H) + pre_eps);
 
@@ -249,8 +266,8 @@ extern "C" __global__ void post_res_quant(
                 float lmax = 0.0f;
                 const float4 r0 = *reinterpret_cast<const float4 *>(saved + base);
                 const float4 r1 = *reinterpret_cast<const float4 *>(saved + base + 4);
-                const float4 w0 = *reinterpret_cast<const float4 *>(next_pre_norm_w + base);
-                const float4 w1 = *reinterpret_cast<const float4 *>(next_pre_norm_w + base + 4);
+                const float4 w0 = __ldg(reinterpret_cast<const float4 *>(next_pre_norm_w + base));
+                const float4 w1 = __ldg(reinterpret_cast<const float4 *>(next_pre_norm_w + base + 4));
                 y[0] = r0.x * rrms_pre * (w0.x); lmax = fmaxf(lmax, fabsf(y[0]));
                 y[1] = r0.y * rrms_pre * (w0.y); lmax = fmaxf(lmax, fabsf(y[1]));
                 y[2] = r0.z * rrms_pre * (w0.z); lmax = fmaxf(lmax, fabsf(y[2]));

@@ -1,6 +1,6 @@
 //! Greedy generation with independent recurrent state and KV per live slot.
 use crate::{MoeCliConfig,Model,Result,run};
-use moe_gpu::scheduler::Scheduler;
+use moe_gpu::{context,scheduler::Scheduler};
 use std::time::Instant;
 
 struct Request {
@@ -36,12 +36,16 @@ fn rate(tokens: usize, ns: u64) -> f64 {
 
 pub(crate) fn generate(cfg: MoeCliConfig<'_>, prompts: &[&str], index_only: bool, host_limit: Option<usize>, warmup: bool) -> Result<()> {
     let np = cfg.np;
-    if !(1..=8).contains(&np) || !(1..=256).contains(&cfg.n) || cfg.cache_mib > 65536 {
-        return Err("expected 1..8 slots, 1..256 tokens and a cache limit in MiB".into());
+    if !(1..=8).contains(&np) || cfg.cache_mib > 65536 {
+        return Err("expected 1..8 slots and a cache limit in MiB".into());
     }
+    let limit = context::resolve(np,cfg.ctx)?;
     let cached_before = crate::mem_kib("Cached:");
     let m = Model::open(cfg.model,None,false)?;
-    if !m.mx() || m.partial { return Err("generation requires a complete MXFP4 checkpoint".into()); }
+    if !m.mx() {
+        return Err(format!("`{}` models are indexed and their expert layers run (`llama_rattle_moe --layer N --moe-cache-fit`), but there is no GPU text generation for them yet",m.geometry.arch));
+    }
+    m.trunk()?;
     let vocab = m.vocabulary()?;
     let mut requests = Vec::new();
     let mut capacity = 0;
@@ -50,24 +54,25 @@ pub(crate) fn generate(cfg: MoeCliConfig<'_>, prompts: &[&str], index_only: bool
     let count = if prompts.len() > 1 { prompts.len() } else { np };
     for j in 0..count {
         let prompt = match (cfg.prompt,cfg.tokens) {
-            (Some(text),None) => vocab.encode(prompts.get(j).copied().unwrap_or(text))?,
+            (Some(text),None) => vocab.encode(prompts.get(j).copied().unwrap_or(text),limit)?,
             (None,Some(ids)) => {
                 let mut row = Vec::new();
                 for item in ids.split(',') {
                     let id = item.trim().parse::<usize>().map_err(|_| "invalid --tokens list")?;
-                    if id >= 262144 || row.len() >= 256 { return Err("token or context out of range".into()); }
+                    if id >= m.geometry.vocab || row.len() >= limit { return Err("token or context out of range".into()); }
                     row.push(id);
                 }
                 row
             }
             _ => return Err("give one of -p TEXT or --tokens ID,ID,...".into()),
         };
-        if prompt.is_empty() || prompt.len()+cfg.n-1 > 256 {
-            return Err("need 1..256 forward positions including the prompt".into());
-        }
-        capacity = capacity.max(prompt.len()+cfg.n-1);
+        // KV is allocated for what the requests need, not for the whole limit.
+        capacity = capacity.max(context::positions(limit,prompt.len(),cfg.n)?);
         if index_only { println!("prompt_ids={prompt:?} prompt={}",quote(&vocab.decode(&prompt)?)); }
         requests.push(Request { prompt,output:Vec::new(),peaks:Vec::new() });
+    }
+    if capacity > context::EXACT {
+        eprintln!("note: past {} positions the model picks which ones to attend to. This engine attends to all, so its answers can differ from the reference",context::EXACT);
     }
     if index_only { return Ok(()); }
     let (graph,mut pipe,vram,cache) = run::prepare(m,np,capacity,true,cfg.cache_mib,host_limit)?;

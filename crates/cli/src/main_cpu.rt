@@ -284,7 +284,7 @@ fn run_model(
         let loaded = if has_lanes { Loaded::General(read(set, context)?.0) } else { load(set, context, threads)? };
         let mut engine = CpuEngine::new(loaded, threads);
         engine.drafts = drafts;
-        if options.has("--spec") && drafts && !engine.is_speculative() {
+        if (options.has("--spec") || options.has("--spec-type")) && drafts && !engine.is_speculative() {
             eprintln!("going on without drafts, since only the engine for Qwen3 and Llama files with one context has them");
         }
         Ok(engine)
@@ -382,6 +382,7 @@ fn execute(words: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let command = command.unwrap_or(commands::implied(&options));
+    let drafts = drafting(&options)?;
     let path = hub::model_path(&options)?;
     let threads = options.parsed::<usize>(&commands::THREADS, "a whole number")?.unwrap_or(1);
     if threads == 0 || threads > 1024 {
@@ -389,7 +390,6 @@ fn execute(words: &[String]) -> Result<(), String> {
     }
     options.parsed::<usize>(&commands::CONTEXT, "a whole number")?;
     let request = ngl::request(&options)?;
-    let drafts = drafting(&options)?;
     // Loading takes a while, so what is wrong with these is said before it.
     if command != "verify-gguf" {
         commands::check(command, &options, true, true)?;
@@ -412,7 +412,13 @@ fn execute(words: &[String]) -> Result<(), String> {
 
 /// What the command line says of drafts, if it does.
 fn drafting(options: &Options) -> Result<Option<bool>, String> {
-    match DRAFTING.map(|it| options.has(it)) {
+    let kind = commands::spec_type(options)?;
+    if kind == Some(commands::SpecType::DFlash) {
+        return Err(String::from("DFlash-2 requires the GPU engine and a draft model (-d or -md)"));
+    }
+    let on = options.has("--spec") || kind == Some(commands::SpecType::Ngram);
+    let off = options.has("--no-spec") || kind == Some(commands::SpecType::Disabled);
+    match [on, off] {
         [true, true] => Err(String::from("`--spec` and `--no-spec` exclude each other")),
         [false, false] => Ok(None),
         [is_on, _] => Ok(Some(is_on)),

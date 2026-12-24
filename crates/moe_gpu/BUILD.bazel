@@ -7,6 +7,8 @@ _CUDA = [
     "src/directory.rt",
     "src/run.rt",
     "src/generate.rt",
+    "src/serve.rt",
+    "src/index/tests.rt",
 ]
 
 rattle_library(
@@ -36,11 +38,22 @@ rattle_library(
     cc_deps = _DRIVER,
     deps = [
         ":moe_gpu",
+        "//crates/cli:cli_core",
         "//crates/format",
         "//crates/cuda_ptx",
         "//crates/ggml_quants",
         "@rattle//library/std",
     ],
+)
+
+# Indexing, page packing and routing. It links the driver but opens no device.
+rattle_test(
+    name = "moe_gpu_cuda_test",
+    size = "small",
+    crate = ":moe_gpu_cuda",
+    axioms = ["moe_gpu_cuda::cuda_driver::*", "cuda_ptx::driver::*"],
+    cc_deps = _DRIVER,
+    foreign_stack = 4 << 20,
 )
 
 rattle_binary(

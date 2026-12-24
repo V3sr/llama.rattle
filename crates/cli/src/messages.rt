@@ -1,0 +1,128 @@
+//! Anthropic Messages responses. A text block stays open across tokens. A tool call is
+//! available only when its arguments are complete, so it needs just one input delta.
+
+use std::io::{self, Write};
+use grammar::tool_call::ToolCall;
+use crate::json::{self, Json, count, object, text};
+
+pub struct Message<'a> {
+    pub id: &'a str,
+    pub model: &'a str,
+    pub input: usize,
+}
+
+fn tool(call: &ToolCall, input: Json) -> Json {
+    object(vec![
+        ("type", text("tool_use")), ("id", text(&call.id)), ("name", text(&call.name)), ("input", input),
+    ])
+}
+
+fn block(content: &str) -> Json {
+    object(vec![("type", text("text")), ("text", text(content))])
+}
+
+pub fn reason(stop: Option<&str>, calls: usize, done: bool) -> &'static str {
+    if stop.is_some() {
+        "stop_sequence"
+    } else if calls > 0 {
+        "tool_use"
+    } else if done {
+        "end_turn"
+    } else {
+        "max_tokens"
+    }
+}
+
+impl<'a> Message<'a> {
+    fn body(&self, blocks: Vec<Json>, reason: Json, stop: Json, output: usize) -> Json {
+        let usage = object(vec![("input_tokens", count(self.input)), ("output_tokens", count(output))]);
+        object(vec![
+            ("id", text(self.id)), ("type", text("message")), ("role", text("assistant")),
+            ("model", text(self.model)), ("content", Json::List(blocks)), ("stop_reason", reason),
+            ("stop_sequence", stop), ("usage", usage),
+        ])
+    }
+
+    pub fn reply(&self, content: &str, calls: &[ToolCall], reason: &str, stop: Option<&str>, output: usize) -> Json {
+        let mut blocks = Vec::new();
+        if !content.is_empty() || calls.is_empty() {
+            blocks.push(block(content));
+        }
+        for call in calls {
+            blocks.push(tool(call, json::parse(call.arguments_json.as_bytes()).unwrap_or(Json::Null)));
+        }
+        self.body(blocks, text(reason), stop.map_or(Json::Null, text), output)
+    }
+
+    pub fn start<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let message = self.body(Vec::new(), Json::Null, Json::Null, 0);
+        event(out, "message_start", vec![("message", message)])
+    }
+}
+
+fn event<W: Write>(out: &mut W, name: &str, fields: Vec<(&str, Json)>) -> io::Result<()> {
+    let mut data = vec![("type", text(name))];
+    data.extend(fields);
+    write!(out, "event: {name}\ndata: {}\n\n", object(data).to_text())?;
+    out.flush()
+}
+
+pub fn error<W: Write>(out: &mut W, message: &str) -> io::Result<()> {
+    let error = object(vec![("type", text("api_error")), ("message", text(message))]);
+    event(out, "error", vec![("error", error)])
+}
+
+#[derive(Default)]
+pub struct Stream {
+    index: usize,
+    open: bool,
+}
+
+impl Stream {
+    fn begin<W: Write>(&mut self, out: &mut W, block: Json) -> io::Result<()> {
+        self.open = true;
+        event(out, "content_block_start", vec![("index", count(self.index)), ("content_block", block)])
+    }
+
+    fn delta<W: Write>(&self, out: &mut W, delta: Json) -> io::Result<()> {
+        event(out, "content_block_delta", vec![("index", count(self.index)), ("delta", delta)])
+    }
+
+    fn close<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.open {
+            event(out, "content_block_stop", vec![("index", count(self.index))])?;
+            self.index += 1;
+            self.open = false;
+        }
+        Ok(())
+    }
+
+    pub fn push<W: Write>(&mut self, out: &mut W, content: &str, calls: &[ToolCall]) -> io::Result<()> {
+        if !content.is_empty() {
+            if !self.open {
+                self.begin(out, block(""))?;
+            }
+            self.delta(out, object(vec![("type", text("text_delta")), ("text", text(content))]))?;
+        }
+        for call in calls {
+            self.close(out)?;
+            self.begin(out, tool(call, object(Vec::new())))?;
+            self.delta(out, object(vec![
+                ("type", text("input_json_delta")), ("partial_json", text(&call.arguments_json)),
+            ]))?;
+            self.close(out)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish<W: Write>(&mut self, out: &mut W, reason: &str, stop: Option<&str>, output: usize) -> io::Result<()> {
+        if self.index == 0 && !self.open {
+            self.begin(out, block(""))?;
+        }
+        self.close(out)?;
+        let delta = object(vec![("stop_reason", text(reason)), ("stop_sequence", stop.map_or(Json::Null, text))]);
+        let usage = object(vec![("output_tokens", count(output))]);
+        event(out, "message_delta", vec![("delta", delta), ("usage", usage)])?;
+        event(out, "message_stop", Vec::new())
+    }
+}

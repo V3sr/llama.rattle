@@ -454,6 +454,46 @@ mod endpoint_json {
     }
 
     #[test]
+    fn anthropic_agent_turns_parse() {
+        let body = r#"{
+            "model":"m","max_tokens":32,
+            "system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}],
+            "tools":[{"name":"add","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+            "messages":[
+                {"role":"user","content":"one"},
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"plan","signature":"sig"},
+                    {"type":"redacted_thinking","data":"xx"},
+                    {"type":"text","text":"calling"},
+                    {"type":"tool_use","id":"a","name":"add","input":{"a":1}},
+                    {"type":"tool_use","id":"b","name":"add","input":{"a":2}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"a","content":"two"},
+                    {"type":"tool_result","tool_use_id":"b","is_error":true,
+                     "content":[{"type":"text","text":"nope"},{"type":"image","source":{}}]}
+                ]}
+            ]
+        }"#;
+        let request = ChatRequest::parse_messages(Json::parse(body).unwrap(), &SamplerParams::new(), false).unwrap();
+        assert_eq!(request.messages[0].content, "Be brief.");
+        assert_eq!(request.messages[2].content, "calling");
+        assert_eq!(request.messages[2].tool_calls.len(), 2);
+        assert_eq!(request.messages[3].content, "two");
+        assert_eq!(request.messages[4].content, "Error: nope");
+        assert!(!request.parallel_tools);
+        for choice in [r#"{"type":"any"}"#, r#"{"type":"none"}"#, r#"{"type":"tool","name":"add"}"#] {
+            let text = format!(
+                r#"{{"model":"m","max_tokens":8,"tools":[{{"name":"add","input_schema":{{"type":"object"}}}}],"tool_choice":{choice},"messages":[{{"role":"user","content":"a"}}]}}"#
+            );
+            ChatRequest::parse_messages(Json::parse(&text).unwrap(), &SamplerParams::new(), false).unwrap();
+        }
+        let counted = ChatRequest::parse_messages(Json::parse(body).unwrap(), &SamplerParams::new(), true).unwrap();
+        assert_eq!(counted.messages.len(), request.messages.len());
+    }
+
+    #[test]
     fn bad_chat_requests_are_refused() {
         let cases = [
             r#","n":2"#,

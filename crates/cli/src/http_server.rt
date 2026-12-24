@@ -1,4 +1,4 @@
-//! An HTTP/1.1 server with the parts of OpenAI's API that text generation needs, and llama-server's `/completion`,
+//! An HTTP/1.1 server for OpenAI completions, Anthropic Messages and llama-server's `/completion`,
 //! `/props`, `/slots`, `/tokenize` and `/detokenize`.
 //!
 //! Each connection is read on a thread of its own, with limits on size and time, which also turns its prompt into
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use grammar::gbnf::{Grammar, Vocabulary};
 use grammar::json::Json as WireJson;
 use grammar::json_schema::{self, SchemaGrammar};
-use grammar::think::{ThinkConfig, ThinkStream};
+use grammar::think::{MuseStream, ThinkConfig, ThinkStream};
 use grammar::tool_call::{
     Tool, ToolCall, ToolCallStream, ToolChoice, ToolDelta, ToolStyle, format_tool_result, format_tools,
 };
@@ -32,9 +32,10 @@ use repl_server::slots::SlotManager;
 use crate::budget::{context_budget, has_room};
 use crate::engine::{Engine, Timing};
 use crate::json::{self, Json, count, object, text};
+use crate::messages;
 use crate::lanes::{LaneEngine, Lanes, schedule};
 use crate::sampler::{Constraint, Sampling, fresh_seed};
-use crate::tokenizer::{BARE_TURN, CallStyle, MistralResult, MistralStyle, Part, TextStream, Tokenizer, Turn};
+use crate::tokenizer::{BARE_TURN, CallStyle, ChatFormat, MistralResult, MistralStyle, Part, TextStream, Tokenizer, Turn};
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -51,6 +52,7 @@ pub struct Request {
     pub query: String,
     /// What the headers `Authorization`, `Origin` and `Access-Control-Request-Headers` say.
     pub authorization: Option<String>,
+    pub api_key: Option<String>,
     pub origin: Option<String>,
     pub wanted_headers: Option<String>,
     pub body: Vec<u8>,
@@ -95,6 +97,7 @@ struct Head {
     path: String,
     query: String,
     authorization: Option<String>,
+    api_key: Option<String>,
     origin: Option<String>,
     wanted_headers: Option<String>,
     body_size: usize,
@@ -113,6 +116,7 @@ fn parse_head(head: &[u8]) -> Result<Head, Refusal> {
 
     let mut body_size = None;
     let mut expects_continue = false;
+    let mut api_key = None;
     let [mut authorization, mut origin, mut wanted_headers] = [None, None, None];
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -141,6 +145,10 @@ fn parse_head(head: &[u8]) -> Result<Head, Refusal> {
             if authorization.replace(String::from(value)).is_some() {
                 return refuse(400, "more than one Authorization");
             }
+        } else if name.eq_ignore_ascii_case("x-api-key") {
+            if api_key.replace(String::from(value)).is_some() {
+                return refuse(400, "more than one x-api-key");
+            }
         } else if name.eq_ignore_ascii_case("origin") {
             if origin.replace(String::from(value)).is_some() {
                 return refuse(400, "more than one Origin");
@@ -160,7 +168,7 @@ fn parse_head(head: &[u8]) -> Result<Head, Refusal> {
     }
     let (path, query) = words[1].split_once('?').unwrap_or((words[1], ""));
     let (path, query) = (String::from(path), String::from(query));
-    Ok(Head { method, path, query, authorization, origin, wanted_headers, body_size, expects_continue })
+    Ok(Head { method, path, query, authorization, api_key, origin, wanted_headers, body_size, expects_continue })
 }
 
 /// Reads some more, for as long as `deadline` allows.
@@ -216,6 +224,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, Refusal> {
         path: head.path,
         query: head.query,
         authorization: head.authorization,
+        api_key: head.api_key,
         origin: head.origin,
         wanted_headers: head.wanted_headers,
         body,
@@ -256,12 +265,15 @@ impl Access {
         Ok(Access { key: key.map(|it| String::from(it)), origins })
     }
 
-    /// Whether a request with this `Authorization` may go on.
-    fn admits(&self, authorization: Option<&str>) -> bool {
+    /// Either a bearer credential or the Messages API key may authorize the request.
+    fn admits(&self, request: &Request) -> bool {
         let Some(key) = &self.key else {
             return true;
         };
-        let Some((scheme, given)) = authorization.and_then(|it| it.split_once(' ')) else {
+        if request.api_key.as_ref().is_some_and(|it| is_same(key.as_bytes(), it.as_bytes())) {
+            return true;
+        }
+        let Some((scheme, given)) = request.authorization.as_deref().and_then(|it| it.split_once(' ')) else {
             return false;
         };
         scheme.eq_ignore_ascii_case("bearer") && is_same(key.as_bytes(), given.trim().as_bytes())
@@ -331,7 +343,7 @@ fn preflight(request: &Request, headers: &str) -> (u16, String) {
         out.push_str(&format!(
             "{headers}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: {}\r\n\
              Access-Control-Max-Age: 600\r\n",
-            wanted.unwrap_or("Authorization, Content-Type")
+            wanted.unwrap_or("Authorization, Content-Type, x-api-key, anthropic-version")
         ));
     }
     (204, out)
@@ -346,6 +358,8 @@ pub struct Chat {
     pub tool_choice: ToolChoice,
     /// Whether `<think>` goes to `reasoning_content`.
     pub splits_reasoning: bool,
+    /// False if the request asked for one call at a time.
+    pub parallel_tools: bool,
 }
 
 pub enum Input {
@@ -359,6 +373,7 @@ pub struct Completion {
     pub input: Input,
     /// Whether the answer is as llama-server's own `/completion` has it, and not as OpenAI's API does.
     pub is_native: bool,
+    pub is_messages: bool,
     /// At most so many tokens, or `usize::MAX` for what the context has room for.
     pub limit: usize,
     pub stops: Vec<String>,
@@ -549,6 +564,7 @@ pub fn parse_completion_with(body: &[u8], is_chat: bool, default: &Sampling) -> 
             tools: chat.tools,
             tool_choice: chat.tool_choice,
             splits_reasoning: chat.splits_reasoning,
+            parallel_tools: chat.parallel_tools,
         })
     } else {
         requested_prompt(&body)?
@@ -558,12 +574,39 @@ pub fn parse_completion_with(body: &[u8], is_chat: bool, default: &Sampling) -> 
     Ok(Completion {
         input,
         is_native: false,
+        is_messages: false,
         limit: requested_limit(&body)?,
         stops: stop_texts(&body)?,
         is_streamed: body.get("stream").and_then(|it| it.as_bool()).unwrap_or(false),
         includes_usage: includes_usage.unwrap_or(false),
         sampling,
         grammar,
+    })
+}
+
+fn parse_messages(body: &[u8], default: &Sampling, count_only: bool) -> Result<Completion, Refusal> {
+    let Ok(written) = std::str::from_utf8(body) else {
+        return refuse(400, "the body isn't UTF-8");
+    };
+    let wire = WireJson::parse(written).map_err(|message| Refusal { status: 400, message })?;
+    let chat = ChatRequest::parse_messages(wire, &default.params(usize::MAX), count_only).map_err(|it| refusal(&it))?;
+    let body = json::parse(body).map_err(|message| Refusal { status: 400, message })?;
+    Ok(Completion {
+        input: Input::Chat(Chat {
+            messages: chat.messages,
+            tools: chat.tools,
+            tool_choice: chat.tool_choice,
+            splits_reasoning: chat.splits_reasoning,
+            parallel_tools: chat.parallel_tools,
+        }),
+        is_native: false,
+        is_messages: true,
+        limit: body.get("max_tokens").and_then(|it| it.as_usize()).unwrap_or(usize::MAX),
+        stops: chat.stop,
+        is_streamed: chat.stream,
+        includes_usage: true,
+        sampling: requested_sampling(&body, default)?,
+        grammar: None,
     })
 }
 
@@ -598,6 +641,8 @@ struct Prepared {
     grammar: Option<Grammar>,
     /// Whether the model writes its calls as Mistral's do.
     is_mistral: bool,
+    /// Whether the model separates reasoning and answer with Muse Glimmer channel marks.
+    is_muse: bool,
     /// What the prompt ends with that belongs to the answer, such as the start of a call that has to come.
     opened: String,
 }
@@ -806,8 +851,29 @@ fn prepare(tokenizer: &Tokenizer, abilities: &Abilities, request: &Completion) -
             abilities.backend
         )));
     }
+    let mut prepared = tokenize(tokenizer, request)?;
+    if prepared.grammar.is_some() && !abilities.can_constrain {
+        return Err(bad(format!(
+            "the `{}` engine has no logits, so it can't keep to a grammar, a `response_format` or a required tool",
+            abilities.backend
+        )));
+    }
+    prepared.limit = context_budget(prepared.prompt.len(), request.limit, abilities.max_context);
+    if prepared.limit == 0 {
+        return Err(bad(format!(
+            "the prompt has {} tokens, and the context holds {}",
+            prepared.prompt.len(),
+            abilities.max_context
+        )));
+    }
+    Ok(prepared)
+}
+
+/// count_tokens can measure even an over-budget prompt without claiming a generation slot.
+fn tokenize(tokenizer: &Tokenizer, request: &Completion) -> Result<Prepared, Refusal> {
+    let bad = |message: String| Refusal { status: 400, message };
     let mut grammar = request.grammar.clone();
-    let (mut is_mistral, mut opened) = (false, String::new());
+    let (mut is_mistral, mut is_muse, mut opened) = (false, false, String::new());
     let prompt = match &request.input {
         Input::Prompt(prompt) => tokenizer.encode(prompt, true, true),
         Input::Tokens(ids) => match ids.iter().find(|it| **it as usize >= tokenizer.size()) {
@@ -815,6 +881,7 @@ fn prepare(tokenizer: &Tokenizer, abilities: &Abilities, request: &Completion) -
             None => Ok(ids.clone()),
         },
         Input::Chat(chat) => {
+            is_muse = tokenizer.chat_format() == Some(ChatFormat::Muse);
             let has_calls = chat.messages.iter().any(|it| it.role == "tool" || !it.tool_calls.is_empty());
             // Without any of these, the style makes no difference, and so a model without one can chat.
             let style = if has_calls || !chat.tools.is_empty() {
@@ -828,7 +895,13 @@ fn prepare(tokenizer: &Tokenizer, abilities: &Abilities, request: &Completion) -
                     if has_to_call {
                         grammar = Some(call_grammar(chat, style).map_err(bad)?);
                     }
-                    chat_turns(chat, style).and_then(|it| tokenizer.encode_turns(&it))
+                    chat_turns(chat, style).and_then(|it| {
+                        let mut ids = tokenizer.encode_turns(&it)?;
+                        if is_muse && grammar.is_some() {
+                            ids.extend(tokenizer.encode(" to=user<|message|>", false, true)?);
+                        }
+                        Ok(ids)
+                    })
                 }
                 CallStyle::Mistral(style) => {
                     is_mistral = !chat.tools.is_empty();
@@ -845,33 +918,23 @@ fn prepare(tokenizer: &Tokenizer, abilities: &Abilities, request: &Completion) -
         }
     };
     let prompt = prompt.map_err(bad)?;
-    if grammar.is_some() && !abilities.can_constrain {
-        return Err(bad(format!(
-            "the `{}` engine has no logits, so it can't keep to a grammar, a `response_format` or a required tool",
-            abilities.backend
-        )));
-    }
     if prompt.is_empty() {
         return refuse(400, "the prompt is empty");
     }
-    let limit = context_budget(prompt.len(), request.limit, abilities.max_context);
-    if limit == 0 {
-        return Err(bad(format!(
-            "the prompt has {} tokens, and the context holds {}",
-            prompt.len(),
-            abilities.max_context
-        )));
-    }
-    Ok(Prepared { prompt, limit, grammar, is_mistral, opened })
+    Ok(Prepared { prompt, limit: request.limit, grammar, is_mistral, is_muse, opened })
 }
 
 // ---- Writing a response
 
 /// Writes JSON that is already text. Each of the added headers has its line's end.
 fn write_text<W: Write>(out: &mut W, status: u16, headers: &str, body: &str) -> io::Result<()> {
+    write_body(out, status, headers, "application/json", body)
+}
+
+fn write_body<W: Write>(out: &mut W, status: u16, headers: &str, mime: &str, body: &str) -> io::Result<()> {
     write!(
         out,
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
         reason(status),
         body.len(),
     )?;
@@ -910,23 +973,27 @@ fn close(mut stream: TcpStream) {
 struct StopFilter<'a> {
     stops: &'a [String],
     held: String,
-    is_done: bool,
+    matched: Option<&'a str>,
 }
 
 impl<'a> StopFilter<'a> {
     fn push(&mut self, more: &str) -> String {
-        if self.is_done {
+        if self.matched.is_some() {
             return String::new();
         }
         self.held.push_str(more);
-        if let Some(at) = self.stops.iter().filter_map(|it| self.held.find(it.as_str())).min() {
-            self.is_done = true;
+        let hits = self.stops.iter().filter_map(|it| self.held.find(it.as_str()).map(|at| (at, it.as_str())));
+        if let Some((at, stop)) = hits.min_by_key(|hit| hit.0) {
+            self.matched = Some(stop);
             self.held.truncate(at);
             return self.finish();
         }
         let mut cut = self.held.len();
         for stop in self.stops {
             for (size, _) in stop.char_indices().skip(1) {
+                if size > self.held.len() {
+                    break;
+                }
                 if self.held.ends_with(&stop[..size]) {
                     cut = cut.min(self.held.len() - size);
                 }
@@ -1156,39 +1223,83 @@ impl CallStream {
     }
 }
 
+enum Reasoning {
+    Think(ThinkStream),
+    Muse { stream: MuseStream, keeps_reasoning: bool },
+}
+
+impl Reasoning {
+    fn push(&mut self, text: &str) -> (String, String) {
+        match self {
+            Reasoning::Think(think) => {
+                let d = think.push(text);
+                (d.reasoning_content, d.content)
+            }
+            Reasoning::Muse { stream, keeps_reasoning } => {
+                let d = stream.push(text);
+                (if *keeps_reasoning { d.reasoning_content } else { String::new() }, d.content)
+            }
+        }
+    }
+
+    fn finish(&mut self) -> (String, String) {
+        match self {
+            Reasoning::Think(think) => {
+                let d = think.finish();
+                (d.reasoning_content, d.content)
+            }
+            Reasoning::Muse { stream, keeps_reasoning } => {
+                let d = stream.finish();
+                (if *keeps_reasoning { d.reasoning_content } else { String::new() }, d.content)
+            }
+        }
+    }
+}
+
 /// Splits what the model writes into its reasoning, its answer and its tool calls. A plain completion has only text.
 struct Splitter {
-    think: Option<ThinkStream>,
+    think: Option<Reasoning>,
     tools: Option<CallStream>,
     calls: usize,
+    parallel: bool,
 }
 
 impl Splitter {
     fn new(input: &Input, prepared: &Prepared, seed: u64) -> Splitter {
-        let (mut think, mut tools) = (None, None);
+        let (mut think, mut tools, mut parallel) = (None, None, true);
         if let Input::Chat(chat) = input {
-            think = chat.splits_reasoning.then(|| ThinkStream::new(ThinkConfig::new()));
+            think = if prepared.is_muse {
+                let stream = if prepared.grammar.is_some() { MuseStream::new_content() } else { MuseStream::new() };
+                Some(Reasoning::Muse { stream, keeps_reasoning: chat.splits_reasoning })
+            } else {
+                chat.splits_reasoning.then(|| Reasoning::Think(ThinkStream::new(ThinkConfig::new())))
+            };
             tools = (!chat.tools.is_empty()).then(|| match prepared.is_mistral {
                 true => CallStream::Mistral(MistralCalls::new(seed, &prepared.opened)),
                 false => CallStream::Tagged(ToolCallStream::new(&chat.tools, seed)),
             });
+            parallel = chat.parallel_tools;
         }
-        Splitter { think, tools, calls: 0 }
+        Splitter { think, tools, calls: 0, parallel }
+    }
+
+    fn keep_calls(&self, calls: &mut Vec<ToolCall>) {
+        if !self.parallel {
+            calls.truncate(1usize.saturating_sub(self.calls));
+        }
     }
 
     fn push(&mut self, text: &str) -> Piece {
         let mut piece = Piece::default();
         match &mut self.think {
-            Some(think) => {
-                let delta = think.push(text);
-                (piece.reasoning, piece.content) = (delta.reasoning_content, delta.content);
-            }
+            Some(think) => (piece.reasoning, piece.content) = think.push(text),
             None => piece.content.push_str(text),
         }
         if let Some(tools) = &mut self.tools {
             let delta = tools.push(&piece.content);
             (piece.content, piece.calls) = (delta.content, delta.calls);
         }
+        self.keep_calls(&mut piece.calls);
         self.calls += piece.calls.len();
         piece
     }
@@ -1198,15 +1309,17 @@ impl Splitter {
         let mut piece = self.push(text);
         let mut rest = String::new();
         if let Some(think) = &mut self.think {
-            let delta = think.finish();
-            piece.reasoning.push_str(&delta.reasoning_content);
-            rest = delta.content;
+            let (reasoning, content) = think.finish();
+            piece.reasoning.push_str(&reasoning);
+            rest = content;
         }
         if let Some(tools) = &mut self.tools {
             for delta in [tools.push(&rest), tools.finish()] {
                 piece.content.push_str(&delta.content);
-                self.calls += delta.calls.len();
-                piece.calls.extend(delta.calls);
+                let mut calls = delta.calls;
+                self.keep_calls(&mut calls);
+                self.calls += calls.len();
+                piece.calls.extend(calls);
             }
         } else {
             piece.content.push_str(&rest);
@@ -1336,7 +1449,7 @@ pub fn complete<E: Engine, W: Write>(
 ) -> Result<(), Refusal> {
     let prepared = prepare(tokenizer, &Abilities::of(engine), request)?;
     let mut generator = Generator { engine, tokenizer, model, vocabulary: &OnceLock::new() };
-    generator.respond(serial, request, &prepared, "", &mut |_| true, out)
+    generator.respond(serial, request, &prepared, "", None, &mut |_| true, out)
 }
 
 impl<'a, E: Engine> Generator<'a, E> {
@@ -1348,12 +1461,16 @@ impl<'a, E: Engine> Generator<'a, E> {
         request: &Completion,
         prepared: &Prepared,
         headers: &str,
+        metrics: Option<&Mutex<Board>>,
         on_piece: &mut dyn FnMut(&str) -> bool,
         out: &mut W,
     ) -> Result<(), Refusal> {
         let tokenizer = self.tokenizer;
         let is_chat = matches!(request.input, Input::Chat(_));
-        let id = format!("{}-{serial}", if is_chat { "chatcmpl" } else { "cmpl" });
+        let prefix = if request.is_messages { "msg_" } else if is_chat { "chatcmpl-" } else { "cmpl-" };
+        let id = format!("{prefix}{serial}");
+        let message = messages::Message { id: &id, model: self.model, input: prepared.prompt.len() };
+        let mut events = messages::Stream::default();
         let shape = Shape {
             is_chat,
             is_native: request.is_native,
@@ -1363,7 +1480,7 @@ impl<'a, E: Engine> Generator<'a, E> {
             created: unix_seconds(),
         };
         let mut decoder = TextStream::default();
-        let mut filter = StopFilter { stops: &request.stops, held: String::new(), is_done: false };
+        let mut filter = StopFilter { stops: &request.stops, held: String::new(), matched: None };
         let mut splitter = Splitter::new(&request.input, prepared, fresh_seed());
         let mut whole = Piece::default();
         let (mut is_first, mut is_ended, mut is_gone) = (true, false, false);
@@ -1376,7 +1493,9 @@ impl<'a, E: Engine> Generator<'a, E> {
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{headers}Connection: close\r\n\r\n"
             );
-            if out.write_all(head.as_bytes()).and_then(|_| out.flush()).is_err() {
+            if out.write_all(head.as_bytes()).and_then(|_| out.flush()).is_err()
+                || (request.is_messages && message.start(out).is_err())
+            {
                 return Ok(());
             }
         }
@@ -1387,7 +1506,15 @@ impl<'a, E: Engine> Generator<'a, E> {
                 is_ended = true;
                 return false;
             }
-            let bytes = if prepared.is_mistral { tokenizer.call_bytes(token) } else { tokenizer.bytes(token) };
+            let bytes = if prepared.is_mistral {
+                tokenizer.call_bytes(token)
+            } else if prepared.is_muse {
+                tokenizer.muse_bytes(token)
+            } else if is_chat {
+                tokenizer.chat_bytes(token)
+            } else {
+                tokenizer.bytes(token)
+            };
             let decoded = decoder.push(bytes);
             if !on_piece(&decoded) {
                 is_gone = true;
@@ -1395,7 +1522,9 @@ impl<'a, E: Engine> Generator<'a, E> {
             }
             let calls = splitter.calls;
             let piece = splitter.push(&filter.push(&decoded));
-            if request.is_streamed {
+            if request.is_streamed && request.is_messages {
+                is_gone = events.push(out, &piece.content, &piece.calls).is_err();
+            } else if request.is_streamed {
                 // Every token has its event, even one whose text is held back, so that a client can time each.
                 let ids = ("tokens", Json::List(vec![count(token as usize)]));
                 let event = shape.body(&piece, calls, None, is_first, vec![ids]);
@@ -1404,8 +1533,11 @@ impl<'a, E: Engine> Generator<'a, E> {
             } else {
                 add(&mut whole, piece);
             }
-            !is_gone && !filter.is_done
+            !is_gone && filter.matched.is_none()
         });
+        if let (Some(board), Ok(timing)) = (metrics, &outcome) {
+            lock(board).totals.record(timing);
+        }
         if is_gone {
             return Ok(());
         }
@@ -1414,7 +1546,11 @@ impl<'a, E: Engine> Generator<'a, E> {
             Ok(timing) => timing,
             Err(message) if request.is_streamed => {
                 // The status is already sent, so the error goes in the stream.
-                let _ = write_event(out, &error_json(&Refusal { status: 500, message }).to_text());
+                if request.is_messages {
+                    let _ = messages::error(out, &message);
+                } else {
+                    let _ = write_event(out, &error_json(&Refusal { status: 500, message }).to_text());
+                }
                 return Ok(());
             }
             Err(message) => return Err(Refusal { status: 500, message }),
@@ -1425,7 +1561,20 @@ impl<'a, E: Engine> Generator<'a, E> {
         let calls = splitter.calls;
         let last = splitter.finish(&rest);
         // A grammar ends a text early if nothing fits after it.
-        let is_done = is_ended || filter.is_done || timing.generated < limit;
+        let is_done = is_ended || filter.matched.is_some() || timing.generated < limit;
+        if request.is_messages {
+            let reason = messages::reason(filter.matched, splitter.calls, is_done);
+            if request.is_streamed {
+                if events.push(out, &last.content, &last.calls).is_ok() {
+                    let _ = events.finish(out, reason, filter.matched, timing.generated);
+                }
+            } else {
+                add(&mut whole, last);
+                let body = message.reply(&whole.content, &whole.calls, reason, filter.matched, timing.generated);
+                let _ = write_text(out, 200, headers, &body.to_text());
+            }
+            return Ok(());
+        }
         let finish = match is_done {
             true if splitter.calls > 0 => "tool_calls",
             true => "stop",
@@ -1433,7 +1582,7 @@ impl<'a, E: Engine> Generator<'a, E> {
         };
         let mut ending = vec![("timings", timings(&timing))];
         if request.is_native {
-            let why = if filter.is_done { "word" } else if is_done { "eos" } else { "limit" };
+            let why = if filter.matched.is_some() { "word" } else if is_done { "eos" } else { "limit" };
             ending.extend([
                 ("model", text(self.model)),
                 ("stop_type", text(why)),
@@ -1496,6 +1645,9 @@ pub struct Settings<'a> {
     /// How many requests can have a slot.
     pub slots: usize,
     pub access: Access,
+    pub metrics: bool,
+    /// Whether `/` and `/index.html` serve the chat page.
+    pub webui: bool,
 }
 
 struct Job {
@@ -1516,11 +1668,51 @@ struct Board {
     /// Requests in the queue that have no slot yet.
     waiting: usize,
     started: u64,
+    totals: Totals,
+}
+
+/// Sum generation work, including partial generations when a client disconnects.
+#[derive(Default)]
+struct Totals {
+    prompts: usize,
+    predicted: usize,
+    steps: usize,
+    prefill_ns: u64,
+    decode_ns: u64,
+}
+
+impl Totals {
+    fn record(&mut self, timing: &Timing) {
+        self.prompts += timing.prompt_tokens;
+        self.predicted += timing.generated;
+        // The first token of each reply belongs to prefill, just as in Timing::decode_rate.
+        self.steps += timing.generated.saturating_sub(1);
+        self.prefill_ns += timing.prefill_ns;
+        self.decode_ns += timing.decode_ns;
+    }
 }
 
 impl Board {
     fn new(slots: usize, context: usize) -> Board {
-        Board { slots: SlotManager::new(slots, context), tasks: vec![None; slots], waiting: 0, started: 0 }
+        Board { slots: SlotManager::new(slots, context), tasks: vec![None; slots], waiting: 0, started: 0, totals: Totals::default() }
+    }
+
+    fn metrics(&self) -> String {
+        let t = &self.totals;
+        let mut body = String::new();
+        for (name, kind, value) in [
+            ("prompt_tokens_total", "counter", t.prompts.to_string()),
+            ("tokens_predicted_total", "counter", t.predicted.to_string()),
+            ("prompt_seconds_total", "counter", (t.prefill_ns as f64 / 1e9).to_string()),
+            ("tokens_predicted_seconds_total", "counter", (t.decode_ns as f64 / 1e9).to_string()),
+            ("prompt_tokens_seconds", "gauge", crate::engine::rate(t.prompts, t.prefill_ns).to_string()),
+            ("predicted_tokens_seconds", "gauge", crate::engine::rate(t.steps, t.decode_ns).to_string()),
+            ("requests_processing", "gauge", (self.slots.len() - self.slots.idle_count()).to_string()),
+            ("requests_deferred", "gauge", self.waiting.to_string()),
+        ] {
+            body.push_str(&format!("# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}\n"));
+        }
+        body
     }
 
     fn begin(&mut self, request: &Completion, prepared: &Prepared, context: usize) -> Option<usize> {
@@ -1622,6 +1814,7 @@ impl<'a> Server<'a> {
             let entry = WireJson::object(vec![
                 ("id", WireJson::text(self.settings.model)),
                 ("object", WireJson::text("model")),
+                ("created", WireJson::Number(String::from("0"))),
                 ("owned_by", WireJson::text("local")),
             ]);
             let body = WireJson::object(vec![("object", WireJson::text("list")), ("data", WireJson::List(vec![entry]))]);
@@ -1629,6 +1822,17 @@ impl<'a> Server<'a> {
         }
         let failed = |error: ApiError| Reply { status: error.status(), body: error.to_json() };
         let invalid = |message: &str| failed(ApiError::new(endpoints::ErrorKind::InvalidRequest, message));
+        if request.method == "POST" && path == "/v1/messages/count_tokens" {
+            let result = parse_messages(&request.body, &self.settings.sampling, true)
+                .and_then(|it| tokenize(self.tokenizer, &it));
+            return Some(match result {
+                Ok(it) => Reply {
+                    status: 200,
+                    body: WireJson::object(vec![("input_tokens", WireJson::Number(it.prompt.len().to_string()))]),
+                },
+                Err(error) => invalid(&error.message),
+            });
+        }
         let pieces = Pieces { tokenizer: self.tokenizer, error: std::cell::RefCell::new(None) };
         if request.method == "POST" && (path == "/tokenize" || path == "/detokenize") {
             // This can take a while, so it doesn't hold the board.
@@ -1653,17 +1857,23 @@ impl<'a> Server<'a> {
     /// Reads and checks a completion.
     fn admit(&self, request: &Request) -> Result<(Completion, Prepared), Refusal> {
         let (is_chat, is_native) = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/v1/messages") => (true, false),
             ("POST", "/v1/completions") => (false, false),
             ("POST", "/completion") => (false, true),
             ("POST", "/v1/chat/completions" | "/chat/completions") => (true, false),
             (
                 _,
-                "/health" | "/v1/health" | "/props" | "/slots" | "/tokenize" | "/detokenize" | "/v1/models"
+                "/" | "/index.html" | "/metrics" | "/health" | "/v1/health" | "/props" | "/slots" | "/tokenize" | "/detokenize" | "/v1/models"
+                | "/v1/messages" | "/v1/messages/count_tokens"
                 | "/v1/completions" | "/completion" | "/v1/chat/completions" | "/chat/completions",
             ) => return refuse(405, "wrong method"),
             _ => return refuse(404, "no such path"),
         };
-        let mut completion = parse_completion_with(&request.body, is_chat, &self.settings.sampling)?;
+        let mut completion = if request.path == "/v1/messages" {
+            parse_messages(&request.body, &self.settings.sampling, false)?
+        } else {
+            parse_completion_with(&request.body, is_chat, &self.settings.sampling)?
+        };
         completion.is_native = is_native;
         let has_tools = matches!(&completion.input, Input::Chat(chat) if !chat.tools.is_empty());
         if completion.grammar.is_none() && !has_tools {
@@ -1725,7 +1935,8 @@ impl<'a> Server<'a> {
             !watched.as_ref().is_some_and(|it| has_left(it))
         };
         let headers = &job.headers;
-        let result = generator.respond(serial, &job.request, &job.prepared, headers, &mut on_piece, &mut job.stream);
+        let metrics = self.settings.metrics.then_some(&self.board);
+        let result = generator.respond(serial, &job.request, &job.prepared, headers, metrics, &mut on_piece, &mut job.stream);
         if let Err(refusal) = result {
             let _ = write_text(&mut job.stream, refusal.status, headers, &error_json(&refusal).to_text());
         }
@@ -1817,11 +2028,31 @@ fn handle(mut stream: TcpStream, server: &Server<'_>, jobs: &SyncSender<Job>) {
         let _ = write!(stream, "HTTP/1.1 {status} {}\r\n{headers}Connection: close\r\n\r\n", reason(status));
         return close(stream);
     }
-    // Whoever watches whether the server is up needs no key.
-    if !matches!(request.path.as_str(), "/health" | "/v1/health") && !access.admits(request.authorization.as_deref()) {
+    // Only static content may precede authentication. The shell fetches the model with the user's key.
+    if request.method == "GET" && matches!(request.path.as_str(), "/" | "/index.html") {
+        if server.settings.webui {
+            let _ = write_body(&mut stream, 200, crate::web_ui::HEADERS, "text/html; charset=utf-8", crate::web_ui::HTML);
+        } else {
+            let refusal = Refusal { status: 404, message: String::from("the chat page is off, since `--no-webui` was given") };
+            answer(stream, &headers, &refusal);
+            return;
+        }
+        return close(stream);
+    }
+    if request.path != "/health" && !access.admits(&request) {
         headers.push_str("WWW-Authenticate: Bearer\r\n");
-        let message = "this server needs its API key, as `Authorization: Bearer KEY`";
+        let message = "this server needs its API key, as `Authorization: Bearer KEY` or `x-api-key: KEY`";
         return answer(stream, &headers, &Refusal { status: 401, message: String::from(message) });
+    }
+    if request.method == "GET" && request.path == "/metrics" {
+        if server.settings.metrics {
+            let body = lock(&server.board).metrics();
+            let _ = write_body(&mut stream, 200, &headers, "text/plain; version=0.0.4; charset=utf-8", &body);
+        } else {
+            let body = r#"{"error":{"message":"metrics disabled; pass --metrics","type":"not_implemented_error"}}"#;
+            let _ = write_text(&mut stream, 501, &headers, body);
+        }
+        return close(stream);
     }
     if let Some(reply) = server.answer(&request) {
         let _ = write_text(&mut stream, reply.status, &headers, &reply.body.compact());
@@ -1836,7 +2067,7 @@ fn handle(mut stream: TcpStream, server: &Server<'_>, jobs: &SyncSender<Job>) {
 /// Serves until the process ends.
 pub fn serve<E: Engine>(engine: &mut E, tokenizer: &Tokenizer, model: &str, address: &str) -> Result<(), String> {
     let (sampling, access) = (Sampling::default(), Access::default());
-    let settings = Settings { model, format: "", sampling, grammar: None, slots: 1, access };
+    let settings = Settings { model, format: "", sampling, grammar: None, slots: 1, access, metrics: false, webui: true };
     serve_with(engine, tokenizer, address, &settings)
 }
 
@@ -1952,13 +2183,13 @@ mod parity_tests {
 
     /// Serves in the background until the tests end. The engine says `text` to every prompt, or goes on without an end if
     /// there is none.
-    fn serve_text(text: Option<String>, access: Access) -> SocketAddr {
+    fn serve_text(text: Option<String>, access: Access, metrics: bool) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
             let tokenizer = byte_tokenizer();
             let sampling = Sampling::default();
-            let settings = Settings { model: "m.gguf", format: "Q4_K", sampling, grammar: None, slots: 1, access };
+            let settings = Settings { model: "m.gguf", format: "Q4_K", sampling, grammar: None, slots: 1, access, metrics, webui: true };
             match text {
                 Some(it) => serve_on(&mut parrot_of(&tokenizer, true, &it), &tokenizer, listener, &settings),
                 None => serve_on(&mut Endless, &tokenizer, listener, &settings),
@@ -1968,7 +2199,7 @@ mod parity_tests {
     }
 
     fn start(text: &str, access: Access) -> SocketAddr {
-        serve_text(Some(String::from(text)), access)
+        serve_text(Some(String::from(text)), access, false)
     }
 
     /// Sends a request with more headers, each with its line's end. Gives the status, the head and the body.
@@ -1989,6 +2220,45 @@ mod parity_tests {
 
     fn first_choice(reply: &Json) -> &Json {
         &reply.get("choices").unwrap().as_list().unwrap()[0]
+    }
+
+    #[test]
+    fn only_the_chat_shell_is_public_alongside_health() {
+        let address = start("Hey", Access::new(Some("secret-token"), None).unwrap());
+        for path in ["/", "/index.html"] {
+            let (status, head, body) = send(address, "GET", path, "", "");
+            assert!(status == 200 && head.contains("Content-Type: text/html; charset=utf-8"));
+            assert!(body.contains("/v1/chat/completions") && body.contains("/v1/models"));
+            assert!(!body.contains("secret-token") && !body.contains("m.gguf") && !body.contains("innerHTML"));
+            assert!(send(address, "POST", path, "", "").0 == 401);
+        }
+        for path in ["/metrics", "/v1/health", "/completion", "/v1/chat/completions"] {
+            assert!(send(address, "GET", path, "", "").0 == 401);
+        }
+        let (status, _, body) = send(address, "GET", "/metrics", "Authorization: Bearer secret-token\r\n", "");
+        assert!(status == 501 && body == r#"{"error":{"message":"metrics disabled; pass --metrics","type":"not_implemented_error"}}"#);
+    }
+
+    #[test]
+    fn metrics_count_streamed_and_buffered_generations() {
+        let address = serve_text(Some(String::from("Hey")), Access::new(Some("test"), None).unwrap(), true);
+        let key = "Authorization: Bearer test\r\n";
+        let scrape = || {
+            let (status, head, body) = send(address, "GET", "/metrics", key, "");
+            assert!(status == 200 && head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+            body
+        };
+        assert!(send(address, "GET", "/metrics", "", "").0 == 401);
+        assert!(send(address, "POST", "/metrics", key, "").0 == 405);
+        assert!(scrape().lines().filter(|line| line.ends_with(" 0")).count() == 8);
+        for stream in ["true", "false"] {
+            let body = format!("{{\"prompt\":\"a\",\"stream\":{stream}}}");
+            assert!(send(address, "POST", "/completion", key, &body).0 == 200);
+        }
+        let body = scrape();
+        assert!(body.contains("llamacpp:tokens_predicted_total 8\n"));
+        assert!(body.contains("llamacpp:predicted_tokens_seconds 3000000000\n"));
+        assert!(body.contains("llamacpp:requests_processing 0\n") && body.contains("llamacpp:requests_deferred 0\n"));
     }
 
     #[test]
@@ -2074,6 +2344,73 @@ mod parity_tests {
     }
 
     #[test]
+    fn counts_and_streams_messages() {
+        let address = start("<think>hidden</think>Hi!done", Access::new(Some("key"), None).unwrap());
+        let headers = "X-API-Key: key\r\nanthropic-version: 2023-06-01\r\n";
+        let path = "/v1/messages";
+        let counter = "/v1/messages/count_tokens";
+        let prompt = "{\"model\":\"x\",\"system\":[{\"type\":\"text\",\"text\":\"One\"},{\"type\":\"text\",\"text\":\"Two\"}],\
+            \"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}],\
+            \"temperature\":0.2,\"top_p\":0.9,\"top_k\":4}";
+        let request = |fields: &str| format!("{{{fields},{}", &prompt[1..]);
+        for target in [path, counter] {
+            assert!(send(address, "POST", target, "x-api-key: wrong\r\n", prompt).0 == 401);
+            assert!(send(address, "GET", target, headers, "").0 == 405);
+        }
+        assert!(send(address, "POST", path, headers, prompt).0 == 400);
+        let (status, _, body) = send(address, "POST", counter, headers, prompt);
+        assert!(status == 200, "{body}");
+        let tokens = json::parse(body.as_bytes()).unwrap();
+        let fields = "\"max_tokens\":64,\"stop_sequences\":[\"absent\",\"!done\"]";
+        let (status, _, body) = send(address, "POST", path, "Authorization: Bearer key\r\n", &request(fields));
+        assert!(status == 200, "{body}");
+        let reply = json::parse(body.as_bytes()).unwrap();
+        assert!(reply.get("usage").unwrap().get("input_tokens") == tokens.get("input_tokens"));
+        assert!(reply.get("model") == Some(&text("m.gguf")) && reply.get("type") == Some(&text("message")));
+        assert!(reply.get("stop_reason") == Some(&text("stop_sequence")) && reply.get("stop_sequence") == Some(&text("!done")));
+        assert!(reply.get("content").unwrap().as_list().unwrap()[0].get("text") == Some(&text("Hi")));
+        for (limit, reason) in [(1, "max_tokens"), (64, "end_turn")] {
+            let (_, _, body) = send(address, "POST", path, headers, &request(&format!("\"max_tokens\":{limit}")));
+            assert!(json::parse(body.as_bytes()).unwrap().get("stop_reason") == Some(&text(reason)));
+        }
+        let body = request(&format!("{fields},\"stream\":true"));
+        let (status, head, body) = send(address, "POST", path, headers, &body);
+        assert!(status == 200 && head.contains("text/event-stream") && !body.contains("[DONE]") && !body.contains("hidden"));
+        let mut events = Vec::new();
+        for item in body.trim_end().split("\n\n") {
+            let (event, data) = item.split_once("\ndata: ").unwrap();
+            let kind = event.strip_prefix("event: ").unwrap();
+            let value = json::parse(data.as_bytes()).unwrap();
+            assert!(value.get("type") == Some(&text(kind)));
+            events.push(kind);
+        }
+        assert!(events.join(",") == "message_start,content_block_start,content_block_delta,content_block_delta,\
+            content_block_stop,message_delta,message_stop", "{body}");
+        assert!(body.contains("\"stop_sequence\":\"!done\"") && body.contains("\"text_delta\""));
+    }
+
+    #[test]
+    fn translates_tool_history_and_returns_tool_blocks() {
+        let address = start(CALL, Access::default());
+        let body = "{\"model\":\"x\",\"max_tokens\":200,\"tools\":[{\"name\":\"add\",\"input_schema\":{\"type\":\"object\"}}],\
+            \"messages\":[{\"role\":\"user\",\"content\":\"one\"},{\"role\":\"assistant\",\"content\":[\
+            {\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"add\",\"input\":{\"a\":1}}]},\
+            {\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\
+            \"content\":[{\"type\":\"text\",\"text\":\"two\"}]}]}]}";
+        let request = parse_messages(body.as_bytes(), &Sampling::default(), false).unwrap();
+        let Input::Chat(chat) = request.input else { panic!("expected chat") };
+        assert!(chat.messages[1].tool_calls[0].id == "a" && chat.messages[2].content == "two");
+        assert!(chat.messages[2].tool_call_id.as_deref() == Some("a"));
+        let (status, reply) = post(address, "/v1/messages", body);
+        assert!(status == 200 && reply.get("stop_reason") == Some(&text("tool_use")), "{}", reply.to_text());
+        let block = &reply.get("content").unwrap().as_list().unwrap()[0];
+        assert!(block.get("input").unwrap().get("a") == Some(&count(1)));
+        let streamed = format!("{{\"stream\":true,{}", &body[1..]);
+        let (_, _, sent) = send(address, "POST", "/v1/messages", "", &streamed);
+        assert!(sent.contains("\"input_json_delta\"") && sent.contains("\"stop_reason\":\"tool_use\""));
+    }
+
+    #[test]
     fn wants_its_key() {
         let address = start("Hey", Access::new(Some("s3cret"), None).unwrap());
         let body = "{\"prompt\":\"a\"}";
@@ -2085,12 +2422,13 @@ mod parity_tests {
         }
         assert!(status("Authorization: Bearer s3cret\r\nAuthorization: Bearer x\r\n") == 400);
 
+        assert!(status("X-Api-Key: x\r\nx-api-key: y\r\n") == 400);
         let (_, head, body) = send(address, "GET", "/v1/models", "", "");
         assert!(head.contains("\r\nWWW-Authenticate: Bearer") && body.contains("authentication_error") && !body.contains("s3cret"));
         for path in ["/props", "/slots", "/v1/models", "/none"] {
             assert!(send(address, "GET", path, "", "").0 == 401, "{path}");
         }
-        assert!(send(address, "GET", "/health", "", "").0 == 200 && send(address, "GET", "/v1/health", "", "").0 == 200);
+        assert!(send(address, "GET", "/health", "", "").0 == 200 && send(address, "GET", "/v1/health", "X-Api-Key: s3cret\r\n", "").0 == 200);
         // Without a key, a client that sends one anyway is fine.
         let open = start("Hey", Access::default());
         assert!(send(open, "GET", "/v1/models", "Authorization: Bearer any\r\n", "").0 == 200);
@@ -2152,8 +2490,39 @@ mod parity_tests {
     }
 
     #[test]
+    fn metrics_show_busy_and_waiting_requests() {
+        let address = serve_text(None, Access::default(), true);
+        let start = Instant::now();
+        let wait_for = |busy: usize, waiting: usize| {
+            loop {
+                let (_, _, body) = send(address, "GET", "/metrics", "", "");
+                if body.contains(&format!("llamacpp:requests_processing {busy}\n"))
+                    && body.contains(&format!("llamacpp:requests_deferred {waiting}\n")) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{body}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let request = || {
+            let mut client = TcpStream::connect(address).unwrap();
+            let body = r#"{"prompt":"a"}"#;
+            write!(client, "POST /completion HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            client
+        };
+        let first = request();
+        wait_for(1, 0);
+        let second = request();
+        wait_for(1, 1);
+        drop(first);
+        wait_for(1, 0);
+        drop(second);
+        wait_for(0, 0);
+    }
+
+    #[test]
     fn stops_when_the_client_leaves() {
-        let address = serve_text(None, Access::default());
+        let address = serve_text(None, Access::default(), false);
         let is_busy = || {
             let (_, _, body) = send(address, "GET", "/slots", "", "");
             body.contains("\"is_processing\":true") || body.contains("\"is_processing\": true")
@@ -2308,6 +2677,302 @@ mod parity_tests {
         assert!(content == "Hey");
         let tokenizer = byte_tokenizer();
         assert!(chat(&mut parrot_of(&tokenizer, false, CALL), &tokenizer, TOOLS).unwrap()[3] == "tool_calls");
+    }
+
+    const CALL2: &str = "<tool_call>\n{\"name\": \"add\", \"arguments\": {\"a\": 2}}\n</tool_call>";
+    const TWO_CALLS: &str = "<tool_call>\n{\"name\": \"add\", \"arguments\": {\"a\": 1}}\n</tool_call>\n\
+        <tool_call>\n{\"name\": \"add\", \"arguments\": {\"a\": 2}}\n</tool_call>";
+    const FINAL: &str = "The sum is 7.";
+
+    /// Answers from how many tool results the prompt already has, so a client can run a real loop.
+    struct AgentLoop;
+
+    impl AgentLoop {
+        fn said(prompt: &[u32], parallel: bool) -> Vec<u32> {
+            let tokenizer = byte_tokenizer();
+            let bytes: Vec<u8> = prompt.iter().flat_map(|&id| tokenizer.bytes(id).iter().copied()).collect();
+            let text = String::from_utf8_lossy(&bytes);
+            let results = text.matches("<tool_response>").count();
+            let reply = if parallel {
+                if results == 0 { TWO_CALLS } else { FINAL }
+            } else if results == 0 {
+                CALL
+            } else if results == 1 {
+                CALL2
+            } else {
+                FINAL
+            };
+            let mut says = tokenizer.encode(reply, false, false).unwrap();
+            says.extend(tokenizer.encode("<|im_end|>", false, true).unwrap());
+            says
+        }
+    }
+
+    impl Engine for AgentLoop {
+        fn backend(&self) -> &str {
+            "agent"
+        }
+
+        fn max_context(&self) -> usize {
+            10_000
+        }
+
+        fn is_speculative(&self) -> bool {
+            false
+        }
+
+        fn generate(&mut self, prompt: &[u32], limit: usize, on: &mut dyn FnMut(u32) -> bool) -> Result<Timing, String> {
+            let says = Self::said(prompt, false);
+            let mut generated = 0;
+            for &id in says.iter().take(limit) {
+                generated += 1;
+                if !on(id) {
+                    break;
+                }
+            }
+            Ok(Timing { prompt_tokens: prompt.len(), generated, prefill_ns: 1, decode_ns: 1, drafted: 0, accepted: 0 })
+        }
+    }
+
+    struct ParallelLoop;
+
+    impl Engine for ParallelLoop {
+        fn backend(&self) -> &str {
+            "agent"
+        }
+
+        fn max_context(&self) -> usize {
+            10_000
+        }
+
+        fn is_speculative(&self) -> bool {
+            false
+        }
+
+        fn generate(&mut self, prompt: &[u32], limit: usize, on: &mut dyn FnMut(u32) -> bool) -> Result<Timing, String> {
+            let says = AgentLoop::said(prompt, true);
+            let mut generated = 0;
+            for &id in says.iter().take(limit) {
+                generated += 1;
+                if !on(id) {
+                    break;
+                }
+            }
+            Ok(Timing { prompt_tokens: prompt.len(), generated, prefill_ns: 1, decode_ns: 1, drafted: 0, accepted: 0 })
+        }
+    }
+
+    fn serve_engine<E: Engine + Send + 'static>(mut engine: E) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let tokenizer = byte_tokenizer();
+            let settings = Settings {
+                model: "m.gguf", format: "Q4_K", sampling: Sampling::default(), grammar: None, slots: 1,
+                access: Access::default(), metrics: false, webui: true,
+            };
+            serve_on(&mut engine, &tokenizer, listener, &settings);
+        });
+        address
+    }
+
+    fn anthropic_events(body: &str) -> Vec<(String, Json)> {
+        let mut events = Vec::new();
+        for item in body.trim_end().split("\n\n") {
+            if item.is_empty() {
+                continue;
+            }
+            let (event, data) = item.split_once("\ndata: ").unwrap();
+            events.push((String::from(event.strip_prefix("event: ").unwrap()), json::parse(data.as_bytes()).unwrap()));
+        }
+        events
+    }
+
+    fn openai_events(body: &str) -> Vec<Json> {
+        body.split("\n\n")
+            .filter_map(|it| it.strip_prefix("data: "))
+            .filter(|it| *it != "[DONE]")
+            .map(|it| json::parse(it.as_bytes()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn streams_a_three_turn_anthropic_agent_loop() {
+        let address = serve_engine(AgentLoop);
+        let tools = "\"tools\":[{\"name\":\"add\",\"description\":\"Adds\",\"input_schema\":{\"type\":\"object\",\
+            \"properties\":{\"a\":{\"type\":\"integer\"}}}}]";
+        let system = "\"system\":[{\"type\":\"text\",\"text\":\"Use tools.\",\"cache_control\":{\"type\":\"ephemeral\"}}]";
+        let turn1 = format!(
+            "{{\"model\":\"x\",\"max_tokens\":200,\"stream\":true,{system},{tools},\"tool_choice\":{{\"type\":\"auto\"}},\
+             \"messages\":[{{\"role\":\"user\",\"content\":\"add 1\"}}]}}"
+        );
+        let (status, head, body) = send(address, "POST", "/v1/messages", "", &turn1);
+        assert!(status == 200 && head.contains("text/event-stream"), "{body}");
+        let events = anthropic_events(&body);
+        let kinds: Vec<&str> = events.iter().map(|it| it.0.as_str()).collect();
+        assert!(kinds.first() == Some(&"message_start") && kinds.last() == Some(&"message_stop"), "{kinds:?}");
+        assert!(kinds.contains(&"content_block_start") && kinds.contains(&"content_block_delta"));
+        assert!(kinds.contains(&"content_block_stop") && kinds.contains(&"message_delta"));
+        let start = events.iter().find(|it| it.0 == "content_block_start").unwrap();
+        let block = start.1.get("content_block").unwrap();
+        assert!(block.get("type") == Some(&text("tool_use")) && block.get("name") == Some(&text("add")));
+        let id = block.get("id").unwrap().as_str().unwrap().to_string();
+        let delta = events.iter().find(|it| it.0 == "message_delta").unwrap();
+        assert!(delta.1.get("delta").unwrap().get("stop_reason") == Some(&text("tool_use")));
+        assert!(delta.1.get("usage").unwrap().get("output_tokens").unwrap().as_usize().unwrap() > 0);
+
+        let turn2 = format!(
+            "{{\"model\":\"x\",\"max_tokens\":200,\"stream\":true,{system},{tools},\
+             \"messages\":[{{\"role\":\"user\",\"content\":\"add 1\"}},\
+             {{\"role\":\"assistant\",\"content\":[\
+             {{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"s\"}},\
+             {{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"add\",\"input\":{{\"a\":1}}}}]}},\
+             {{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"is_error\":true,\
+             \"content\":[{{\"type\":\"text\",\"text\":\"try again\"}}]}}]}}]}}"
+        );
+        let (status, _, body) = send(address, "POST", "/v1/messages", "", &turn2);
+        assert!(status == 200, "{body}");
+        let events = anthropic_events(&body);
+        let start = events.iter().find(|it| it.0 == "content_block_start").unwrap();
+        let block = start.1.get("content_block").unwrap();
+        assert!(block.get("type") == Some(&text("tool_use")));
+        let id2 = block.get("id").unwrap().as_str().unwrap().to_string();
+        let parsed = json::parse(
+            events.iter().find(|it| it.0 == "content_block_delta").unwrap().1.get("delta").unwrap()
+                .get("partial_json").unwrap().as_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert!(parsed.get("a") == Some(&count(2)), "{}", parsed.to_text());
+        assert!(events.iter().find(|it| it.0 == "message_delta").unwrap().1.get("delta").unwrap().get("stop_reason")
+            == Some(&text("tool_use")));
+
+        let turn3 = format!(
+            "{{\"model\":\"x\",\"max_tokens\":200,\"stream\":true,{system},{tools},\
+             \"messages\":[{{\"role\":\"user\",\"content\":\"add 1\"}},\
+             {{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"add\",\"input\":{{\"a\":1}}}}]}},\
+             {{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"content\":\"3\"}}]}},\
+             {{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id2}\",\"name\":\"add\",\"input\":{{\"a\":2}}}}]}},\
+             {{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id2}\",\"content\":\"4\"}}]}}]}}"
+        );
+        let (status, _, body) = send(address, "POST", "/v1/messages", "", &turn3);
+        assert!(status == 200, "{body}");
+        let events = anthropic_events(&body);
+        let mut said = String::new();
+        for event in &events {
+            if event.0 == "content_block_delta" {
+                if let Some(part) = event.1.get("delta").unwrap().get("text").and_then(|it| it.as_str()) {
+                    said.push_str(part);
+                }
+            }
+        }
+        assert!(said == FINAL, "{said}");
+        let delta = events.iter().find(|it| it.0 == "message_delta").unwrap();
+        assert!(delta.1.get("delta").unwrap().get("stop_reason") == Some(&text("end_turn")));
+        assert!(events.last().unwrap().0 == "message_stop");
+    }
+
+    #[test]
+    fn streams_an_openai_parallel_agent_loop_with_usage() {
+        let address = serve_engine(ParallelLoop);
+        let turn1 = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"add twice\"}}],\"stream\":true,\
+             \"stream_options\":{{\"include_usage\":true}},{TOOLS}}}"
+        );
+        let (status, head, body) = send(address, "POST", "/v1/chat/completions", "", &turn1);
+        assert!(status == 200 && head.contains("text/event-stream") && body.contains("data: [DONE]"), "{body}");
+        let events = openai_events(&body);
+        let mut calls: Vec<(usize, String, String, String)> = Vec::new();
+        let mut finish = String::new();
+        let mut usage = false;
+        for event in &events {
+            if event.get("usage").is_some() && event.get("choices").unwrap().as_list().unwrap().is_empty() {
+                usage = true;
+                continue;
+            }
+            let choice = &event.get("choices").unwrap().as_list().unwrap()[0];
+            if let Some(reason) = choice.get("finish_reason").and_then(|it| it.as_str()) {
+                finish = String::from(reason);
+            }
+            for call in choice.get("delta").and_then(|it| it.get("tool_calls")).and_then(|it| it.as_list()).unwrap_or(&[]) {
+                let index = call.get("index").unwrap().as_usize().unwrap();
+                let id = String::from(call.get("id").and_then(|it| it.as_str()).unwrap_or(""));
+                let function = call.get("function").unwrap();
+                let name = String::from(function.get("name").and_then(|it| it.as_str()).unwrap_or(""));
+                let arguments = String::from(function.get("arguments").and_then(|it| it.as_str()).unwrap_or(""));
+                assert!(call.get("type") == Some(&text("function")));
+                if let Some(found) = calls.iter_mut().find(|it| it.0 == index) {
+                    found.3.push_str(&arguments);
+                    if found.1.is_empty() {
+                        found.1 = id;
+                    }
+                    if found.2.is_empty() {
+                        found.2 = name;
+                    }
+                } else {
+                    calls.push((index, id, name, arguments));
+                }
+            }
+        }
+        assert!(finish == "tool_calls" && usage && calls.len() == 2, "{finish} {usage} {calls:?}");
+        assert!(calls[0].0 == 0 && calls[1].0 == 1 && calls[0].2 == "add" && calls[1].2 == "add");
+        assert!(json::parse(calls[0].3.as_bytes()).unwrap().get("a") == Some(&count(1)));
+        assert!(json::parse(calls[1].3.as_bytes()).unwrap().get("a") == Some(&count(2)));
+
+        let turn2 = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"add twice\"}},\
+             {{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[\
+             {{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"add\",\"arguments\":{}}}}},\
+             {{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"add\",\"arguments\":{}}}}}]}},\
+             {{\"role\":\"tool\",\"tool_call_id\":\"{}\",\"content\":\"3\"}},\
+             {{\"role\":\"tool\",\"tool_call_id\":\"{}\",\"content\":\"4\"}}],\
+             \"stream\":true,\"stream_options\":{{\"include_usage\":true}},{TOOLS}}}",
+            calls[0].1,
+            text(&calls[0].3).to_text(),
+            calls[1].1,
+            text(&calls[1].3).to_text(),
+            calls[0].1,
+            calls[1].1
+        );
+        let (status, _, body) = send(address, "POST", "/v1/chat/completions", "", &turn2);
+        assert!(status == 200, "{body}");
+        let events = openai_events(&body);
+        let mut said = String::new();
+        let mut finish = String::new();
+        let mut usage = false;
+        for event in &events {
+            if event.get("usage").is_some() && event.get("choices").unwrap().as_list().unwrap().is_empty() {
+                usage = true;
+                continue;
+            }
+            let choice = &event.get("choices").unwrap().as_list().unwrap()[0];
+            if let Some(reason) = choice.get("finish_reason").and_then(|it| it.as_str()) {
+                finish = String::from(reason);
+            }
+            if let Some(part) = choice.get("delta").and_then(|it| it.get("content")).and_then(|it| it.as_str()) {
+                said.push_str(part);
+            }
+        }
+        assert!(said == FINAL && finish == "stop" && usage, "{said} {finish} {usage}");
+    }
+
+    #[test]
+    fn counts_tokens_of_an_agent_history() {
+        let address = start("Hey", Access::default());
+        let body = "{\"model\":\"x\",\"system\":[{\"type\":\"text\",\"text\":\"Use tools.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\
+            \"tools\":[{\"name\":\"add\",\"input_schema\":{\"type\":\"object\"}}],\
+            \"messages\":[{\"role\":\"user\",\"content\":\"one\"},\
+            {\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"s\"},\
+            {\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"add\",\"input\":{\"a\":1}}]},\
+            {\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"is_error\":true,\"content\":\"no\"}]}]}";
+        let (status, reply) = post(address, "/v1/messages/count_tokens", body);
+        let tokens = reply.get("input_tokens").unwrap().as_usize().unwrap();
+        assert!(status == 200 && tokens > 0, "{}", reply.to_text());
+        let plain = "{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"one\"}]}";
+        let (_, fewer) = post(address, "/v1/messages/count_tokens", plain);
+        assert!(tokens > fewer.get("input_tokens").unwrap().as_usize().unwrap());
+        let history = parse_messages(body.as_bytes(), &Sampling::default(), true).unwrap();
+        let Input::Chat(chat) = history.input else { panic!("expected chat") };
+        assert!(chat.messages.iter().any(|it| it.content == "Error: no"));
     }
 }
 
@@ -2578,6 +3243,36 @@ mod tests {
         }
     }
 
+    /// NemoChonk's marks are control tokens, which have no text of their own.
+    #[test]
+    fn splits_the_reasoning_of_nemochonk() {
+        let tokenizer = crate::tokenizer::nemochonk_tokenizer();
+        let mut says = vec![8];
+        says.extend(tokenizer.encode("hm", false, false).unwrap());
+        says.push(9);
+        says.extend(tokenizer.encode("ok", false, false).unwrap());
+        says.push(1);
+        for stream in ["false", "true"] {
+            let mut engine = parrot_saying(says.clone());
+            let [reasoning, content, calls, finish] =
+                chat(&mut engine, &tokenizer, &format!("\"stream\":{stream}")).unwrap();
+            assert!(reasoning == "hm" && content == "ok", "{reasoning} {content}");
+            assert!(calls.is_empty() && finish == "stop");
+
+            // Anthropic's API gets the answer alone.
+            let body = format!(
+                "{{\"max_tokens\":50,\"stream\":{stream},\"messages\":[{{\"role\":\"user\",\"content\":\"a\"}}]}}"
+            );
+            let request = parse_messages(body.as_bytes(), &Sampling::default(), false).unwrap();
+            let mut wire = Wire::default();
+            complete(&mut parrot_saying(says.clone()), &tokenizer, "m", 1, &request, &mut wire).unwrap();
+            let sent = wire.sent.concat();
+            assert!(!sent.contains("hm") && !sent.contains("think"), "{sent}");
+            let letters = sent.matches("\"text\":\"o\"").count() + sent.matches("\"text\":\"k\"").count();
+            assert!(if stream == "true" { letters == 2 } else { sent.contains("\"text\":\"ok\"") }, "{sent}");
+        }
+    }
+
     #[test]
     fn keeps_to_what_a_request_wants() {
         let tokenizer = crate::tokenizer::byte_tokenizer();
@@ -2653,7 +3348,7 @@ mod tests {
             let tokenizer = crate::tokenizer::byte_tokenizer();
             let mut engine = parrot(&tokenizer, true);
             let grammar = Some(Grammar::parse("root ::= \"He\"").unwrap());
-            let settings = Settings { model: "m.gguf", format: "Q4_K", sampling: Sampling::default(), grammar, slots: 2, access: Access::default() };
+            let settings = Settings { model: "m.gguf", format: "Q4_K", sampling: Sampling::default(), grammar, slots: 2, access: Access::default(), metrics: false, webui: true };
             serve_on(&mut engine, &tokenizer, listener, &settings);
         });
 
@@ -2778,7 +3473,7 @@ mod tests {
         thread::spawn(move || {
             let tokenizer = crate::tokenizer::byte_tokenizer();
             let mut engine = Echo { vocab: tokenizer.size(), lanes: Vec::new(), logits: Vec::new() };
-            let settings = Settings { model: "m", format: "", sampling: Sampling::default(), grammar: None, slots: 3, access: Access::default() };
+            let settings = Settings { model: "m", format: "", sampling: Sampling::default(), grammar: None, slots: 3, access: Access::default(), metrics: false, webui: true };
             serve_on(&mut engine, &tokenizer, listener, &settings);
         });
         let active = || {
@@ -2808,9 +3503,113 @@ mod tests {
     #[test]
     fn cuts_at_a_stop() {
         let stops = [String::from("END"), String::from("\n\n")];
-        let mut filter = StopFilter { stops: &stops, held: String::new(), is_done: false };
+        let mut filter = StopFilter { stops: &stops, held: String::new(), matched: None };
         assert!(filter.push("a E") == "a ");
         assert!(filter.push("x\n") == "Ex");
-        assert!(filter.push("\nrest") == "" && filter.is_done);
+        assert!(filter.push("\nrest") == "" && filter.matched.is_some());
+    }
+
+    #[test]
+    fn splits_muse_channels_on_chat_and_messages() {
+        let tokenizer = crate::tokenizer::muse_tokenizer();
+        // `<|eom|>` (id 2) must NOT stop generation; `<|eot|>` (id 3) MUST stop it.
+        let reply_text = " to=self<|message|>Plan it.<|eom|><|start|>assistant to=user<|message|>Paris.<|eot|>ignored";
+        let tokens = tokenizer.encode(reply_text, false, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let tokenizer = crate::tokenizer::muse_tokenizer();
+            let mut engine = Parrot { says: tokens, can_sample: false, sampling: None };
+            let settings = Settings {
+                model: "muse-30b", format: "W4A8", sampling: Sampling::default(), grammar: None,
+                slots: 1, access: Access::default(), metrics: false, webui: true,
+            };
+            serve_on(&mut engine, &tokenizer, listener, &settings);
+        });
+
+        // 1. OpenAI non-streaming: `self` -> reasoning_content, `user` -> content, zero raw ` to=`.
+        let (status, body) = ask(address, "POST", "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(status == 200, "{body:?}");
+        let msg = body.get("choices").unwrap().as_list().unwrap()[0].get("message").unwrap();
+        assert!(msg.get("reasoning_content").unwrap().as_str() == Some("Plan it."), "{msg:?}");
+        assert!(msg.get("content").unwrap().as_str() == Some("Paris."), "{msg:?}");
+
+        // 2. OpenAI streaming: chunks reassemble into clean reasoning_content + content, zero ` to=`.
+        let mut s = TcpStream::connect(address).unwrap();
+        let req = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        write!(s, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{req}", req.len()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let (_, sse) = raw.split_once("\r\n\r\n").unwrap();
+        let (mut r_acc, mut c_acc) = (String::new(), String::new());
+        for ev in sse.split_terminator("\n\n").filter_map(|it| it.strip_prefix("data: ")) {
+            if ev == "[DONE]" { continue; }
+            let ev = json::parse(ev.as_bytes()).unwrap();
+            let delta = ev.get("choices").unwrap().as_list().unwrap()[0].get("delta").unwrap();
+            if let Some(t) = delta.get("reasoning_content").and_then(|it| it.as_str()) { r_acc.push_str(t); }
+            if let Some(t) = delta.get("content").and_then(|it| it.as_str()) { c_acc.push_str(t); }
+        }
+        assert!(r_acc == "Plan it.", "{r_acc:?}");
+        assert!(c_acc == "Paris.", "{c_acc:?}");
+        assert!(!sse.contains("to=self") && !sse.contains("to=user"), "{sse}");
+
+        // 3. Anthropic `/v1/messages` non-streaming & streaming: only `user` answer, zero ` to=` or reasoning.
+        let mreq = r#"{"model":"muse","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, mbody) = ask(address, "POST", "/v1/messages", mreq);
+        assert!(status == 200, "{mbody:?}");
+        let text = mbody.get("content").unwrap().as_list().unwrap()[0].get("text").unwrap().as_str().unwrap();
+        assert!(text == "Paris.", "{text:?}");
+
+        let mut s2 = TcpStream::connect(address).unwrap();
+        let sreq = r#"{"model":"muse","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        write!(s2, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{sreq}", sreq.len()).unwrap();
+        let mut sraw = String::new();
+        s2.read_to_string(&mut sraw).unwrap();
+        assert!(sraw.contains("HTTP/1.1 200 ") && !sraw.contains("to=self") && !sraw.contains("Plan it."), "{sraw}");
+        let (_, asse) = sraw.split_once("\r\n\r\n").unwrap();
+        let mut a_text = String::new();
+        for line in asse.lines() {
+            if let Some(ev) = line.strip_prefix("data: ") {
+                let ev = json::parse(ev.as_bytes()).unwrap();
+                if let Some(t) = ev.get("delta").and_then(|d| d.get("text")).and_then(|t| t.as_str()) {
+                    a_text.push_str(t);
+                }
+            }
+        }
+        assert!(a_text == "Paris.", "{a_text:?}");
+    }
+
+    #[test]
+    fn muse_grammar_forced_json_chat_streams_and_buffers() {
+        let tokenizer = crate::tokenizer::muse_tokenizer();
+        let json_reply = r#"{"answer":"Paris"}"#;
+        let mut says = tokenizer.encode(json_reply, false, false).unwrap();
+        says.extend(tokenizer.encode("<|eot|>", false, true).unwrap());
+        let schema_fields = r#""response_format":{"type":"json_schema","json_schema":{"name":"cap","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}}}"#;
+
+        // Verify the prompt ends with ` to=user<|message|>` when a grammar is set on a Muse chat.
+        let req_body = format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],{schema_fields}}}");
+        let parsed = parse_completion(req_body.as_bytes(), true).unwrap();
+        let prepared = tokenize(&tokenizer, &parsed).unwrap();
+        let suffix = tokenizer.encode(" to=user<|message|>", false, true).unwrap();
+        assert!(prepared.prompt.ends_with(&suffix), "prompt did not end with ` to=user<|message|>`");
+
+        // Non-streaming and streaming both return the full JSON object in `content` with empty reasoning.
+        for stream in ["false", "true"] {
+            let mut engine = parrot_saying(says.clone());
+            let fields = format!("\"stream\":{stream},{schema_fields}");
+            let [reasoning, content, _, finish] = chat(&mut engine, &tokenizer, &fields).unwrap();
+            assert!(reasoning.is_empty(), "stream={stream} reasoning={reasoning:?}");
+            assert!(content == json_reply, "stream={stream} content={content:?}");
+            assert!(finish == "stop", "stream={stream} finish={finish:?}");
+        }
+
+        // Headerless reply with NO grammar still passes through as content via fallback.
+        for stream in ["false", "true"] {
+            let mut engine = parrot_saying(says.clone());
+            let fields = format!("\"stream\":{stream}");
+            let [reasoning, content, _, finish] = chat(&mut engine, &tokenizer, &fields).unwrap();
+            assert!(reasoning.is_empty() && content == json_reply && finish == "stop", "{reasoning:?} {content:?}");
+        }
     }
 }

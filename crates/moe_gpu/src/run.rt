@@ -1,6 +1,6 @@
 use crate::{Backend,Context};
-use crate::index::{Model,Result};
-use moe_gpu::{cache::Policy,dma::Pipeline,moe_cache_fit_slots,scheduler::Scheduler};
+use crate::index::{Mixer,Model,Result};
+use moe_gpu::{cache::Policy,context,dma::Pipeline,moe_cache_fit_slots,routing::full_softmax,scheduler::Scheduler};
 use std::time::Instant;
 
 #[derive(Default,Clone,Copy)]
@@ -34,9 +34,10 @@ struct Block {
 impl Block {
     fn load(c: &Context, m: &mut Model, layer: usize, np: usize, capacity: usize, full: bool) -> Result<Self> {
         let mut b = Self::default();
-        let (h,f,mx) = (m.hidden,m.ff,m.mx());
+        let (h,mx,latent) = (m.hidden,m.mx(),m.latent);
+        let (f,prenorm,dense) = (m.geometry.shared_ff,m.geometry.prenorm,m.dense_ff(layer));
         b.routed = m.blocks.iter().position(|&i| i == layer);
-        let recurrent = m.has(&format!("blk.{layer}.ssm_a.weight"));
+        let recurrent = m.mixer(layer) == Some(Mixer::Mamba);
         let has_ff = m.has(&format!("blk.{layer}.ffn_norm.weight"));
         let experts = m.experts;
         let mut load = |name: &str,x: usize,y: usize| Matrix::load(c,m,&format!("blk.{layer}.{name}"),x,y);
@@ -68,21 +69,24 @@ impl Block {
             b.fmix = load("hc_ffn_mix.weight",3,3)?.addr;
             b.fwrite = load("hc_ffn_write.weight",3,1)?.addr;
             if b.routed.is_none() {
-                b.up = load("ffn_up.weight",h,12288)?;
-                b.down = load("ffn_down.weight",12288,h)?;
+                b.up = load("ffn_up.weight",h,dense)?;
+                b.down = load("ffn_down.weight",dense,h)?;
             }
         }
-        if mx { b.fnorm = load("ffn_norm.weight",h,1)?.addr; }
+        if prenorm { b.fnorm = load("ffn_norm.weight",h,1)?.addr; }
         if b.routed.is_some() {
             b.router = load("ffn_gate_inp.weight",h,experts)?;
+            // Without hyper-connections, the router reads what the experts do.
+            if !mx { b.pre = b.fnorm; }
+            if f == 0 { return Ok(b); }
             b.up = load("ffn_up_shexp.weight",h,f)?;
             b.down = load("ffn_down_shexp.weight",f,h)?;
             if mx {
                 b.bias = load("exp_probs_b.bias",experts,1)?.addr;
-                b.reduce = load("ffn_latent_down.weight",h,768)?;
-                b.expand = load("ffn_latent_up.weight",768,h)?;
+                b.reduce = load("ffn_latent_down.weight",h,latent)?;
+                b.expand = load("ffn_latent_up.weight",latent,h)?;
                 b.pre = load("ffn_pre_exp_norm.weight",h,1)?.addr;
-                b.post = load("ffn_routed_norm.weight",768,1)?.addr;
+                b.post = load("ffn_routed_norm.weight",latent,1)?.addr;
                 b.shortcut = load("hc_moe_read.weight",3,1)?.addr;
             } else {
                 b.shared_gate = load("ffn_gate_shexp.weight",h,f)?;
@@ -94,7 +98,7 @@ impl Block {
 }
 
 pub(crate) struct Graph {
-    np: usize, capacity: usize, eps: u64, full: bool,
+    np: usize, capacity: usize, vocab: usize, eps: u64, full: bool,
     blocks: Vec<Block>, head: Matrix, readout: u64, final_norm: u64,
     argmax: u64, partial: u64, reply: u64, resume: u64,
     dense: u64, norm: u64, route: u64, scatter: u64, pack: u64,
@@ -111,9 +115,8 @@ impl Graph {
         let mut readout = 0;
         let mut final_norm = 0;
         if full {
-            m.trunk()?;
-            for i in 0..40 { blocks.push(Block::load(c,m,i,np,capacity,true)?); }
-            head = Matrix::load(c,m,"output.weight",3072,262144)?;
+            for i in 0..m.geometry.layers { blocks.push(Block::load(c,m,i,np,capacity,true)?); }
+            head = Matrix::load(c,m,"output.weight",3072,m.geometry.vocab)?;
             readout = Matrix::load(c,m,"hc_head_read.weight",3,1)?.addr;
             final_norm = Matrix::load(c,m,"output_norm.weight",3072,1)?.addr;
         } else {
@@ -121,8 +124,11 @@ impl Graph {
             blocks.push(Block::load(c,m,layer,np,capacity,false)?);
         }
         let buf = |width: usize| c.alloc(4*np*width);
+        let h = m.hidden.max(3072);
+        let shared = m.geometry.shared_ff;
+        let wide = (0..m.geometry.layers).map(|i| m.dense_ff(i)).fold(shared.max(16896),|a,b| a.max(b));
         Ok(Self {
-            np,capacity,eps:m.eps.to_bits() as u64,full,blocks,head,readout,final_norm,
+            np,capacity,vocab:m.geometry.vocab,eps:m.eps.to_bits() as u64,full,blocks,head,readout,final_norm,
             argmax:c.symbol(b"moe_argmax_f32\0")?, partial:buf(256*3)?, reply:buf(3+2)?,
             resume:c.symbol(b"moe_resume\0")?,
             dense:c.symbol(b"moe_dense\0")?, norm:c.symbol(b"moe_norm\0")?,
@@ -130,9 +136,9 @@ impl Graph {
             pack:c.symbol(b"moe_pack_a8\0")?, hc:c.symbol(b"moe_hc\0")?,
             conv:c.symbol(b"moe_conv\0")?, delta:c.symbol(b"moe_delta\0")?,
             attention:c.symbol(b"moe_attention\0")?,
-            streams:buf(9216)?,x:buf(3073)?,shortcut:buf(3072)?,out:buf(3072)?,
-            mid:buf(16896)?,aux:buf(4096)?,shared:buf(3072)?,
-            logits:buf(if full {262144} else {512})?,weights:buf(10)?,latent:buf(768)?,
+            streams:buf(9216)?,x:buf(h+1)?,shortcut:buf(h)?,out:buf(h)?,
+            mid:buf(wide)?,aux:buf(shared.max(4096))?,shared:buf(h)?,
+            logits:buf(if full {m.geometry.vocab} else {512})?,weights:buf(10)?,latent:buf(m.latent)?,
             q:buf(4096)?,k:buf(9216)?,v:buf(4608)?,gate:buf(1536)?,alpha:buf(24)?,beta:buf(72)?,
         })
     }
@@ -185,10 +191,12 @@ impl Graph {
             self.mm(c,b.down,self.mid,self.shared,0,0)?;
         } else {
             c.launch(self.pack,self.np*m.hidden/32,1,32,&[self.x,d.input])?;
-            self.mm(c,b.up,self.x,self.mid,0,0)?;
-            self.mm(c,b.shared_gate,self.x,self.aux,2,self.mid)?;
-            self.mm(c,b.shared_score,self.x,self.gate,0,0)?;
-            self.mm(c,b.down,self.aux,self.shared,3,self.gate)?;
+            if m.geometry.shared_ff != 0 {
+                self.mm(c,b.up,self.x,self.mid,0,0)?;
+                self.mm(c,b.shared_gate,self.x,self.aux,2,self.mid)?;
+                self.mm(c,b.shared_score,self.x,self.gate,0,0)?;
+                self.mm(c,b.down,self.aux,self.shared,3,self.gate)?;
+            }
             c.zeros(d.output,n*m.latent*4)?;
         }
         self.project(pipe,b,layer,probe)
@@ -206,6 +214,14 @@ impl Graph {
             for chunk in raw.chunks_exact(4) {
                 ids.push(i32::from_le_bytes([chunk[0],chunk[1],chunk[2],chunk[3]]));
             }
+            if !d.model.geometry.normalized {
+                let raw = d.c.read(self.logits,self.np*d.model.experts*4)?;
+                let logits: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
+                let weights = full_softmax(&logits,&ids,k,d.model.scale).ok_or("bad router output")?;
+                let mut bytes = Vec::with_capacity(weights.len()*4);
+                for w in weights { bytes.extend_from_slice(&w.to_le_bytes()); }
+                d.c.write(self.weights,&bytes)?;
+            }
             pipe.driver_mut().route_reads += 1;
             pipe.submit(layer,k,&ids).map_err(|e| format!("dispatch {layer}: {e:?}"))?;
         }
@@ -214,9 +230,9 @@ impl Graph {
         let dst = if m.mx() { self.latent } else { self.out };
         c.zeros(dst,self.np*m.latent*4)?;
         c.launch(self.scatter,(m.latent+255)/256,self.np,256,&[dst,d.output,self.weights,
-            if m.mx() {0} else {self.shared},m.latent as u64,k as u64])?;
+            if m.mx() || m.geometry.shared_ff == 0 {0} else {self.shared},m.latent as u64,k as u64])?;
         if m.mx() {
-            self.rms(c,self.latent,b.post,self.latent,768,1)?;
+            self.rms(c,self.latent,b.post,self.latent,m.latent,1)?;
             self.mm(c,b.expand,self.latent,self.out,4,self.shared)?;
         }
         Ok(())
@@ -263,7 +279,7 @@ impl Graph {
             self.mix(c,self.x,self.readout,0)?;
             self.rms(c,self.x,self.final_norm,self.x,3072,1)?;
             self.mm(c,self.head,self.x,self.logits,0,0)?;
-            (self.logits,262144)
+            (self.logits,self.vocab)
         } else { (self.out,d.model.hidden) };
         c.launch(self.argmax,256,self.np,256,&[ptr,self.partial,self.reply,width as u64,0])?;
         c.launch(self.argmax,1,self.np,256,&[ptr,self.partial,self.reply,256,1])
@@ -350,6 +366,7 @@ pub fn execute() -> Result<()> {
     let mut tokens = None;
     let mut receipt = None;
     let mut repeats = 1;
+    let mut ctx = 0;
     let mut i = 1;
     while i < args.len() {
         let flag = &args[i];
@@ -361,6 +378,7 @@ pub fn execute() -> Result<()> {
             "-m" | "--model" => path = args.get(i).ok_or("missing model")?,
             "-np" => np = arg(&args,i)?,
             "-n" | "--n-predict" => steps = arg(&args,i)?,
+            "-c" | "--ctx" => ctx = arg(&args,i)?,
             "--repeat" => repeats = arg(&args,i)?,
             "--layer" => layer = Some(arg(&args,i)?),
             "--token" => seed = arg(&args,i)?,
@@ -384,25 +402,32 @@ pub fn execute() -> Result<()> {
             steps = value.parse::<usize>().map_err(|_| "with a prompt --tokens is a count")?;
         }
     }
-    if path.is_empty() || !(1..=8).contains(&np) || !(1..=256).contains(&steps) || seed >= 262144 || limit > 65536 || !(1..=32).contains(&repeats) || recycle > 256 {
-        return Err("usage: -m MODEL (-p TEXT | --tokens ID,ID | --layer N) [-np 1..8] [-n 1..256] [--moe-cache-fit] [--cache-mib N] [--host-cache-mib N | --disk-stream] [--warmup] [--receipt FILE]".into());
+    let slots_fit = (1..=8).contains(&np);
+    if slots_fit {
+        let limit = context::resolve(np,ctx)?;
+        if steps > limit { return Err(format!("{steps} steps don't fit in a context of {limit}. `--ctx` sets its size")); }
+    }
+    if path.is_empty() || !slots_fit || steps == 0 || seed >= 262144 || limit > 65536 || !(1..=32).contains(&repeats) || recycle > 256 {
+        return Err("usage: -m MODEL (-p TEXT | --tokens ID,ID | --layer N) [-np 1..8] [-n N] [-c POSITIONS] [--moe-cache-fit] [--cache-mib N] [--host-cache-mib N | --disk-stream] [--warmup] [--receipt FILE]".into());
     }
     if !prompts.is_empty() || tokens.is_some() || receipt.is_some() {
         if layer.is_some() || partial || repeats != 1 || recycle != 0 {
             return Err("generation and block benchmark options cannot be combined".into());
         }
         let config = crate::MoeCliConfig {
-            model:path,prompt:prompts.first().copied(),tokens,n:steps,np,cache_mib:limit,receipt,
+            model:path,prompt:prompts.first().copied(),tokens,n:steps,np,ctx,cache_mib:limit,receipt,
         };
         return crate::generate::generate(config,&prompts,index_only,host_limit,warmup);
     }
     if warmup { return Err("--warmup requires generation".into()); }
     let m = Model::open(path,layer,partial)?;
-    println!("tensors={} partial={} experts={} top_k={} page_bytes={}",m.tensors,m.partial,m.experts,m.k,m.width());
+    let g = &m.geometry;
+    println!("arch={} layers={} routed={} attention={} tensors={} partial={} experts={} top_k={} page_bytes={}",g.arch,g.layers,m.blocks.len(),
+        (0..g.layers).filter(|&i| m.mixer(i) == Some(Mixer::Attention)).count(),m.tensors,m.partial,m.experts,m.k,m.width());
     if index_only { return Ok(()); }
     if !fit { return Err("pass --moe-cache-fit to run".into()); }
     let full = layer.is_none();
-    if full && !m.mx() { return Err("Qwen requires --layer for a block benchmark".into()); }
+    if full && !m.mx() { return Err(format!("`{}` requires --layer for a block benchmark",m.geometry.arch)); }
     let (graph,mut pipe,_,_) = prepare(m,np,steps,full,limit,host_limit.or(Some(0)))?;
     for pass in 0..repeats {
         decode(&graph,&mut pipe,np,steps,seed,recycle,pass)?;
@@ -414,6 +439,15 @@ pub(crate) fn prepare(mut m: Model,np: usize,steps: usize,full: bool,limit: usiz
     -> Result<(Graph,Pipeline<Backend>,usize,usize)> {
     let c = Context::open()?;
     let before = c.free()?;
+    if full {
+        m.trunk()?;
+        // Say so before loading 95B parameters rather than after.
+        let blocks = (0..m.geometry.layers).filter(|&i| m.mixer(i) == Some(Mixer::Attention)).count();
+        let kv = context::kv_bytes(np,steps,blocks).ok_or("KV size overflow")?;
+        if kv > before.saturating_sub(4<<30) {
+            return Err(format!("{np} slots of {steps} positions need {} MiB of KV, and the GPU has {} MiB free",kv>>20,before>>20));
+        }
+    }
     let graph = Graph::new(&c,&mut m,np,steps,full)?;
     let (layers,e,width) = (m.blocks.len(),m.experts,m.width());
     let d = Backend::new(c,m,np,host_limit)?;

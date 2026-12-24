@@ -1,0 +1,188 @@
+//! Constant shell only. All model and conversation data comes through the authenticated API.
+// Hash the exact bytes between each pair of tags (including newlines) with openssl dgst -sha256 -binary | openssl base64.
+pub const HEADERS: &str = "Content-Security-Policy: default-src 'none'; \
+    script-src 'sha256-rvs0E9kSSCgrVsSqrIq0PEvlYAPa2VR0Q7IpGnpTvpw='; style-src 'sha256-wNEzNC8VA1FizoaUhezV+d474WZt/64KjzOH11aLhmk='; \
+    connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\n";
+
+pub const HTML: &str = r#"<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama.rattle · Chat</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--line:#30363d;--ink:#f0f6fc;--dim:#a1acb8;--accent:#f0883e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main{margin:auto;width:min(100% - 32px,780px);height:100vh;height:100dvh;display:flex;flex-direction:column}
+header,footer,.row{display:flex;align-items:center;gap:14px}
+header{padding:18px 0;border-bottom:1px solid var(--line)}
+strong,output,#model,article b{font:600 14px ui-monospace,Consolas,monospace}
+strong{font-size:18px;letter-spacing:-.6px}
+span,article b{color:var(--accent)}
+#model{margin-right:auto;color:var(--dim);overflow-wrap:anywhere;font-size:12px}
+button,input,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;padding:9px 12px;background:var(--panel)}
+button,summary{cursor:pointer;font-size:14px;font-weight:600}
+button:hover:enabled{border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+summary,label,footer,aside{color:var(--dim);font-size:14px}
+details{padding:12px 0}
+details .row{padding:12px 2px 2px}
+label{flex:1;min-width:0}
+input{margin-top:6px;width:100%;font-size:16px}
+#log{overflow:auto;min-height:0;flex:1;padding:0 4px;scrollbar-width:thin}
+article{margin:20px 0 28px;overflow-wrap:anywhere}
+article.user b{color:var(--dim)}
+article div,aside{white-space:pre-wrap;margin-top:6px}
+#intro{text-align:center;margin:auto 0 24px}
+h1{font-size:clamp(26px,4vw,36px);font-weight:550;letter-spacing:-1px;margin:12px 0}
+#log:empty{display:none}
+#log:not(:empty)+#intro{display:none}
+#log:empty~form{margin-bottom:auto}
+form{padding-top:12px}
+.composer{padding:10px;background:var(--panel);border:1px solid var(--line);border-radius:16px;align-items:flex-end}
+.composer:focus-within{border-color:var(--accent)}
+textarea{flex:1;resize:none;min-width:0;border:0;outline:none!important;padding:6px;background:transparent;max-height:22vh}
+#send{background:var(--accent);color:var(--bg);border:0;padding:10px 19px}
+footer{justify-content:space-between;min-height:46px;padding:6px 4px 12px}
+output{white-space:nowrap;font-size:13px}
+#status{overflow-wrap:anywhere}
+@media(max-width:550px){header{flex-wrap:wrap;gap:8px;padding:12px 0}#model{order:3;width:100%}strong{margin-right:auto}
+details .row{display:block}label{display:block;margin-bottom:8px}.composer{gap:4px}footer{font-size:12px}}
+</style>
+</head><body><main>
+<header><strong>llama<span>.</span>rattle</strong><div id="model">Loading model…</div><button id="clear" disabled>Clear</button></header>
+<details id="settings"><summary>System prompt and API key</summary>
+<div class="row">
+<label>System prompt<input id="system" placeholder="Optional instructions" autocomplete="off"></label>
+<label>API key<input id="key" type="password" placeholder="Optional · this page only" autocomplete="off"></label>
+</div></details>
+<section id="log" role="log" aria-label="Conversation"></section>
+<div id="intro">
+<svg width="66" height="44" viewBox="0 0 66 44" aria-hidden="true">
+<path stroke="var(--accent)" stroke-width="5" stroke-linecap="round" d="M4 19v6m10-13v20m10-28v36m10-24v12m10-20v28m10-22v16m10-11v6"/>
+</svg>
+<h1>Chat with your model</h1>
+</div>
+<form>
+<div class="row composer">
+<textarea id="prompt" rows="2" aria-label="Message" placeholder="Write a message…" required></textarea>
+<button id="send">Send</button><button id="stop" type="button" hidden>Stop</button>
+</div>
+<footer><div id="status" role="status">Shift + Enter for a new line</div><output id="rate">— tok/s</output></footer>
+</form>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const log = $('log'), promptBox = $('prompt'), key = $('key'), form = document.querySelector('form');
+const historyItems = [], hint = 'Shift + Enter for a new line';
+let controller, model;
+const headers = () => key.value ? {Authorization:'Bearer ' + key.value} : {};
+async function api(path, options = {}) {
+  const res = await fetch(path, {cache:'no-store', redirect:'error', ...options});
+  if (res.status === 401) {
+    $('model').textContent = 'API key required';
+    $('settings').open = true;
+    throw Error('Enter a valid API key above.');
+  }
+  if (!res.ok) throw Error((await res.json()).error?.message || res.statusText);
+  return res;
+}
+async function connect(signal) {
+  const data = await (await api('/v1/models', {headers:headers(), signal})).json();
+  model = data.data[0].id;
+  $('model').textContent = model;
+}
+function message(role, text) {
+  const item = document.createElement('article'); item.className = role;
+  for (const tag of ['b','aside','div']) item.append(document.createElement(tag));
+  item.firstChild.textContent = role === 'user' ? 'You' : 'Assistant';
+  item.lastChild.textContent = text;
+  log.append(item);
+  log.scrollTop = log.scrollHeight;
+  return item;
+}
+async function stream(res, item) {
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '', start, count = 0;
+  while (true) {
+    const {value, done} = await reader.read();
+    if (done) throw Error('The stream ended early.');
+    const lines = (buffer + value).split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') return;
+      const event = JSON.parse(data);
+      if (event.error) throw Error(event.error.message);
+      const delta = event.choices[0]?.delta;
+      const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+      if (delta?.reasoning_content) item.children[1].append(delta.reasoning_content);
+      if (delta?.content) item.lastChild.append(delta.content);
+      if (follow) log.scrollTop = log.scrollHeight;
+      start ??= performance.now();
+      count += event.tokens?.length || 0;
+      const rate = event.timings?.predicted_per_second ?? (count-1)*1000/Math.max(1,performance.now()-start);
+      if (count > 1 || event.timings) $('rate').textContent = rate.toFixed(1) + ' tok/s';
+    }
+  }
+}
+function busy(active) {
+  $('send').hidden = active; $('stop').hidden = !active;
+  $('clear').disabled = active || !log.childElementCount;
+  key.disabled = $('system').disabled = promptBox.disabled = active;
+}
+form.onsubmit = async e => {
+  e.preventDefault();
+  const content = promptBox.value.trim();
+  if (!content || controller) return;
+  controller = new AbortController();
+  const {signal} = controller;
+  busy(true);
+  $('status').textContent = 'Generating…';
+  $('rate').textContent = '— tok/s';
+  const user = {role:'user', content}, system = $('system').value.trim();
+  const messages = [...historyItems, user];
+  if (system) messages.unshift({role:'system', content:system});
+  let reply;
+  try {
+    if (!model) await connect(signal);
+    const res = await api('/v1/chat/completions', {method:'POST', signal,
+      headers:{...headers(), 'Content-Type':'application/json'}, body:JSON.stringify({model, messages, stream:true})});
+    $('settings').open = false;
+    message('user', content);
+    promptBox.value = '';
+    reply = message('assistant', '');
+    await stream(res, reply);
+    if (!reply.lastChild.textContent) throw Error('No answer returned. Try a shorter prompt.');
+    $('status').textContent = hint;
+  } catch (err) {
+    $('status').textContent = signal.aborted ? 'Stopped' : err.message;
+    if (reply && !reply.lastChild.textContent) {
+      reply.previousSibling.remove();
+      reply.remove();
+      promptBox.value = content;
+    }
+  } finally {
+    if (reply?.lastChild.textContent) historyItems.push(user, {role:'assistant', content:reply.lastChild.textContent});
+    controller = null;
+    busy(false); promptBox.focus();
+  }
+};
+$('stop').onclick = () => controller?.abort();
+$('clear').onclick = () => {
+  log.replaceChildren(); historyItems.length = 0;
+  $('rate').textContent = '— tok/s';
+  $('status').textContent = hint;
+  busy(false); promptBox.focus();
+};
+promptBox.onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+};
+connect().catch(err => {
+  if (!controller && !model) $('status').textContent = err.message;
+  if ($('model').textContent === 'Loading model…') $('model').textContent = 'Unavailable';
+});
+</script></body></html>
+"#;

@@ -6,6 +6,7 @@ rattle_library(
     deps = [
         "//crates/cli:cli_core",
         "//crates/format",
+        "//crates/model_registry",
         "//crates/ggml_quants",
         "@rattle//library/std",
     ],

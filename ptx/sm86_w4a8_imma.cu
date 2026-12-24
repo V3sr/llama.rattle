@@ -138,48 +138,57 @@ __device__ __forceinline__ void gemv(
     float * __restrict__ c_out,
     int N,
     int K,
-    int split_k, int* ids = nullptr, int softcap = 0, float* logits = nullptr)
+    int* ids = nullptr, int softcap = 0, float* logits = nullptr)
 {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int groupID = lane >> 2;
     const int tidx = lane & 3;
 
-    const int n_tile = SPLIT_K ? (int)blockIdx.x : (Fuse ? warp_id : (int)blockIdx.x * 4 + warp_id);
+    const int n_tile = Fuse ? warp_id : (int)blockIdx.x * 4 + warp_id;
     const int n_row = n_tile * 8 + groupID;
     if (n_tile * 8 >= N) return;
 
     const int n_groups = K >> 8;
-    const int sk = SPLIT_K ? warp_id : 0;
-    const int eff_sk = SPLIT_K ? 4 : split_k;
-    const int g_per = (n_groups + eff_sk - 1) / eff_sk;
-    const int g_beg = sk * g_per;
-    const int g_end = min(n_groups, g_beg + g_per);
+    // Match persistent<16, true>: one warp owns the tile and folds
+    // four contiguous K ranges in order without a cross-warp reduction.
+    const int width = (n_groups + 3) / 4;
+    int boundary = width;
+    float total = 0.f;
 
     float acc_f[1];
     #pragma unroll
     for (int m = 0; m < 1; ++m) acc_f[m] = 0.0f;
 
-    if (g_beg < g_end) {
+    if (n_groups > 0) {
         const int32_t * a_i32 = reinterpret_cast<const int32_t *>(a_q);
         const int K_i32 = K >> 2;
         const size_t tile_base = (size_t)n_tile * n_groups;
         const uint4 * w_base = b_packed_u4 + tile_base * 64ULL + lane;
         const uint32_t * so_base = b_so_u32 + tile_base * 8ULL + groupID;
 
-        uint4 w0 = __ldcs(w_base + (size_t)g_beg * 64ULL);
-        uint4 w1 = __ldcs(w_base + (size_t)g_beg * 64ULL + 32ULL);
-        uint32_t so_raw = __ldcs(so_base + (size_t)g_beg * 8ULL);
+        uint4 w0 = __ldcs(w_base);
+        uint4 w1 = __ldcs(w_base + 32ULL);
+        uint32_t so_raw = __ldcs(so_base);
 
+        // Pipeline two independent uint4 pairs ahead on long projections.
+        constexpr int lead = 2;
+        uint4 next0{}, next1{};
+        uint32_t next_so = 0;
+        if (1 < n_groups) {
+            next0 = __ldcs(w_base + 64ULL);
+            next1 = __ldcs(w_base + 64ULL + 32);
+            next_so = __ldcs(so_base + 8ULL);
+        }
         #pragma unroll 2
-        for (int g = g_beg; g < g_end; ++g) {
-            uint4 nw0, nw1;
+        for (int g = 0; g < n_groups; ++g) {
+            uint4 nw0{}, nw1{};
             uint32_t nso_raw = 0u;
-            if (g + 1 < g_end) {
-                const uint4 * nxt_w = w_base + (size_t)(g + 1) * 64ULL;
+            if (g + lead < n_groups) {
+                const uint4 * nxt_w = w_base + (size_t)(g + lead) * 64ULL;
                 nw0 = __ldcs(nxt_w);
                 nw1 = __ldcs(nxt_w + 32ULL);
-                nso_raw = __ldcs(so_base + (size_t)(g + 1) * 8ULL);
+                nso_raw = __ldcs(so_base + (size_t)(g + lead) * 8ULL);
             }
 
             const uint32_t words[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
@@ -211,28 +220,20 @@ __device__ __forceinline__ void gemv(
                 acc_f[m] = fmaf(so.x * sa_g, fmaf(so.y, xsum, (float)dot), acc_f[m]);
             }
 
-            w0 = nw0; w1 = nw1; so_raw = nso_raw;
+            if constexpr (SPLIT_K) {
+                if (g + 1 == boundary || g + 1 == n_groups) {
+                    total = boundary == width ? acc_f[0] : __fadd_rn(total, acc_f[0]);
+                    acc_f[0] = 0.f;
+                    boundary += width;
+                }
+            }
+            w0 = next0; w1 = next1; so_raw = next_so;
+            next0 = nw0; next1 = nw1; next_so = nso_raw;
         }
     }
 
     if constexpr (SPLIT_K) {
-
-        __shared__ float smem_sk[4][1][8];
-        if (tidx == 0) {
-            #pragma unroll
-            for (int m = 0; m < 1; ++m) smem_sk[warp_id][m][groupID] = acc_f[m];
-        }
-        __syncthreads();
-        if (warp_id == 0 && tidx == 0 && n_row < N) {
-            #pragma unroll
-            for (int m = 0; m < 1; ++m) {
-                float s = smem_sk[0][m][groupID];
-                s += smem_sk[1][m][groupID];
-                s += smem_sk[2][m][groupID];
-                s += smem_sk[3][m][groupID];
-                c_out[(size_t)m * N + n_row] = s;
-            }
-        }
+        if (tidx == 0 && n_row < N) c_out[n_row] = total;
     } else if constexpr (Head) {
         float val = acc_f[0];
         if (softcap) val = 20.f * tanhf(val * (0.19611613513818404f / 20.f));
@@ -259,14 +260,14 @@ extern "C" __global__ void __launch_bounds__(128, 8) w4a8_gemv(
     const int8_t* codes, const uint16_t* scales, const float* sums,
     const uint4* packed, const uint32_t* so, float* out, int n, int k)
 {
-    gemv<false>(codes, reinterpret_cast<const half*>(scales), sums, packed, so, out, n, k, 1);
+    gemv<false>(codes, reinterpret_cast<const half*>(scales), sums, packed, so, out, n, k);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 8) w4a8_gemv_split(
     const int8_t* codes, const uint16_t* scales, const float* sums,
     const uint4* packed, const uint32_t* so, float* out, int n, int k)
 {
-    gemv<true>(codes, reinterpret_cast<const half*>(scales), sums, packed, so, out, n, k, 4);
+    gemv<true>(codes, reinterpret_cast<const half*>(scales), sums, packed, so, out, n, k);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 8) lm_head_one(
@@ -275,42 +276,53 @@ extern "C" __global__ void __launch_bounds__(128, 8) lm_head_one(
     const int* step, float* logits)
 {
     int offset = (step[3]-1)*k;
-    gemv<false, true>(codes+offset, reinterpret_cast<const half*>(scales)+offset/256, sums+offset/256, packed, so, out, n, k, 1, ids, softcap, logits);
+    gemv<false, true>(codes+offset, reinterpret_cast<const half*>(scales)+offset/256, sums+offset/256, packed, so, out, n, k, ids, softcap, logits);
 }
 
 // One CTA per 256-channel quantization group. Each warp evaluates
-// eight gate and eight up channels, with no global FP32 intermediate.
-extern "C" __global__ void __launch_bounds__(1024, 1) w4a8_swiglu_one(
+// two sets of eight channels, with one scale across both halves.
+extern "C" __global__ void __launch_bounds__(512, 2) w4a8_swiglu_one(
     const int8_t* codes, const uint16_t* scales, const float* sums,
     const uint4* packed, const uint32_t* so, int k, int ff,
     int8_t* dst, half* sc, float* total)
 {
-    __shared__ int peaks[32], totals[32];
+    __shared__ int peaks[16], totals[16];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    float gate, up = 0.f;
+    // Keep completed values out of the weight-prefetch register window.
+    // Each thread reads only its own slots.
+    __shared__ float values[2][512];
     #pragma unroll 1
-    for (int part = 0; part < 2; ++part) {
-        gate = up;
-        const size_t tile = size_t(blockIdx.x * 256 + part * ff) / 8 * (k / 256);
-        gemv<false, false, true>(codes, reinterpret_cast<const half*>(scales), sums,
-            packed + tile*64, so + tile*8, &up, 256, k, 1);
+    for (int h = 0; h < 2; ++h) {
+        float gate, up = 0.f;
+        #pragma unroll 1
+        for (int part = 0; part < 2; ++part) {
+            gate = up;
+            const size_t tile = size_t(blockIdx.x * 256 + h * 128 + part * ff) / 8 * (k / 256);
+            gemv<false, false, true>(codes, reinterpret_cast<const half*>(scales), sums,
+                packed + tile*64, so + tile*8, &up, 128, k);
+        }
+        values[h][threadIdx.x] = (gate / (1.f + expf(-gate))) * up;
     }
-    // Keep both projections in registers. Each warp contributes eight
-    // channels, with one writer per group of four identical lanes.
-    float y = (gate / (1.f + expf(-gate))) * up;
-    int peak = __reduce_max_sync(0xffffffff, __float_as_int(fabsf(y)));
+    float y[2] = {values[0][threadIdx.x], values[1][threadIdx.x]};
+    int peak = max(__float_as_int(fabsf(y[0])), __float_as_int(fabsf(y[1])));
+    peak = __reduce_max_sync(0xffffffff, peak);
     if (!lane) peaks[warp] = peak;
     __syncthreads();
-    float amax = __int_as_float(__reduce_max_sync(0xffffffff, peaks[lane]));
+    float amax = __int_as_float(__reduce_max_sync(0xffffffff, lane < 16 ? peaks[lane] : 0));
     half scale = __float2half_rn(fmaxf(amax*(1.f/127.f),0x1p-24f));
     if (!threadIdx.x) sc[blockIdx.x] = scale;
-    int q = max(-127,min(127,__float2int_rn(y*(1.f/__half2float(scale)))));
-    if (!(lane % 4)) dst[blockIdx.x*256 + threadIdx.x/4] = q;
-    int sum = __reduce_add_sync(0xffffffff, lane % 4 ? 0 : q);
+    int sum = 0;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        int q = max(-127,min(127,__float2int_rn(y[h]*(1.f/__half2float(scale)))));
+        if (!(lane % 4)) dst[blockIdx.x*256 + h*128 + threadIdx.x/4] = q;
+        sum += q;
+    }
+    sum = __reduce_add_sync(0xffffffff, lane % 4 ? 0 : sum);
     if (!lane) totals[warp] = sum;
     __syncthreads();
     if (!warp) {
-        int all = __reduce_add_sync(0xffffffff, totals[lane]);
+        int all = __reduce_add_sync(0xffffffff, lane < 16 ? totals[lane] : 0);
         if (!lane) total[blockIdx.x] = float(all);
     }
 }
@@ -433,6 +445,10 @@ __device__ __forceinline__ void persistent(Args a, Plan p, uint4 (*buf)[M <= 16 
         float acc[V][R][4] = {};
         float total[R][4] = {};
         stage<M, V1_WIDE>(buf[0], q, groups, 0);
+        if constexpr (M == 16) {
+            if (groups > 1) stage<M, V1_WIDE>(buf[1], q, groups, 1);
+            else cp_async_commit();
+        }
         [[maybe_unused]] int boundary = width;
         [[maybe_unused]] uint4 p_lo{}, p_hi{};
         [[maybe_unused]] uint2 p_meta{};
@@ -442,11 +458,16 @@ __device__ __forceinline__ void persistent(Args a, Plan p, uint4 (*buf)[M <= 16 
         }
         #pragma unroll 1
         for (int g = 0; g < groups; ++g) {
-            const int cur = g & 1;
-
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            const int cur = M == 16 ? g % 3 : g & 1;
+            cp_async_wait<M == 16 ? 1 : 0>();
             __syncthreads();
-            if (g + 1 < groups) stage<M, V1_WIDE>(buf[cur ^ 1], q, groups, g + 1);
+            if constexpr (M == 16) {
+                // The barrier retires all readers before a stage is recycled.
+                if (g + 2 < groups) stage<M, V1_WIDE>(buf[(g+2)%3], q, groups, g + 2);
+                else cp_async_commit();
+            } else if (g + 1 < groups) {
+                stage<M, V1_WIDE>(buf[cur ^ 1], q, groups, g + 1);
+            }
             if constexpr ((Split && M <= 32) || V1_WIDE) {
                 if (has0) {
                     const uint4 cur_lo = p_lo, cur_hi = p_hi;
@@ -519,23 +540,31 @@ __device__ __forceinline__ void persistent_argmax(Args a, Plan p, float inv_cap_
         [[maybe_unused]] uint4 p_lo{}, p_hi{};
         [[maybe_unused]] uint2 p_meta{};
         [[maybe_unused]] const bool has0 = (warp < work.count);
-        if constexpr (V1) {
-            if (has0) load_w_tile<true>(b, a.so, work.first + warp, groups, 0, lane, pair, p_lo, p_hi, p_meta);
+        const bool has1 = warp + p.warps < work.count;
+        if constexpr (M == 16) {
+            if (groups > 1) stage<16>(buf[1], q, groups, 1);
+            else cp_async_commit();
+            if (has0) load_w_tile<false>(b, a.so, work.first + warp, groups, 0, lane, pair, p_lo, p_hi, p_meta);
         }
         #pragma unroll 1
         for (int g = 0; g < groups; ++g) {
-            const int cur = g & 1;
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            const int cur = M == 16 ? g % 3 : g & 1;
+            cp_async_wait<M == 16 ? 1 : 0>();
             __syncthreads();
-            if (g + 1 < groups) stage<M, V1>(buf[cur ^ 1], q, groups, g + 1);
-            if constexpr (V1) {
+            if constexpr (M == 16) {
+                if (g + 2 < groups) stage<16>(buf[(g+2)%3], q, groups, g + 2);
+                else cp_async_commit();
+                // Alternate projections so each load overlaps the other dot product.
+                uint4 lo{}, hi{};
+                uint2 meta{};
+                if (has1) load_w_tile<false>(b, a.so, work.first + warp + p.warps, groups, g, lane, pair, lo, hi, meta);
                 if (has0) {
-                    const uint4 cur_lo = p_lo, cur_hi = p_hi;
-                    const uint2 cur_meta = p_meta;
-                    if (g + 1 < groups) load_w_tile<true>(b, a.so, work.first + warp, groups, g + 1, lane, pair, p_lo, p_hi, p_meta);
-                    compute_tile_v<R>(acc[0], buf[cur], cur_lo, cur_hi, cur_meta, a.sa, a.sum, groups, g, lane, row);
+                    compute_tile_v<R>(acc[0], buf[cur], p_lo, p_hi, p_meta, a.sa, a.sum, groups, g, lane, row);
+                    if (g + 1 < groups) load_w_tile<false>(b, a.so, work.first + warp, groups, g + 1, lane, pair, p_lo, p_hi, p_meta);
                 }
+                if (has1) compute_tile_v<R>(acc[1], buf[cur], lo, hi, meta, a.sa, a.sum, groups, g, lane, row);
             } else {
+                if (g + 1 < groups) stage<M>(buf[cur ^ 1], q, groups, g + 1);
                 #pragma unroll
                 for (int v = 0; v < 2; ++v) {
                     const int rel = warp + v * p.warps;
@@ -611,7 +640,7 @@ extern "C" __global__ void __launch_bounds__(1024, 1) w4a8_swiglu16(
     const uint4* weights, const uint32_t* metadata, int width, int ff,
     int8_t* dst, half* dst_scale, float* dst_sum)
 {
-    __shared__ uint4 stages[2][256];
+    __shared__ uint4 stages[3][256];
     __shared__ float values[16][256];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int col = 32 * blockIdx.x + warp;
@@ -622,18 +651,21 @@ extern "C" __global__ void __launch_bounds__(1024, 1) w4a8_swiglu16(
     uint4 lo, hi;
     uint2 meta;
     stage<16, true>(stages[0], input, groups, 0);
+    if (groups > 1) stage<16, true>(stages[1], input, groups, 1);
+    else cp_async_commit();
 
     #pragma unroll 1
     for (int g = 0; g < groups; ++g) {
         uint4 a, b;
         uint2 scale;
         load_w_tile<true>(weights, metadata, col, groups, g, lane, pair, lo, hi, meta);
-        cp_async_wait<0>();
+        cp_async_wait<1>();
         __syncthreads();
-        if (g+1 < groups) stage<16, true>(stages[1-(g&1)], input, groups, g+1);
-        compute_tile_v<1>(gate, stages[g&1], lo, hi, meta, scales, sums, groups, g, lane, row);
+        if (g+2 < groups) stage<16, true>(stages[(g+2)%3], input, groups, g+2);
+        else cp_async_commit();
+        compute_tile_v<1>(gate, stages[g%3], lo, hi, meta, scales, sums, groups, g, lane, row);
         load_w_tile<true>(weights, metadata, col + ff/8, groups, g, lane, pair, a, b, scale);
-        compute_tile_v<1>(up, stages[g&1], a, b, scale, scales, sums, groups, g, lane, row);
+        compute_tile_v<1>(up, stages[g%3], a, b, scale, scales, sums, groups, g, lane, row);
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -680,8 +712,15 @@ extern "C" __global__ void w4a8_imma(
     const uint4* packed, const uint32_t* so, float* out, int n, int k)
 {
     Args a{codes, scales, sums, reinterpret_cast<const uint32_t*>(packed), so, out, 16, n, k};
-    __shared__ uint4 storage[2][256];
-    persistent<16, false>(a, plan(n, 1), storage);
+    __shared__ uint4 storage[3][256];
+    // Dense small-K projections tag aligned K to keep the split kernel's
+    // four consecutive partials, folded by one warp without a CTA exchange.
+    if (k & 1) {
+        a.k = k & ~1;
+        persistent<16, true>(a, plan(n, 1), storage);
+    } else {
+        persistent<16, false>(a, plan(n, 1), storage);
+    }
 }
 
 // M=16, N=4096, K=4096 or 12288. Eight warps per K partition.
@@ -732,13 +771,87 @@ extern "C" __global__ void __launch_bounds__(1024, 1) w4a8_imma_4096(
     }
 }
 
-extern "C" __global__ void w4a8_imma_split(
+extern "C" __global__ void __launch_bounds__(1024, 1) w4a8_imma_split(
     const int8_t* codes, const uint16_t* scales, const float* sums,
     const uint4* packed, const uint32_t* so, float* out, int n, int k)
 {
-    Args a{codes, scales, sums, reinterpret_cast<const uint32_t*>(packed), so, out, 16, n, k};
-    __shared__ uint4 storage[2][256];
-    persistent<16, true>(a, plan(n, 1), storage);
+    // Each half owns two consecutive span() chunks. For 26 groups the
+    // baseline folds 7+7+7+5, so only the second half can finish early.
+    const int groups = k >> 8, width = span(groups, true), steps = 2 * width;
+    const int threads = blockDim.x / 2, second = threadIdx.x >= threads;
+    const int tid = threadIdx.x - second * threads, warp = tid >> 5;
+    const int lane = tid & 31, row = lane >> 2, pair = (lane & 3) * 2;
+    const int start = second * steps;
+    const Plan p = plan(n, 1);
+    __shared__ union {
+        uint4 a[2][3][256];
+        float4 parts[2][512];
+    } storage;
+    auto copy = [&](int step) {
+        const int g = start + step;
+        if (g < groups) {
+            for (int i = tid; i < 256; i += threads) {
+                const int r = i >> 4, v = i & 15;
+                const auto src = reinterpret_cast<const uint4*>(codes) + (r * groups + g) * 16 + v;
+                const auto dst = storage.a[second][step % 3] + swz(r, v);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                    :: "r"(cvta_smem_u32(dst)), "l"(src) : "memory");
+            }
+        }
+        cp_async_commit();
+    };
+    for (int job = blockIdx.x; job < p.tiles; job += gridDim.x) {
+        const Tile work = tile(p, job);
+        const int col = work.first + warp;
+        const bool active = warp < work.count;
+        float acc[1][4] = {}, first[4] = {};
+        uint4 lo, hi;
+        uint2 meta;
+        copy(0);
+        copy(1);
+        if (active) load_w_tile(packed, so, col, groups, start, lane, pair, lo, hi, meta);
+        #pragma unroll 1
+        for (int step = 0; step < steps; ++step) {
+            cp_async_wait<1>();
+            __syncthreads();
+            if (step + 2 < steps) copy(step + 2);
+            else cp_async_commit();
+            const int g = start + step;
+            if (active && g < groups) {
+                const uint4 l = lo, h = hi;
+                const uint2 m = meta;
+                if (step + 1 < steps && g + 1 < groups)
+                    load_w_tile(packed, so, col, groups, g+1, lane, pair, lo, hi, meta);
+                compute_tile_v<1>(acc, storage.a[second][step % 3], l, h, m,
+                                  scales, sums, groups, g, lane, row);
+            }
+            if (step + 1 == width) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    first[i] = acc[0][i];
+                    acc[0][i] = 0.f;
+                }
+            }
+        }
+        // Retire the final ldmatrix readers before aliasing the stages.
+        __syncthreads();
+        if (second && active) {
+            storage.parts[0][tid] = make_float4(first[0], first[1], first[2], first[3]);
+            storage.parts[1][tid] = make_float4(acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+        }
+        __syncthreads();
+        if (!second && active) {
+            const float4 a = storage.parts[0][tid], b = storage.parts[1][tid];
+            const float p2[] = {a.x,a.y,a.z,a.w}, p3[] = {b.x,b.y,b.z,b.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                first[i] = __fadd_rn(__fadd_rn(__fadd_rn(first[i], acc[0][i]), p2[i]), p3[i]);
+            const int off = row*n + col*8 + pair;
+            *reinterpret_cast<float2*>(out + off) = make_float2(first[0], first[1]);
+            *reinterpret_cast<float2*>(out + off + 8*n) = make_float2(first[2], first[3]);
+        }
+        __syncthreads();
+    }
 }
 
 extern "C" __global__ void w4a8_persistent64_split(
@@ -773,7 +886,7 @@ extern "C" __global__ void lm_head_block(
     const uint4* packed, const uint32_t* so, float* out, int n, int k, int* ids, int softcap, float* logits)
 {
     Args a{codes, scales, sums, reinterpret_cast<const uint32_t*>(packed), so, nullptr, 16, n, k};
-    __shared__ uint4 storage[2][256];
+    __shared__ uint4 storage[3][256];
     if (softcap)
         persistent_argmax<16, true>(a, plan((n+7)&~7, 2), 0.19611613513818404f / 20.f, 20.f, out, ids, logits, storage);
     else
@@ -824,6 +937,11 @@ extern "C" __global__ void reduce_splitk(const float* partials, float* out, int 
     #pragma unroll
     for (int j = 1; j < 4; ++j) v = __fadd_rn(v, partials[j * count + i]);
     out[i] = v;
+}
+
+// Permute the eight 16-byte vectors in each 128-byte B sector.
+__device__ __forceinline__ int b_slot(int tile, int lane) {
+    return tile * 32 + (lane ^ (lane >> 3));
 }
 
 // 64 prefill rows, staged half-groups of 128 codes.
@@ -896,7 +1014,7 @@ extern "C" __global__ void w4a8_prefill64(
             for (int it = 0; it < 2; ++it) {
                 const int local_nt = warp_id + it * 8;
                 const int nt = nt_cta + local_nt;
-                const uint32_t saddr = cvta_smem_u32(&s_b[local_nt * 32 + lane_id]);
+                const uint32_t saddr = cvta_smem_u32(&s_b[b_slot(local_nt, lane_id)]);
                 const size_t tile_idx = (size_t)(nt < n_tiles_total ? nt : 0) * num_groups + g;
                 cp_async_cg_16(saddr, &b_packed_u4[tile_idx * 64ULL + (size_t)h * 32ULL + lane_id], nt < n_tiles_total);
             }
@@ -954,7 +1072,7 @@ extern "C" __global__ void w4a8_prefill64(
             uint4 wb[4];
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                wb[ni] = s_b[(wn * 4 + ni) * 32 + lane_id];
+                wb[ni] = s_b[b_slot(wn * 4 + ni, lane_id)];
             }
 
             #pragma unroll
@@ -1026,7 +1144,7 @@ extern "C" __global__ void w4a8_prefill64(
     }
 }
 
-// 128 prefill rows, staged half-groups of 128 codes.
+// Three half-groups of 128 codes, 20 KiB each.
 extern "C" __global__ void w4a8_prefill128(
     const int8_t* a_q,
     const __half* a_scale_f16,
@@ -1039,7 +1157,7 @@ extern "C" __global__ void w4a8_prefill128(
     int K)
 {
     const int split_k = gridDim.y;
-    __shared__ uint4 smem_dyn[2560];
+    extern __shared__ uint4 smem_dyn[];
     constexpr int STAGE_A_U4 = 128 * 8;
     constexpr int STAGE_B_U4 = 8 * 32;
     constexpr int STAGE_U4   = STAGE_A_U4 + STAGE_B_U4;
@@ -1093,7 +1211,7 @@ extern "C" __global__ void w4a8_prefill128(
             }
             {
                 const int nt = nt_cta + warp_id;
-                const uint32_t saddr = cvta_smem_u32(&s_b[warp_id * 32 + lane_id]);
+                const uint32_t saddr = cvta_smem_u32(&s_b[b_slot(warp_id, lane_id)]);
                 const size_t tile_idx = (size_t)(nt < n_tiles_total ? nt : 0) * num_groups + g;
                 cp_async_cg_16(saddr, &b_packed_u4[tile_idx * 64ULL + (size_t)h * 32ULL + lane_id], nt < n_tiles_total);
             }
@@ -1101,6 +1219,7 @@ extern "C" __global__ void w4a8_prefill128(
         };
 
         load_stage_async(0, 0);
+        load_stage_async(1, 1);
 
         const int ld_r0 = wm_row_base + (lane_id & 15);
         const int ld_r1 = ld_r0 + 16;
@@ -1114,14 +1233,11 @@ extern "C" __global__ void w4a8_prefill128(
         uint2 so_p_pref[4];
 
         for (int step = 0; step < n_halves; ++step) {
-            const int cur = step & 1;
-            const int nxt = cur ^ 1;
-            cp_async_wait<0>();
+            const int cur = step % 3;
+            cp_async_wait<1>();
             __syncthreads();
-
-            if (step + 1 < n_halves) {
-                load_stage_async(nxt, step + 1);
-            }
+            if (step + 2 < n_halves) load_stage_async((step + 2) % 3, step + 2);
+            else cp_async_commit();
 
             const uint4 * s_a = smem_dyn + cur * STAGE_U4;
             const uint4 * s_b = s_a + STAGE_A_U4;
@@ -1143,7 +1259,7 @@ extern "C" __global__ void w4a8_prefill128(
             uint4 wb[4];
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                wb[ni] = s_b[(wn * 4 + ni) * 32 + lane_id];
+                wb[ni] = s_b[b_slot(wn * 4 + ni, lane_id)];
             }
 
             #pragma unroll
@@ -1482,11 +1598,12 @@ extern "C" __global__ void draft_top16_reduce(
     constexpr int MAX_REG = 12;
     float   rv[MAX_REG];
     int32_t ri[MAX_REG];
-    int cnt = 0;
-    for (int s = tid; s < total && cnt < MAX_REG; s += 256) {
-        rv[cnt] = iv[s];
-        ri[cnt] = ii[s];
-        ++cnt;
+    // Constant indices let CUDA 12 keep both candidate arrays in registers.
+    #pragma unroll
+    for (int r = 0; r < MAX_REG; ++r) {
+        const int s = tid + 256 * r;
+        rv[r] = s < total ? iv[s] : -FLT_MAX;
+        ri[r] = s < total ? ii[s] : -1;
     }
 
     __shared__ float   smem_v[8];
@@ -1496,7 +1613,8 @@ extern "C" __global__ void draft_top16_reduce(
     for (int k = 0; k < 16; ++k) {
         float best_v = -FLT_MAX;
         int   best_i = 0x7fffffff;
-        for (int r = 0; r < cnt; ++r) {
+        #pragma unroll
+        for (int r = 0; r < MAX_REG; ++r) {
             if (ri[r] >= 0 && dev_better(rv[r], ri[r], best_v, best_i)) {
                 best_v = rv[r];
                 best_i = ri[r];
@@ -1517,8 +1635,10 @@ extern "C" __global__ void draft_top16_reduce(
         }
         __syncthreads();
         const int pid = picked_id;
-        for (int r = 0; r < cnt; ++r) {
-            if (ri[r] == pid) { rv[r] = -FLT_MAX; ri[r] = -1; break; }
+        bool removed = false;
+        #pragma unroll
+        for (int r = 0; r < MAX_REG; ++r) {
+            if (!removed && ri[r] == pid) { ri[r] = -1; removed = true; }
         }
     }
 }

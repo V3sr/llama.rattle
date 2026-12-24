@@ -14,6 +14,7 @@ cc_library(
 # Binary consumers use the driver link settings above.
 rattle_library(
     name = "cuda_ptx",
+    test_deps = [":dense_fixtures"],
     cc_deps = [":cuda_driver"],
     visibility = ["//visibility:public"],
     deps = [
@@ -47,4 +48,61 @@ rattle_test(
     axioms = ["cuda_ptx::driver::*"],
     cc_deps = [":cuda_driver"],
     foreign_stack = 4 << 20,
+)
+
+rattle_library(
+    name = "dense_fixtures",
+    srcs = ["dense_fixtures.rt"],
+    root = "dense_fixtures.rt",
+    specs = [],
+    proofs = [],
+    deps = ["//crates/gguf_repack", "@rattle//library/std"],
+)
+
+# Compile the actual CPU loader and forward pass in the parity harness.
+# They are private CLI modules, so stage the unchanged sources under one root.
+genrule(
+    name = "parity_sources",
+    srcs = ["dense_parity.rt", "//crates/cli:cli_cpu_files"],
+    outs = ["parity/main.rt", "parity/cpu_load.rt", "parity/cpu_dense.rt"],
+    cmd = """
+        cp $(location dense_parity.rt) $(@D)/parity/main.rt
+        cp crates/cli/src/cpu_load.rt crates/cli/src/cpu_dense.rt $(@D)/parity/
+    """,
+)
+
+rattle_binary(
+    name = "dense_reference",
+    root = "parity/main.rt",
+    srcs = [":parity_sources"],
+    specs = [],
+    proofs = [],
+    deps = [
+        ":dense_fixtures",
+        "//crates/cli:cli_core",
+        "//crates/cpu_kernels",
+        "//crates/cpu_simd",
+        "//crates/ggml_quants",
+        "//crates/gguf_repack",
+        "//crates/model_registry",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "dense_parity",
+    srcs = ["parity_main.rt"],
+    root = "parity_main.rt",
+    specs = [],
+    proofs = [],
+    axioms = ["cuda_ptx::driver::*"],
+    cc_deps = [":cuda_driver"],
+    foreign_stack = 4 << 20,
+    deps = [":dense_fixtures", ":cuda_ptx", "@rattle//library/std"],
+)
+
+rattle_test(
+    name = "dense_parity_test",
+    size = "small",
+    crate = ":dense_reference",
 )

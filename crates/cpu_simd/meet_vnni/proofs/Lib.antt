@@ -3,6 +3,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 mod Encodings
 mod Factors
 mod Fours
+mod Q4k
 mod Scales
 mod SixTurns
 mod Sixes
@@ -172,3 +173,100 @@ meet_six_vnni8-loop-i-preserved known =
 pub meet_six_vnni8-asm-by_hand {𝓁} : assembly.meet_six_vnni8 {𝓁}
 meet_six_vnni8-asm-by_hand _ w x s out valid _ =
     SixTurns.implements w.now x.now s.now out.old valid.0.1 valid.1.0.1 valid.1.1.0.0 valid.1.1.1.0.1
+
+pub q4k_nib-returns {𝓁} : needs.q4k_nib-returns-goal {𝓁}
+q4k_nib-returns known =
+    elim known.if-h-eq0.branch [
+      | inl way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+      | inr way ↦ grind (get_elem?-eq-get_or {A = ℕ} _ 0)
+    ]
+
+pub q4k_quad_ref-overflow_add-result-6 {𝓁} : needs.q4k_quad_ref-overflow_add-result-6-goal {𝓁}
+q4k_quad_ref-overflow_add-result-6 known =
+    let a = known.q4k_nib.ensures.value in
+    let b = known.q4k_nib-2.ensures.value in
+    let c = known.q4k_nib-3.ensures.value in
+    let d = known.q4k_nib-4.ensures.value in
+    let p0 = product 15 known.q4k_nib.result known.element-x.value a.1 omega in
+    let p1 = product 15 known.q4k_nib-2.result known.element-x-2.value b.1 omega in
+    let p2 = product 15 known.q4k_nib-3.result known.element-x-3.value c.1 omega in
+    let p3 = product 15 known.q4k_nib-4.result known.element-x-4.value d.1 omega in
+    omega (p0, p1, p2, p3)
+
+pub q4k_quad_ref-returns {𝓁} : needs.q4k_quad_ref-returns-goal {𝓁}
+q4k_quad_ref-returns known =
+    let a = known.q4k_nib.ensures.value in
+    let b = known.q4k_nib-2.ensures.value in
+    let c = known.q4k_nib-3.ensures.value in
+    let d = known.q4k_nib-4.ensures.value in
+    let x0 : known.element-x.value ≡ at known.args.x.now (64 * known.args.g + 32 * known.args.h + 4 * known.args.r) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let x1 : known.element-x-2.value ≡ at known.args.x.now (64 * known.args.g + 32 * known.args.h + 4 * known.args.r + 1) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let x2 : known.element-x-3.value ≡ at known.args.x.now (64 * known.args.g + 32 * known.args.h + 4 * known.args.r + 2) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let x3 : known.element-x-4.value ≡ at known.args.x.now (64 * known.args.g + 32 * known.args.h + 4 * known.args.r + 3) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let p0 = product 15 known.q4k_nib.result known.element-x.value a.1 omega in
+    let p1 = product 15 known.q4k_nib-2.result known.element-x-2.value b.1 omega in
+    let p2 = product 15 known.q4k_nib-3.result known.element-x-3.value c.1 omega in
+    let p3 = product 15 known.q4k_nib-4.result known.element-x-4.value d.1 omega in
+    (rw (a.0, b.0, c.0, d.0, x0, x1, x2, x3) grind, omega (p0, p1, p2, p3))
+
+pub q4k_wsum_ref-returns {𝓁} : needs.q4k_wsum_ref-returns-goal {𝓁}
+q4k_wsum_ref-returns known =
+    let a = known.q4k_nib.ensures.value in
+    let b = known.q4k_nib-2.ensures.value in
+    let c = known.q4k_nib-3.ensures.value in
+    let d = known.q4k_nib-4.ensures.value in
+    (rw (a.0, b.0, c.0, d.0) grind, omega (a.1, b.1, c.1, d.1))
+
+pub q4k_half_dot_ref-returns {𝓁} : needs.q4k_half_dot_ref-returns-goal {𝓁}
+q4k_half_dot_ref-returns known =
+    let a = known.q4k_quad_ref.ensures.value in
+    let b = known.q4k_quad_ref-2.ensures.value in
+    let c = known.q4k_quad_ref-3.ensures.value in
+    let d = known.q4k_quad_ref-4.ensures.value in
+    let s0 : known.element-s.value ≡ at known.args.s.now (2 * 0 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let s1 : known.element-s-2.value ≡ at known.args.s.now (2 * 1 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let s2 : known.element-s-3.value ≡ at known.args.s.now (2 * 2 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let s3 : known.element-s-4.value ≡ at known.args.s.now (2 * 3 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    grind (a.0, b.0, c.0, d.0, s0, s1, s2, s3,
+      known.wrapping_mul.ensures.value, known.wrapping_mul-2.ensures.value,
+      known.wrapping_mul-3.ensures.value, known.wrapping_mul-4.ensures.value,
+      known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value,
+      known.wrapping_add-3.ensures.value)
+
+pub q4k_half_wsum_ref-returns {𝓁} : needs.q4k_half_wsum_ref-returns-goal {𝓁}
+q4k_half_wsum_ref-returns known =
+    let a = known.q4k_wsum_ref.ensures.value in
+    let b = known.q4k_wsum_ref-2.ensures.value in
+    let c = known.q4k_wsum_ref-3.ensures.value in
+    let d = known.q4k_wsum_ref-4.ensures.value in
+    let s0 : known.element-s.value ≡ at known.args.s.now (2 * 0 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let s1 : known.element-s-2.value ≡ at known.args.s.now (2 * 1 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let s2 : known.element-s-3.value ≡ at known.args.s.now (2 * 2 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    let s3 : known.element-s-4.value ≡ at known.args.s.now (2 * 3 + known.args.h) =
+      grind (get_elem?-eq-get_or {A = ℕ} _ 0) in
+    grind (a.0, b.0, c.0, d.0, s0, s1, s2, s3,
+      known.wrapping_mul.ensures.value, known.wrapping_mul-2.ensures.value,
+      known.wrapping_mul-3.ensures.value, known.wrapping_mul-4.ensures.value,
+      known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value,
+      known.wrapping_add-3.ensures.value)
+
+pub q4k_vnni-loop-i-preserved {𝓁} : needs.q4k_vnni-loop-i-preserved-goal {𝓁}
+q4k_vnni-loop-i-preserved known =
+    let (same_end, done) = known.loop-i.invariant in
+    (same_end,
+      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same))
+
+pub q4k_vnni-asm-by_hand {𝓁} : assembly.q4k_vnni {𝓁}
+q4k_vnni-asm-by_hand _ w x s out valid _ =
+    Q4k.implements w.now x.now s.now out.old valid.0.1 valid.1.0.1 valid.1.1.0.1

@@ -829,3 +829,163 @@ extern "C" __global__ void verify_greedy(
         reply[0] = count;
     }
 }
+
+// Same ABI as the direct attention and compaction kernels.
+struct TreeStep {
+    int anchor, pos, ring, live;
+    unsigned char depth[64], parent[64];
+    unsigned long long anc_mask[64];
+};
+static_assert(sizeof(TreeStep) == 656, "TreeStep ABI");
+
+// One CTA. Only lane zero edits the frontier. At most 8 + 3*62 entries
+// are live before a pop. Each parent is expanded just once.
+extern "C" __global__ void selector_pastree(
+    const float* gate_f32, const __half* pred_codebook, const __half* succ_codebook,
+    const int32_t* cand_ids, const float* cand_unary, const int32_t* noise_toks,
+    int K_tree, float inv_tau, int32_t* tree_tokens_out, int32_t* step_out)
+{
+    __shared__ float cond[256], scores[16], logp[64], heap[256];
+    __shared__ unsigned short meta[256];
+    __shared__ int tok[64], live;
+    __shared__ unsigned char depth[64], parent[64];
+    __shared__ unsigned long long anc[64];
+    const int d = threadIdx.x, lane = d & 31;
+    int size = 0;
+    if (!d) {
+        live = 1;
+        tok[0] = noise_toks[0];
+        depth[0] = 0;
+        parent[0] = 255;
+        anc[0] = 1;
+        logp[0] = 0;
+    }
+    __syncthreads();
+    for (int n = 1; n < K_tree; ++n) {
+        const int u = n-1;
+        const int pos = u < live ? depth[u] : 15;
+        if (pos < 15)
+            cond[d] = __half2float(__ldg(pred_codebook + (size_t)tok[u]*256+d)) * gate_f32[pos*256+d];
+        __syncthreads();
+        if (pos < 15) {
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                int k = (d >> 5) + pass*8;
+                int id = cand_ids[pos*16+k];
+                const __half* row = succ_codebook + (size_t)id*256;
+                float dot = 0;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    int i = r*32+lane;
+                    dot = fmaf(cond[i], __half2float(__ldg(row+i)), dot);
+                }
+                dot = warp_sum(dot);
+                if (!lane) scores[k] = dot + cand_unary[pos*16+k];
+            }
+        }
+        __syncthreads();
+        if (!d) {
+            if (pos < 15) {
+                float peak = scores[0];
+                for (int k = 1; k < 16; ++k) peak = fmaxf(peak, scores[k]);
+                // Shift before scaling to avoid cancellation at low temperature.
+                float sum = 0;
+                for (int k = 0; k < 16; ++k)
+                    sum += expf((scores[k]-peak)*inv_tau);
+                float base = logp[u] - logf(sum);
+                unsigned used = 0;
+                const int max_b = pos == 0 ? 8 : 4;
+                #pragma unroll 1
+                for (int b = 0; b < max_b; ++b) {
+                    int best = -1;
+                    float high = -FLT_MAX;
+                    #pragma unroll 1
+                    for (int k = 0; k < 16; ++k) {
+                        if (!(used & (1u<<k)) && scores[k] > high) {
+                            high = scores[k];
+                            best = k;
+                        }
+                    }
+                    if (best < 0) break;
+                    int id = cand_ids[pos*16+best];
+                    for (int k = 0; k < 16; ++k)
+                        if (cand_ids[pos*16+k] == id) used |= 1u<<k;
+                    float score = base + (high-peak)*inv_tau;
+                    int i = size++;
+                    while (i > 0) {
+                        int j = (i-1)/2;
+                        if (heap[j] >= score) break;
+                        heap[i] = heap[j];
+                        meta[i] = meta[j];
+                        i = j;
+                    }
+                    heap[i] = score;
+                    meta[i] = (u<<8) | ((pos+1)<<4) | best;
+                }
+            }
+            if (size) {
+                int entry = meta[0], p = entry>>8, level = (entry>>4)&15;
+                tok[n] = cand_ids[(level-1)*16+(entry&15)];
+                parent[n] = p;
+                depth[n] = level;
+                anc[n] = anc[p] | (1ULL<<n);
+                logp[n] = heap[0];
+                live = n+1;
+                float tail = heap[--size];
+                unsigned short tag = meta[size];
+                int i = 0;
+                while (2*i+1 < size) {
+                    int j = 2*i+1;
+                    if (j+1 < size && heap[j+1] > heap[j]) ++j;
+                    if (heap[j] <= tail) break;
+                    heap[i] = heap[j];
+                    meta[i] = meta[j];
+                    i = j;
+                }
+                heap[i] = tail;
+                meta[i] = tag;
+            }
+        }
+        __syncthreads();
+    }
+    TreeStep* ts = reinterpret_cast<TreeStep*>(step_out);
+    if (!d) ts->live = live;
+    if (d < K_tree) tree_tokens_out[d] = d < live ? tok[d] : tok[0];
+    if (d < 64) {
+        ts->depth[d] = d < live ? depth[d] : 0;
+        ts->parent[d] = d < live ? parent[d] : 255;
+        ts->anc_mask[d] = d < live ? anc[d] : 0;
+    }
+}
+
+// The unused draft tail must mismatch even a correction of token zero.
+// For a partial path the unused final prediction carries the physical
+// logits row. A full 16-node path necessarily ends at row 15.
+extern "C" __global__ void verify_tree_greedy(
+    const int* predictions, const int* tokens, int vocab, int* reply, int* step)
+{
+    if (threadIdx.x) return;
+    TreeStep* ts = reinterpret_cast<TreeStep*>(step);
+    unsigned char* path = reinterpret_cast<unsigned char*>(ts+1);
+    int count = 0, at = 0;
+    int live = min(ts->live, 16);
+    for (int i = 0; i < 16; ++i) {
+        reply[1+i] = 0;
+        reply[17+i] = -1;
+    }
+    while (at < live) {
+        int pred = predictions[at];
+        if (pred < 0 || pred >= vocab) { count = 0; break; }
+        path[count] = at;
+        reply[1+count] = pred;
+        reply[17+count] = tokens[at];
+        ++count;
+        int c = at+1;
+        while (c < live && (ts->parent[c] != at || tokens[c] != pred)) ++c;
+        if (c == live) break;
+        at = c;
+    }
+    if (count < 16) reply[16] = at;
+    reply[0] = count;
+    ts->live = count;
+}

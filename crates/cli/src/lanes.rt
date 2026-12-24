@@ -25,6 +25,13 @@ pub trait Lanes {
     fn feed(&mut self, lane: usize, tokens: &[u32], start: usize, wants_logits: bool) -> Result<(), String>;
 
     fn logits(&self) -> &[f32];
+
+    /// The same as `feed`, for a step of which only the likeliest token matters. An engine that knows it without handing
+    /// out all logits gives it here. With None it is taken from `logits`.
+    fn feed_greedy(&mut self, lane: usize, tokens: &[u32], start: usize) -> Result<Option<usize>, String> {
+        self.feed(lane, tokens, start, true)?;
+        Ok(None)
+    }
 }
 
 /// What a step gives back.
@@ -51,7 +58,13 @@ pub struct Step {
 }
 
 fn run(lanes: &mut dyn Lanes, step: &mut Step) -> Reply {
-    lanes.feed(step.lane, &step.tokens, step.start, step.wanted != Wanted::Nothing)?;
+    if step.wanted == Wanted::Likeliest {
+        if let Some(best) = lanes.feed_greedy(step.lane, &step.tokens, step.start)? {
+            return Ok((best, std::mem::take(&mut step.buffer)));
+        }
+    } else {
+        lanes.feed(step.lane, &step.tokens, step.start, step.wanted == Wanted::Logits)?;
+    }
     let mut buffer = std::mem::take(&mut step.buffer);
     let mut best = 0;
     if step.wanted != Wanted::Nothing {

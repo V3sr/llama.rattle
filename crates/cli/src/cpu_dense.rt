@@ -17,14 +17,19 @@ use std::time::Duration;
 use cli_core::budget::has_layers;
 use cpu_kernels::simd_ops::{rmsnorm, softmax_inplace, swiglu_inplace};
 use cpu_kernels::{QuantType, quant};
-use cpu_simd::quantize_row_q8_k;
+use cpu_simd::super_blocks::{self, Bytes, Shared};
+use cpu_simd::wide::{self, Halves, PANEL, Packed, Panel, Rounded, Tile};
 
 /// How many tokens of a prompt go through the layers together.
 const BATCH: usize = 32;
-/// Rows that stay in the cache while all tokens of a batch meet them.
+/// Rows that stay in the cache while all tokens of a batch meet them (F32 path).
 const TILE: usize = 16;
-/// How often a waiting thread looks before it sleeps, which is some tens of microseconds.
-const SPINS: usize = 20_000;
+/// Rows per tile for packed multi-token prefill panels (multiple of 8 for VNNI/AVX2 tiles).
+const PREFILL_TILE: usize = 64;
+/// How often a waiting thread spins before yielding and then sleeping.
+const SPINS: usize = 1 << 17;
+/// Brief OS yields before entering the futex sleep path.
+const YIELDS: usize = 8;
 
 /// Weights in one of the formats that the kernels multiply, row by row.
 pub enum Body {
@@ -178,74 +183,113 @@ fn share(total: usize, unit: usize, me: usize, parts: usize) -> Range<usize> {
 // ---- Matrices
 
 /// What goes into the next matrices, for each token of a batch, in every format that they need.
-#[derive(Default)]
 struct Input {
     floats: Vec<f32>,
-    q8: Vec<i8>,
-    q8_scales: Vec<f32>,
-    k: Vec<i8>,
-    k_scales: Vec<f32>,
-    k_sums: Vec<i16>,
+    cols: usize,
+    wide: Vec<i16x16>,
+    scales: Vec<f32>,
+    bytes: Vec<u8>,
+    blocks: Vec<Shared>,
+    panels: Vec<Panel>,
 }
 
-impl Input {
-    fn prepare(&mut self, matrices: &[&Matrix]) {
-        let size = self.floats.len();
-        if matrices.iter().any(|it| matches!(it.body, Body::Q8_0(_) | Body::Q4_0(_))) {
-            self.q8.resize(size, 0);
-            self.q8_scales.resize(size / 32, 0.0);
-            quant::quantize_f32_to_q8_0(&self.floats, &mut self.q8, &mut self.q8_scales);
-        }
-        if matrices.iter().any(|it| matches!(it.body, Body::Q4_K(_))) {
-            self.k.resize(size, 0);
-            self.k_scales.resize(size / 256, 0.0);
-            self.k_sums.resize(size / 16, 0);
-            quantize_row_q8_k(&self.floats, &mut self.k, &mut self.k_scales, &mut self.k_sums);
+impl Default for Input {
+    fn default() -> Input {
+        Input {
+            floats: Vec::new(),
+            cols: 0,
+            wide: Vec::new(),
+            scales: Vec::new(),
+            bytes: Vec::new(),
+            blocks: Vec::new(),
+            panels: Vec::new(),
         }
     }
 }
 
-/// The rows from `first` on, times the token `t`.
-fn multiply_rows(matrix: &Matrix, input: &Input, lut: &[f32], t: usize, first: usize, out: &mut [f32]) {
-    let columns = matrix.columns;
-    let rows = first..first + out.len();
-    let token = t * columns..(t + 1) * columns;
-    let blocks = t * columns / 32..(t + 1) * columns / 32;
-    match &matrix.body {
-        Body::F32(w) => {
-            let x = &input.floats[token];
-            for (y, row) in out.iter_mut().zip(w[rows.start * columns..rows.end * columns].chunks_exact(columns)) {
-                *y = dot(row, x);
+impl Input {
+    fn prepare(&mut self, matrices: &[&Matrix]) {
+        let Some(first) = matrices.first() else { return };
+        let cols = first.columns;
+        let n = self.floats.len() / cols;
+        self.cols = cols;
+        let integers = matrices.iter().any(|it| matches!(it.body, Body::Q8_0(_) | Body::Q4_0(_)));
+        let bytes = matrices.iter().any(|it| matches!(it.body, Body::Q4_K(_) | Body::Q6_K(_)));
+        let w_stride = if integers { cols / 16 } else { 0 };
+        let b_stride = if bytes { cols } else { 0 };
+        let blk_stride = if bytes { cols / 256 } else { 0 };
+        self.wide.resize(n * w_stride, i16x16::splat(0));
+        self.scales.resize(if integers { n } else { 0 }, 0.0);
+        self.bytes.resize(n * b_stride, 0);
+        self.blocks.resize(n * blk_stride, Shared::none());
+        for t in 0..n {
+            let source = &self.floats[t * cols..(t + 1) * cols];
+            if integers {
+                self.scales[t] = wide::round_wide(source, &mut self.wide[t * w_stride..(t + 1) * w_stride]);
+            }
+            if bytes {
+                super_blocks::round_bytes(
+                    source,
+                    &mut self.bytes[t * b_stride..(t + 1) * b_stride],
+                    &mut self.blocks[t * blk_stride..(t + 1) * blk_stride],
+                );
             }
         }
-        Body::Q8_0(w) => {
-            let stride = QuantType::Q8_0.row_bytes(columns);
-            let w = &w[rows.start * stride..rows.end * stride];
-            quant::gemv_q8_0(out, w, &input.q8[token], &input.q8_scales[blocks], lut, 1);
-        }
-        Body::Q4_0(w) => {
-            let stride = QuantType::Q4_0.row_bytes(columns);
-            let w = &w[rows.start * stride..rows.end * stride];
-            quant::gemv_q4_0(out, w, &input.q8[token], &input.q8_scales[blocks], lut, 1);
-        }
-        Body::Q4_K(w) => {
-            let stride = QuantType::Q4_K.row_bytes(columns);
-            let scales = &input.k_scales[t * columns / 256..(t + 1) * columns / 256];
-            let sums = &input.k_sums[t * columns / 16..(t + 1) * columns / 16];
-            let x = &input.k[token];
-            for (y, row) in out.iter_mut().zip(w[rows.start * stride..rows.end * stride].chunks_exact(stride)) {
-                *y = quant::dot_q4_k_q8_k(row, x, scales, sums, lut);
+        if n > 1 && (integers || bytes) {
+            let num_panels = n.div_ceil(PANEL);
+            if self.panels.len() < num_panels {
+                self.panels.resize_with(num_panels, Panel::new);
+            }
+            let (wide, scales, byte_buf, blocks) = (&self.wide, &self.scales, &self.bytes, &self.blocks);
+            for t in 0..n {
+                let (x, scale) = if scales.is_empty() {
+                    (&[][..], 0.0)
+                } else {
+                    (&wide[t * w_stride..(t + 1) * w_stride], scales[t])
+                };
+                let b = if blocks.is_empty() {
+                    Bytes { x: &[], blocks: &[] }
+                } else {
+                    Bytes {
+                        x: &byte_buf[t * b_stride..(t + 1) * b_stride],
+                        blocks: &blocks[t * blk_stride..(t + 1) * blk_stride],
+                    }
+                };
+                self.panels[t / PANEL].set(t % PANEL, Rounded { x, scale, bytes: b });
             }
         }
-        Body::Q6_K(w) => {
-            let stride = QuantType::Q6_K.row_bytes(columns);
-            let x = &input.floats[token];
-            let mut decoded = vec![0.0; columns];
-            for (y, row) in out.iter_mut().zip(w[rows.start * stride..rows.end * stride].chunks_exact(stride)) {
-                quant::dequantize_row(QuantType::Q6_K, row, lut, &mut decoded);
-                *y = decoded.iter().zip(x).map(|(&a, &b)| a * b).sum();
+    }
+
+    fn rounded(&self, t: usize) -> Rounded<'_> {
+        let (x, scale) = if self.scales.is_empty() {
+            (&[][..], 0.0)
+        } else {
+            let stride = self.cols / 16;
+            (&self.wide[t * stride..(t + 1) * stride], self.scales[t])
+        };
+        let bytes = if self.blocks.is_empty() {
+            Bytes { x: &[], blocks: &[] }
+        } else {
+            let b_stride = self.cols;
+            let blk_stride = self.cols / 256;
+            Bytes {
+                x: &self.bytes[t * b_stride..(t + 1) * b_stride],
+                blocks: &self.blocks[t * blk_stride..(t + 1) * blk_stride],
             }
-        }
+        };
+        Rounded { x, scale, bytes }
+    }
+}
+
+/// Per-thread scratch for packed multi-token prefill tiles.
+struct Own {
+    tile: Tile,
+    buf: Vec<f32>,
+}
+
+impl Own {
+    fn new() -> Own {
+        Own { tile: Tile::new(), buf: Vec::new() }
     }
 }
 
@@ -266,18 +310,64 @@ impl Matrix {
     }
 
     /// Adds one thread's share of the rows to `out`: all of its rows for the first of `n` tokens, then for the next.
-    fn multiply(&self, input: &Input, lut: &[f32], n: usize, me: usize, parts: usize, out: &mut Vec<f32>) {
+    fn multiply(&self, input: &Input, lut: &[f32], n: usize, me: usize, parts: usize, own: &mut Own, out: &mut Vec<f32>) {
         let rows = share(self.rows, 8, me, parts);
         let (width, start) = (rows.len(), out.len());
+        if width == 0 {
+            return;
+        }
         out.resize(start + n * width, 0.0);
         let out = &mut out[start..];
-        for tile in (0..width).step_by(TILE) {
-            let end = (tile + TILE).min(width);
-            for t in 0..n {
-                multiply_rows(self, input, lut, t, rows.start + tile, &mut out[t * width + tile..t * width + end]);
+        let packed = match &self.body {
+            Body::F32(w) => {
+                let columns = self.columns;
+                for tile in (0..width).step_by(TILE) {
+                    let end = (tile + TILE).min(width);
+                    let r_start = rows.start + tile;
+                    let r_end = rows.start + end;
+                    for t in 0..n {
+                        let x = &input.floats[t * columns..(t + 1) * columns];
+                        let dst = &mut out[t * width + tile..t * width + end];
+                        for (y, row) in dst.iter_mut().zip(w[r_start * columns..r_end * columns].chunks_exact(columns)) {
+                            *y = dot(row, x);
+                        }
+                    }
+                }
+                None
+            }
+            Body::Q8_0(w) => Some((Packed::Q8_0, w.as_slice())),
+            Body::Q4_0(w) => Some((Packed::Q4_0, w.as_slice())),
+            Body::Q4_K(w) => Some((Packed::Q4_K, w.as_slice())),
+            Body::Q6_K(w) => Some((Packed::Q6_K, w.as_slice())),
+        };
+        if let Some((kind, w)) = packed {
+            let stride = kind.stride(self.columns);
+            let halves: &Halves = lut.try_into().unwrap();
+            if n == 1 {
+                wide::project(kind, out, &w[rows.start * stride..rows.end * stride], input.rounded(0), halves);
+            } else {
+                let num_panels = n.div_ceil(PANEL);
+                let panels: Vec<&Panel> = input.panels[..num_panels].iter().collect();
+                for tile in (0..width).step_by(PREFILL_TILE) {
+                    let count = PREFILL_TILE.min(width - tile);
+                    own.buf.resize(count * num_panels * PANEL, 0.0);
+                    let chunk = &w[(rows.start + tile) * stride..(rows.start + tile + count) * stride];
+                    own.tile.project(kind, &mut own.buf, chunk, &panels, halves);
+                    for p in 0..num_panels {
+                        let base_t = p * PANEL;
+                        let active = (n - base_t).min(PANEL);
+                        let p_off = p * count * PANEL;
+                        for r in 0..count {
+                            let row_vals = &own.buf[p_off + r * PANEL..p_off + (r + 1) * PANEL];
+                            for lane in 0..active {
+                                out[(base_t + lane) * width + tile + r] = row_vals[lane];
+                            }
+                        }
+                    }
+                }
             }
         }
-        if !self.bias.is_empty() && width > 0 {
+        if !self.bias.is_empty() {
             for token in out.chunks_exact_mut(width) {
                 add_scaled(token, &self.bias[rows.start..rows.end], 1.0);
             }
@@ -314,8 +404,9 @@ struct Gate {
     parts: usize,
     arrived: AtomicUsize,
     turn: AtomicUsize,
-    /// How many threads sleep.
-    asleep: Mutex<usize>,
+    /// How many threads are in or entering the sleep path.
+    sleeping: AtomicUsize,
+    sleep_lock: Mutex<()>,
     bell: Condvar,
     /// A thread has panicked and won't come.
     is_broken: AtomicBool,
@@ -327,7 +418,8 @@ struct Alarm<'a>(&'a Gate);
 impl Drop for Alarm<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.is_broken.store(true, Ordering::Release);
+            self.0.is_broken.store(true, Ordering::SeqCst);
+            let _guard = self.0.sleep_lock.lock().unwrap();
             self.0.bell.notify_all();
         }
     }
@@ -339,20 +431,23 @@ impl Gate {
             parts,
             arrived: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
-            asleep: Mutex::new(0),
+            sleeping: AtomicUsize::new(0),
+            sleep_lock: Mutex::new(()),
             bell: Condvar::new(),
             is_broken: AtomicBool::new(false),
         }
     }
 
     fn wait(&self) {
+        if self.parts <= 1 {
+            return;
+        }
         let turn = self.turn.load(Ordering::Acquire);
         if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.parts {
             self.arrived.store(0, Ordering::Relaxed);
-            // Under the lock, so that nobody falls asleep between looking at the turn and the bell.
-            let asleep = self.asleep.lock().unwrap();
-            self.turn.fetch_add(1, Ordering::Release);
-            if *asleep > 0 {
+            self.turn.fetch_add(1, Ordering::SeqCst);
+            if self.sleeping.load(Ordering::SeqCst) > 0 {
+                let _guard = self.sleep_lock.lock().unwrap();
                 self.bell.notify_all();
             }
             return;
@@ -363,14 +458,20 @@ impl Gate {
             }
             core::hint::spin_loop();
         }
-        let mut asleep = self.asleep.lock().unwrap();
-        *asleep += 1;
-        while self.turn.load(Ordering::Acquire) == turn {
-            assert!(!self.is_broken.load(Ordering::Acquire), "another thread stopped");
-            // The time only matters if the alarm rang just before this.
-            asleep = self.bell.wait_timeout(asleep, Duration::from_millis(100)).unwrap().0;
+        for _ in 0..YIELDS {
+            if self.turn.load(Ordering::Acquire) != turn {
+                return;
+            }
+            thread::yield_now();
         }
-        *asleep -= 1;
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self.sleep_lock.lock().unwrap();
+        while self.turn.load(Ordering::SeqCst) == turn {
+            assert!(!self.is_broken.load(Ordering::SeqCst), "another thread stopped");
+            guard = self.bell.wait_timeout(guard, Duration::from_millis(100)).unwrap().0;
+        }
+        drop(guard);
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -575,16 +676,17 @@ impl Session<'_> {
         }
     }
 
-    fn step<W, J>(&self, me: usize, work: W, join: J)
+    fn step<W, J>(&self, me: usize, own: &mut Own, work: W, join: J)
     where
-        W: FnOnce(&State, &mut Vec<f32>),
+        W: FnOnce(&State, &mut Own, &mut Vec<f32>),
         J: FnOnce(&mut State, Shares<'_>),
     {
         {
             let state = self.state.read().unwrap();
             let mut slot = self.slots[me].lock().unwrap();
             slot.clear();
-            work(&*state, &mut *slot);
+            own.tile.renew();
+            work(&*state, own, &mut *slot);
         }
         self.gate.wait();
         if me == 0 {
@@ -596,6 +698,7 @@ impl Session<'_> {
 
     fn forward(&self, me: usize) {
         let (model, lut, parts) = (self.model, self.lut, self.slots.len());
+        let mut own = Own::new();
         // After the last step, the first thread may already be writing the next batch. Before the first, it can't be.
         let (layers, wants_logits) = {
             let state = self.state.read().unwrap();
@@ -605,16 +708,18 @@ impl Session<'_> {
             let layer = &model.layers[index];
             self.step(
                 me,
-                |s, out| {
+                &mut own,
+                |s, own, out| {
                     for matrix in [&layer.q, &layer.k, &layer.v] {
-                        matrix.multiply(&s.input, lut, s.n, me, parts, out);
+                        matrix.multiply(&s.input, lut, s.n, me, parts, own, out);
                     }
                 },
                 |s, shares| self.join_projections(s, shares, index),
             );
             self.step(
                 me,
-                |s, out| self.attend(s, index, me, out),
+                &mut own,
+                |s, _, out| self.attend(s, index, me, out),
                 |s, shares| {
                     // The threads have whole heads, in order.
                     s.input.floats.clear();
@@ -626,7 +731,8 @@ impl Session<'_> {
             );
             self.step(
                 me,
-                |s, out| layer.o.multiply(&s.input, lut, s.n, me, parts, out),
+                &mut own,
+                |s, own, out| layer.o.multiply(&s.input, lut, s.n, me, parts, own, out),
                 |s, shares| {
                     self.add_block(s, shares, &layer.attn_post_norm);
                     self.norm_to_input(s, 0, &layer.ffn_norm);
@@ -635,10 +741,11 @@ impl Session<'_> {
             );
             self.step(
                 me,
-                |s, out| {
-                    layer.gate.multiply(&s.input, lut, s.n, me, parts, out);
+                &mut own,
+                |s, own, out| {
+                    layer.gate.multiply(&s.input, lut, s.n, me, parts, own, out);
                     let half = out.len();
-                    layer.up.multiply(&s.input, lut, s.n, me, parts, out);
+                    layer.up.multiply(&s.input, lut, s.n, me, parts, own, out);
                     let (gate, up) = out.split_at_mut(half);
                     match model.activation {
                         Activation::Silu => swiglu_inplace(gate, up),
@@ -654,7 +761,8 @@ impl Session<'_> {
             );
             self.step(
                 me,
-                |s, out| layer.down.multiply(&s.input, lut, s.n, me, parts, out),
+                &mut own,
+                |s, own, out| layer.down.multiply(&s.input, lut, s.n, me, parts, own, out),
                 |s, shares| {
                     self.add_block(s, shares, &layer.ffn_post_norm);
                     self.enter(s, index + 1);
@@ -667,7 +775,8 @@ impl Session<'_> {
         let output = model.output.as_ref().unwrap_or(&model.embedding);
         self.step(
             me,
-            |s, out| output.multiply(&s.input, lut, 1, me, parts, out),
+            &mut own,
+            |s, own, out| output.multiply(&s.input, lut, 1, me, parts, own, out),
             |s, mut shares| {
                 s.logits.resize(output.rows, 0.0);
                 shares.take(output.rows, 1, &mut s.logits);

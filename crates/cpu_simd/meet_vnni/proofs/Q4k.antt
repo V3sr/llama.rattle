@@ -1,0 +1,1236 @@
+-- `q4k_vnni`'s AVX-512 VNNI code meets its contract.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use Argument, Implements, array, passed, shared, unique, unsigned
+from RattleAssembly.Calls use Entry, Passed, found_in, registers_at
+from RattleAssembly.Proofs.Filling use get_or-tabulated, is_tabulated, length-tabulated, tabulated
+from RattleAssembly.Proofs.Lanes use joined-add, joined-cong, joined-lanes, lane-joined, lane-lane, lane-lt
+from RattleAssembly.Proofs.Running use begin, loaded, run, stored, with_area, within
+from RattleAssembly.State use
+    Registers, Size, bits, bytes, joined, lane, set_vector, size16, size32, size8
+use RattleAssembly.Vector as V
+from Rattle.meet.specs use at
+from Rattle.meet_vnni.specs use
+    IsQ4k, nib, q4k_group_dot, q4k_group_wsum, q4k_half_dot, q4k_half_wsum, q4k_out, q4k_quad,
+    q4k_quad_sum
+from Rattle.meet_vnni.specs.Q4kCode use body
+use Rattle.meet_vnni.crate.proofs.Small as S
+from Rattle.meet_vnni.crate.proofs.Wide use
+    dot, dot-lane, none-lane, none_of, plus, plus-lane, times, times-lane, twice, twice-lane, widened
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq_of_lt, mod-lt, mod-mul-mod, zero-add
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Split on i < 8 vs 8 <= i.
+elim_lt8 : {P : Type 0} → (i : ℕ) → i < 16 → (i < 8 → P) → (8 ≤ i → P) → P
+elim_lt8 {P} i _ fl fh = split (ltb i 8) refl
+  where
+    split : (b : Bool) → ltb i 8 ≡ b → P
+    split true eq = fl (grind eq)
+    split false eq = fh (grind eq)
+
+elim_bit : {P : Type 0} → (p : ℕ) → p < 2 → (p ≡ 0 → P) → (p ≡ 1 → P) → P
+elim_bit {P} p is_bit f0 f1 = split (eqb p 0) refl
+  where
+    split : (c : Bool) → eqb p 0 ≡ c → P
+    split true eq = f0 (grind eq)
+    split false eq = f1 (grind (eq, is_bit))
+
+-- Bitwise AND with 15 is modulo 16.
+and15 : (n : ℕ) → bit_and n 15 ≡ n % 16
+and15 n = bit_and-two-pow-sub-one 4 n
+
+not_negative : (n : ℕ) → n ≤ 15 → widened n ≡ n
+not_negative n small = grind
+
+-- Joining two 256-bit halves into 512 bits.
+abbrev joined512 : ℕ → ℕ → ℕ
+joined512 lo hi = lo % 2 ^ 256 + 2 ^ 256 * (hi % 2 ^ 256)
+
+own_half : (size : Size) (n v : ℕ)
+    → bits size * n ≡ 256
+    → joined size n (λ k. lane size k v) ≡ v % 2 ^ 256
+own_half size n v same =
+    let none : bits size * 0 ≡ 0 = omega in
+    joined-cong size n _ _ (λ k _. ap (λ k. lane size k v) (sym (zero-add k)))
+    ∙ joined-lanes size 0 n v
+    ∙ rw (none, same) (ap (λ n. n % 2 ^ 256) omega)
+
+joined512-lane : (size : Size) (n k lo hi : ℕ)
+    → bits size * n ≡ 256
+    → k < n + n
+    → lane size k (joined512 lo hi) ≡ cond (ltb k n) (lane size k lo) (lane size (k - n) hi)
+joined512-lane size n k lo hi same is_in =
+    let halves = λ (j : ℕ). cond (ltb j n) (lane size j lo) (lane size (j - n) hi) in
+    let low : joined size n halves ≡ lo % 2 ^ 256 =
+      joined-cong size n _ _ (λ j is_low. rw (ltb_true j n is_low) refl) ∙ own_half size n lo same in
+    let high : joined size n (λ j. halves (n + j)) ≡ hi % 2 ^ 256 =
+      joined-cong size n _ _ (λ j is_low.
+        rw (ltb_false (n + j) n omega) (ap (λ m. lane size m hi) omega))
+      ∙ own_half size n hi same in
+    let all : joined size (n + n) halves ≡ joined512 lo hi =
+      joined-add size n n halves ∙ rw (low, high, same) refl in
+    rw (← all) (lane-joined size k (n + n) halves is_in ∙ fits k)
+  where
+    ltb_true : (a b : ℕ) → a < b → ltb a b ≡ true
+    ltb_true a b h = grind
+    ltb_false : (a b : ℕ) → b ≤ a → ltb a b ≡ false
+    ltb_false a b h = grind
+    cond-elim : (b : Bool) (P : Bool → Type 0) → P true → P false → P b
+    cond-elim true _ t _ = t
+    cond-elim false _ _ f = f
+    fits : (j : ℕ)
+        → cond (ltb j n) (lane size j lo) (lane size (j - n) hi) % 2 ^ bits size
+          ≡ cond (ltb j n) (lane size j lo) (lane size (j - n) hi)
+    fits j =
+      cond-elim (ltb j n)
+        (λ b. cond b (lane size j lo) (lane size (j - n) hi) % 2 ^ bits size
+              ≡ cond b (lane size j lo) (lane size (j - n) hi))
+        (mod-eq_of_lt (lane-lt size j lo))
+        (mod-eq_of_lt (lane-lt size (j - n) hi))
+
+high_half-lane : (r v : ℕ) → r < 8 → lane size32 r (v / 2 ^ 256 % 2 ^ 256) ≡ lane size32 (8 + r) v
+unfolding lane
+high_half-lane r v is_in = grind
+
+low8_lane : (v i : ℕ) → i < 8 → lane size32 i (v % 2 ^ 256) ≡ lane size32 i v
+unfolding lane
+low8_lane v i is_in = grind
+
+low_cut : (v i : ℕ) → i < 8 → lane size32 i (V.cut V.bits256 v) ≡ lane size32 i v
+low_cut v i is_in = low8_lane v i is_in
+
+high_cut : (v i : ℕ) → i < 8 → lane size32 i (V.cut V.bits256 (v / 2 ^ 256)) ≡ lane size32 (8 + i) v
+high_cut v i is_in = high_half-lane i v is_in
+
+word16 : (v : ℕ) → lane size16 0 v ≡ lane size8 0 v + 256 * lane size8 1 v
+unfolding lane
+word16 v = grind
+
+dword0 : (n : ℕ) → n < 2 ^ 32 → lane size32 0 n ≡ n
+unfolding lane
+dword0 n small = grind small
+
+word0 : (n : ℕ) → n < 2 ^ 16 → lane size16 0 n ≡ n
+unfolding lane
+word0 n small = grind small
+
+nibble_shift : (g : ℕ → ℕ) (b p : ℕ)
+    → p < 2
+    → g (2 * (b / 2)) < 256
+    → g (2 * (b / 2) + 1) < 256
+    → 2 * (b / 2) + p ≡ b
+    → lane size8 p ((g (2 * (b / 2)) + 256 * g (2 * (b / 2) + 1)) / 16) % 16 ≡ g b / 16 % 16
+unfolding lane
+nibble_shift g b p is_bit h0 h1 eq =
+    let g0 = g (2 * (b / 2)) in
+    let g1 = g (2 * (b / 2) + 1) in
+    let word : ℕ = g0 + 256 * g1 in
+    let low : word / 16 ≡ g0 / 16 + 16 * g1 = grind (h0, h1) in
+    let at0 : (word / 16) % 256 % 16 ≡ g0 / 16 % 16 = grind (low, h0, h1) in
+    let at1 : word / 16 / 256 % 256 ≡ g1 / 16 = grind (low, h0, h1) in
+    elim_bit p is_bit
+      (λ is0.
+        let same : g b ≡ g0 = ap g (rw (← eq, is0) omega) in
+        grind (at0, same, h0))
+      (λ is1.
+        let same : g b ≡ g1 = ap g (rw (← eq, is1) omega) in
+        grind (at1, same, h1))
+
+-- Unpacking high nibbles via 16-bit right shift by 4 and bitwise AND with 15.
+high_nib-byte : (g : ℕ → ℕ) (b : ℕ)
+    → ((j : ℕ) → j < 32 → g j < 256)
+    → b < 32
+    → bit_and
+        (lane size8 b (joined size16 16 λ m. lane size16 m (joined size8 32 g) / 16))
+        15
+      ≡ g b / 16 % 16
+high_nib-byte g b is_byte is_in =
+    let v = joined size8 32 g in
+    let m = b / 2 in
+    let p = b % 2 in
+    let split : 2 * m + p ≡ b = omega in
+    let shifted = joined size16 16 λ i. lane size16 i v / 16 in
+    let w0 : lane size8 0 (lane size16 m v) ≡ g (2 * m) =
+      lane-lane size8 size16 2 0 m v refl omega
+      ∙ lane-joined size8 (2 * m + 0) 32 g omega
+      ∙ mod-eq_of_lt (is_byte (2 * m + 0) omega)
+      ∙ ap g omega in
+    let w1 : lane size8 1 (lane size16 m v) ≡ g (2 * m + 1) =
+      lane-lane size8 size16 2 1 m v refl omega
+      ∙ lane-joined size8 (2 * m + 1) 32 g omega
+      ∙ mod-eq_of_lt (is_byte (2 * m + 1) omega) in
+    let word : lane size16 m v ≡ g (2 * m) + 256 * g (2 * m + 1) =
+      sym (word0 (lane size16 m v) (lane-lt size16 m v))
+      ∙ word16 (lane size16 m v)
+      ∙ rw (w0, w1) refl in
+    let byte_val : lane size8 b shifted ≡ lane size8 p (lane size16 m v / 16) =
+      ap (λ i. lane size8 i shifted) (sym split)
+      ∙ sym (lane-lane size8 size16 2 p m shifted refl omega)
+      ∙ ap (lane size8 p) (lane-joined size16 m 16 _ omega ∙ mod-eq_of_lt (grind (lane-lt size16 m v))) in
+    rw (byte_val, word, and15)
+      (nibble_shift g b p omega (is_byte (2 * m) omega) (is_byte (2 * m + 1) omega) split)
+
+mod _ (w x s out : List ℕ)
+    (w-bytes : (i : ℕ) → i < 128 → at w i < 256)
+    (x-bytes : (i : ℕ) → i < 256 → at x i < 256)
+    (s-fits : (i : ℕ) → i < 8 → at s i < 2 ^ 32) where
+
+  abbrev wanted : ℕ → ℕ
+  wanted = q4k_out w x s
+
+  abbrev pub arguments : List Argument
+  arguments = [ shared (array (unsigned size8) 128) w, shared (array (unsigned size8) 256) x,
+      shared (array (unsigned size32) 8) s, unique (array (unsigned size32) 16) out ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated 16 wanted, tt)
+
+  abbrev raw_of : ℕ → ℕ
+  raw_of g = joined size8 32 λ j. at w (32 * g + j)
+
+  abbrev lo_of : ℕ → ℕ
+  lo_of g = S.on_lanes V.both_bits size8 32 (raw_of g) (S.spread 0x0f0f_0f0f)
+
+  abbrev hi_of : ℕ → ℕ
+  hi_of g =
+      S.on_lanes V.both_bits size8 32
+        (joined size16 16 λ m. lane size16 m (raw_of g) / 16)
+        (S.spread 0x0f0f_0f0f)
+
+  abbrev nibs_of : ℕ → ℕ
+  nibs_of g = joined512 (lo_of g) (hi_of g)
+
+  abbrev xv_of : ℕ → ℕ
+  xv_of g = joined size8 64 λ j. at x (64 * g + j)
+
+  abbrev sv_of : ℕ → ℕ
+  sv_of g = joined512 (S.spread (at s (2 * g))) (S.spread (at s (2 * g + 1)))
+
+  abbrev ones : ℕ
+  ones = twice (S.spread 0x0101_0101)
+
+  abbrev dots_of : ℕ → ℕ
+  dots_of g = times (dot (none_of 0) (xv_of g) (nibs_of g)) (sv_of g)
+
+  abbrev wsums_of : ℕ → ℕ
+  wsums_of g = times (dot (none_of 0) ones (nibs_of g)) (sv_of g)
+
+  abbrev acc_dots : ℕ
+  acc_dots = plus (plus (plus (dots_of 0) (dots_of 1)) (dots_of 2)) (dots_of 3)
+
+  abbrev acc_wsums : ℕ
+  acc_wsums = plus (plus (plus (wsums_of 0) (wsums_of 1)) (wsums_of 2)) (wsums_of 3)
+
+  -- All 64 nibbles of group `g` packed into zmm1.
+  nibble-lane : (g b : ℕ)
+      → g < 4
+      → b < 64
+      → let raw = joined size8 32 λ j. at w (32 * g + j) in
+        let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+        let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+        let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+        widened (lane size8 b (joined512 lo hi)) ≡ nib w g (b / 32) (b % 32)
+  nibble-lane g b is_g is_b =
+      let raw = joined size8 32 λ j. at w (32 * g + j) in
+      let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+      let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+      let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+      let j = b % 32 in
+      let in_lo : b < 32 → lane size8 b lo ≡ at w (32 * g + b) % 16 = λ h.
+        lane-joined size8 b 32 _ h
+        ∙ mod-eq_of_lt (grind (S.fifteens-byte b h, and15))
+        ∙ rw (S.fifteens-byte b h, lane-joined size8 b 32 _ h, mod-eq_of_lt (w-bytes (32 * g + b) omega), and15) refl in
+      let in_hi : 32 ≤ b → lane size8 (b - 32) hi ≡ at w (32 * g + (b - 32)) / 16 % 16 = λ h.
+        let k = b - 32 in
+        lane-joined size8 k 32 _ omega
+        ∙ mod-eq_of_lt (grind (S.fifteens-byte k omega, and15))
+        ∙ rw (S.fifteens-byte k omega) (high_nib-byte (λ i. at w (32 * g + i)) k (λ i hi. w-bytes (32 * g + i) omega) omega) in
+      let val : lane size8 b (joined512 lo hi) ≡ nib w g (b / 32) j =
+        joined512-lane size8 32 b lo hi refl is_b ∙ split_case lo hi in_lo in_hi in
+      rw val (not_negative (nib w g (b / 32) j) (nib_small g (b / 32) j))
+    where
+      nib_small : (g h j : ℕ) → nib w g h j ≤ 15
+      nib_small g h j = grind
+      split_case : (lo hi : ℕ)
+          → (b < 32 → lane size8 b lo ≡ at w (32 * g + b) % 16)
+          → (32 ≤ b → lane size8 (b - 32) hi ≡ at w (32 * g + (b - 32)) / 16 % 16)
+          → cond (ltb b 32) (lane size8 b lo) (lane size8 (b - 32) hi) ≡ nib w g (b / 32) (b % 32)
+      split_case lo hi fl fh = grind
+
+  -- Broadcasted scale lane for group `g` in zmm6.
+  scale-lane : (g r : ℕ) → g < 4 → r < 16
+      → lane size32 r (joined512 (S.spread (at s (2 * g))) (S.spread (at s (2 * g + 1))))
+        ≡ at s (2 * g + r / 8)
+  scale-lane g r is_g is_r =
+      joined512-lane size32 8 r _ _ refl is_r
+      ∙ elim_lt8 r is_r
+          (λ lo.
+            let lane_s : lane size32 r (S.spread (at s (2 * g))) ≡ at s (2 * g) =
+              lane-joined size32 r 8 _ lo
+              ∙ mod-eq_of_lt (lane-lt size32 0 (at s (2 * g)))
+              ∙ dword0 (at s (2 * g)) (s-fits (2 * g) omega) in
+            grind (lane_s, lo))
+          (λ hi.
+            let lane_s : lane size32 (r - 8) (S.spread (at s (2 * g + 1))) ≡ at s (2 * g + 1) =
+              lane-joined size32 (r - 8) 8 _ omega
+              ∙ mod-eq_of_lt (lane-lt size32 0 (at s (2 * g + 1)))
+              ∙ dword0 (at s (2 * g + 1)) (s-fits (2 * g + 1) omega) in
+            grind (lane_s, hi))
+
+  -- One group's dot product lane (before scaling).
+  group-dot-lane : (g r a : ℕ) → g < 4 → r < 16
+      → let raw = joined size8 32 λ j. at w (32 * g + j) in
+        let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+        let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+        let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+        let xv = joined size8 64 λ j. at x (64 * g + j) in
+        lane size32 r (dot (none_of a) xv (joined512 lo hi))
+        ≡ q4k_quad w x g (r / 8) (r % 8) % 2 ^ 32
+  group-dot-lane g r a is_g is_r =
+      let h = r / 8 in
+      let q = r % 8 in
+      let raw = joined size8 32 λ j. at w (32 * g + j) in
+      let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+      let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+      let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+      let xv = joined size8 64 λ j. at x (64 * g + j) in
+      dot-lane (none_of a) xv (joined512 lo hi) r (q4k_quad w x g h q)
+        (λ j. at x (64 * g + 32 * h + 4 * q + j))
+        (λ j. nib w g h (4 * q + j))
+        is_r
+        (λ j is_j.
+          lane-lane size8 size32 4 j r xv refl is_j
+          ∙ lane-joined size8 (4 * r + j) 64 _ omega
+          ∙ mod-eq_of_lt (x-bytes (64 * g + (4 * r + j)) omega)
+          ∙ ap (at x) omega)
+        (λ j is_j.
+          nibble-lane g (4 * r + j) is_g omega
+          ∙ ap (λ m. nib w g m ((4 * r + j) % 32)) omega
+          ∙ ap (nib w g h) omega)
+        refl
+      ∙ rw (none-lane r a is_r) omega
+
+  -- One group's weight-sum lane (before scaling).
+  group-wsum-lane : (g r a : ℕ) → g < 4 → r < 16
+      → let raw = joined size8 32 λ j. at w (32 * g + j) in
+        let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+        let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+        let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+        let ones = twice (S.spread 0x0101_0101) in
+        lane size32 r (dot (none_of a) ones (joined512 lo hi))
+        ≡ q4k_quad_sum w g (r / 8) (r % 8) % 2 ^ 32
+  group-wsum-lane g r a is_g is_r =
+      let h = r / 8 in
+      let q = r % 8 in
+      let raw = joined size8 32 λ j. at w (32 * g + j) in
+      let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+      let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+      let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+      let ones = twice (S.spread 0x0101_0101) in
+      dot-lane (none_of a) ones (joined512 lo hi) r (q4k_quad_sum w g h q)
+        (λ _. 1)
+        (λ j. nib w g h (4 * q + j))
+        is_r
+        (λ j is_j.
+          lane-lane size8 size32 4 j r ones refl is_j
+          ∙ twice-lane size8 32 (4 * r + j) (S.spread 0x0101_0101) refl omega
+          ∙ S.ones-byte ((4 * r + j) % 32) omega)
+        (λ j is_j.
+          nibble-lane g (4 * r + j) is_g omega
+          ∙ ap (λ m. nib w g m ((4 * r + j) % 32)) omega
+          ∙ ap (nib w g h) omega)
+        grind
+      ∙ rw (none-lane r a is_r) omega
+
+  -- One group's scaled dot lane.
+  scaled-dot : (g r a : ℕ) → g < 4 → r < 16
+      → let raw = joined size8 32 λ j. at w (32 * g + j) in
+        let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+        let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+        let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+        let xv = joined size8 64 λ j. at x (64 * g + j) in
+        let sv = joined512 (S.spread (at s (2 * g))) (S.spread (at s (2 * g + 1))) in
+        lane size32 r (times (dot (none_of a) xv (joined512 lo hi)) sv)
+        ≡ q4k_group_dot w x s g (r / 8) (r % 8)
+  scaled-dot g r a is_g is_r =
+      times-lane r _ _ is_r
+      ∙ rw (group-dot-lane g r a is_g is_r, scale-lane g r is_g is_r) (mod-mul-mod _ _ (2 ^ 32))
+
+  -- One group's scaled weight-sum lane.
+  scaled-wsum : (g r a : ℕ) → g < 4 → r < 16
+      → let raw = joined size8 32 λ j. at w (32 * g + j) in
+        let lo = S.on_lanes V.both_bits size8 32 raw (S.spread 0x0f0f_0f0f) in
+        let sh = joined size16 16 λ m. lane size16 m raw / 16 in
+        let hi = S.on_lanes V.both_bits size8 32 sh (S.spread 0x0f0f_0f0f) in
+        let ones = twice (S.spread 0x0101_0101) in
+        let sv = joined512 (S.spread (at s (2 * g))) (S.spread (at s (2 * g + 1))) in
+        lane size32 r (times (dot (none_of a) ones (joined512 lo hi)) sv)
+        ≡ q4k_group_wsum w s g (r / 8) (r % 8)
+  scaled-wsum g r a is_g is_r =
+      times-lane r _ _ is_r
+      ∙ rw (group-wsum-lane g r a is_g is_r, scale-lane g r is_g is_r) (mod-mul-mod _ _ (2 ^ 32))
+
+  -- Sum of all four groups in lane `r` of zmm10.
+  all-dots : (r v0 v1 v2 v3 : ℕ) → r < 16
+      → lane size32 r v0 ≡ q4k_group_dot w x s 0 (r / 8) (r % 8)
+      → lane size32 r v1 ≡ q4k_group_dot w x s 1 (r / 8) (r % 8)
+      → lane size32 r v2 ≡ q4k_group_dot w x s 2 (r / 8) (r % 8)
+      → lane size32 r v3 ≡ q4k_group_dot w x s 3 (r / 8) (r % 8)
+      → lane size32 r (plus (plus (plus v0 v1) v2) v3) ≡ q4k_half_dot w x s (r / 8) (r % 8)
+  all-dots r v0 v1 v2 v3 is_r h0 h1 h2 h3 =
+      plus-lane r _ _ is_r
+      ∙ rw (plus-lane r _ _ is_r, plus-lane r _ _ is_r, h0, h1, h2, h3) refl
+
+  all-wsums : (r v0 v1 v2 v3 : ℕ) → r < 16
+      → lane size32 r v0 ≡ q4k_group_wsum w s 0 (r / 8) (r % 8)
+      → lane size32 r v1 ≡ q4k_group_wsum w s 1 (r / 8) (r % 8)
+      → lane size32 r v2 ≡ q4k_group_wsum w s 2 (r / 8) (r % 8)
+      → lane size32 r v3 ≡ q4k_group_wsum w s 3 (r / 8) (r % 8)
+      → lane size32 r (plus (plus (plus v0 v1) v2) v3) ≡ q4k_half_wsum w s (r / 8) (r % 8)
+  all-wsums r v0 v1 v2 v3 is_r h0 h1 h2 h3 =
+      plus-lane r _ _ is_r
+      ∙ rw (plus-lane r _ _ is_r, plus-lane r _ _ is_r, h0, h1, h2, h3) refl
+
+  fold-lane : (r v : ℕ) → r < 8
+      → lane size32 r (S.on_lanes V.sum size32 8 v (v / 2 ^ 256 % 2 ^ 256))
+        ≡ (lane size32 r v + lane size32 (8 + r) v) % 2 ^ 32
+  fold-lane r v is_r =
+      lane-joined size32 r 8 _ is_r
+      ∙ rw (high_half-lane r v is_r) omega
+
+  wanted-dot : (i : ℕ) → i < 8
+      → (lane size32 i acc_dots + lane size32 (8 + i) acc_dots) % 2 ^ 32 ≡ wanted i
+  wanted-dot i is_in =
+      let d0 = all-dots i (dots_of 0) (dots_of 1) (dots_of 2) (dots_of 3) omega
+        (scaled-dot 0 i 0 omega omega) (scaled-dot 1 i 0 omega omega)
+        (scaled-dot 2 i 0 omega omega) (scaled-dot 3 i 0 omega omega) in
+      let d1 = all-dots (8 + i) (dots_of 0) (dots_of 1) (dots_of 2) (dots_of 3) omega
+        (scaled-dot 0 (8 + i) 0 omega omega) (scaled-dot 1 (8 + i) 0 omega omega)
+        (scaled-dot 2 (8 + i) 0 omega omega) (scaled-dot 3 (8 + i) 0 omega omega) in
+      grind (d0, d1, is_in)
+
+  wanted-wsum : (r : ℕ) → r < 8
+      → (lane size32 r acc_wsums + lane size32 (8 + r) acc_wsums) % 2 ^ 32 ≡ wanted (8 + r)
+  wanted-wsum r is_in =
+      let w0 = all-wsums r (wsums_of 0) (wsums_of 1) (wsums_of 2) (wsums_of 3) omega
+        (scaled-wsum 0 r 0 omega omega) (scaled-wsum 1 r 0 omega omega)
+        (scaled-wsum 2 r 0 omega omega) (scaled-wsum 3 r 0 omega omega) in
+      let w1 = all-wsums (8 + r) (wsums_of 0) (wsums_of 1) (wsums_of 2) (wsums_of 3) omega
+        (scaled-wsum 0 (8 + r) 0 omega omega) (scaled-wsum 1 (8 + r) 0 omega omega)
+        (scaled-wsum 2 (8 + r) 0 omega omega) (scaled-wsum 3 (8 + r) 0 omega omega) in
+      grind (w0, w1, is_in)
+
+  abbrev folded_dot : ℕ
+  folded_dot = S.on_lanes V.sum size32 8 acc_dots (acc_dots / 2 ^ 256 % 2 ^ 256)
+
+  abbrev folded_wsum : ℕ
+  folded_wsum = S.on_lanes V.sum size32 8 acc_wsums (acc_wsums / 2 ^ 256 % 2 ^ 256)
+
+  store_dot : (old : ℕ → ℕ) (i : ℕ) → i < 8
+      → stored size32 8 8
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k acc_wsums)
+              (lane size32 k (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+          (stored size32 0 8
+            (joined size32 8 λ k.
+              V.on_integers V.sum size32 (lane size32 k acc_dots)
+                (lane size32 k (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+            old)
+          i
+        ≡ wanted i
+  unfolding stored folded_dot
+  store_dot old i is_in =
+      let here : (leb 0 i && ltb i 8) ≡ true = grind is_in in
+      let away : (leb 8 i && ltb i 16) ≡ false = grind is_in in
+      let same : i - 0 ≡ i = omega in
+      let cuts : joined size32 8
+            (λ k. V.on_integers V.sum size32 (lane size32 k acc_dots)
+              (lane size32 k (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+          ≡ S.on_lanes V.sum size32 8 acc_dots (acc_dots / 2 ^ 256 % 2 ^ 256) =
+        joined-cong size32 8 _ _ λ k is_in.
+          grind (high_cut acc_dots k is_in) in
+      rw (here, away, same, cuts) (
+        fold-lane i acc_dots is_in
+        ∙ wanted-dot i is_in)
+
+  store_wsum : (old : ℕ → ℕ) (i : ℕ) → 8 ≤ i → i < 16
+      → stored size32 8 8
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k acc_wsums)
+              (lane size32 k (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+          (stored size32 0 8
+            (joined size32 8 λ k.
+              V.on_integers V.sum size32 (lane size32 k acc_dots)
+                (lane size32 k (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+            old)
+          i
+        ≡ wanted i
+  unfolding stored folded_wsum
+  store_wsum old i lo hi =
+      let there : (leb 8 i && ltb i 16) ≡ true = grind (lo, hi) in
+      let back : 8 + (i - 8) ≡ i = omega in
+      let cuts : joined size32 8
+            (λ k. V.on_integers V.sum size32 (lane size32 k acc_wsums)
+              (lane size32 k (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+          ≡ S.on_lanes V.sum size32 8 acc_wsums (acc_wsums / 2 ^ 256 % 2 ^ 256) =
+        joined-cong size32 8 _ _ λ k is_in.
+          grind (high_cut acc_wsums k is_in) in
+      rw (there, cuts) (
+        fold-lane (i - 8) acc_wsums omega
+        ∙ wanted-wsum (i - 8) omega
+        ∙ ap wanted back)
+
+  store_out : (old : ℕ → ℕ) (i : ℕ) → i < 16
+      → stored size32 8 8
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k acc_wsums)
+              (lane size32 k (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+          (stored size32 0 8
+            (joined size32 8 λ k.
+              V.on_integers V.sum size32 (lane size32 k acc_dots)
+                (lane size32 k (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+            old)
+          i
+        ≡ wanted i
+  unfolding folded_dot folded_wsum
+  store_out old i is_in =
+      elim_lt8 i is_in (store_dot old i) (λ hi. store_wsum old i hi is_in)
+
+  close_store : (old : ℕ → ℕ) (i : ℕ) → i < 16
+      → stored size32 8 8
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k acc_wsums)
+              (lane size32 k (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+          (stored size32 0 8
+            (joined size32 8 λ k.
+              V.on_integers V.sum size32 (lane size32 k acc_dots)
+                (lane size32 k (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+            old)
+          i
+        ≡ wanted i
+  unfolding folded_dot folded_wsum
+  close_store old i is_in = store_out old i is_in
+
+  last_dot_lane : (a b : ℕ) (r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r (plus (plus (dots_of 0) (dots_of 1)) (dots_of 2))
+      → lane size32 r b ≡ lane size32 r (dots_of 3)
+      → lane size32 r (plus a b) ≡ lane size32 r acc_dots
+  last_dot_lane a b r is_r ha hb =
+      plus-lane r a b is_r
+      ∙ rw (ha, hb) (sym (plus-lane r (plus (plus (dots_of 0) (dots_of 1)) (dots_of 2)) (dots_of 3) is_r))
+
+  same_times_dot : (md ms : ℕ) (g r : ℕ) → g < 4 → r < 16
+      → lane size32 r md ≡ lane size32 r (dot (none_of 0) (xv_of g) (nibs_of g))
+      → lane size32 r ms ≡ lane size32 r (sv_of g)
+      → lane size32 r (times md ms) ≡ lane size32 r (dots_of g)
+  same_times_dot md ms g r is_g is_r hd hs =
+      times-lane r md ms is_r
+      ∙ rw (hd, hs) (sym (times-lane r (dot (none_of 0) (xv_of g) (nibs_of g)) (sv_of g) is_r))
+
+  same_times_wsum : (md ms : ℕ) (g r : ℕ) → g < 4 → r < 16
+      → lane size32 r md ≡ lane size32 r (dot (none_of 0) ones (nibs_of g))
+      → lane size32 r ms ≡ lane size32 r (sv_of g)
+      → lane size32 r (times md ms) ≡ lane size32 r (wsums_of g)
+  same_times_wsum md ms g r is_g is_r hd hs =
+      times-lane r md ms is_r
+      ∙ rw (hd, hs) (sym (times-lane r (dot (none_of 0) ones (nibs_of g)) (sv_of g) is_r))
+
+  same_dot : (sum a b : ℕ) (g r : ℕ) → g < 4 → r < 16
+      → lane size32 r sum ≡ 0
+      → ((j : ℕ) → j < 4
+          → lane size8 j (lane size32 r a) ≡ at x (64 * g + 32 * (r / 8) + 4 * (r % 8) + j))
+      → ((j : ℕ) → j < 4
+          → widened (lane size8 (4 * r + j) b) ≡ nib w g (r / 8) (4 * (r % 8) + j))
+      → lane size32 r (dot sum a b)
+        ≡ lane size32 r (dot (none_of 0) (xv_of g) (nibs_of g))
+  same_dot sum a b g r is_g is_r hz hx hw =
+      let h = r / 8 in
+      let q = r % 8 in
+      let machine : lane size32 r (dot sum a b) ≡ (lane size32 r sum + q4k_quad w x g h q) % 2 ^ 32 =
+        dot-lane sum a b r (q4k_quad w x g h q)
+          (λ j. at x (64 * g + 32 * h + 4 * q + j))
+          (λ j. nib w g h (4 * q + j))
+          is_r hx hw refl in
+      let zeroed : (lane size32 r sum + q4k_quad w x g h q) % 2 ^ 32 ≡ q4k_quad w x g h q % 2 ^ 32 =
+        rw hz omega in
+      let recon : lane size32 r (dot (none_of 0) (xv_of g) (nibs_of g)) ≡ q4k_quad w x g h q % 2 ^ 32 =
+        group-dot-lane g r 0 is_g is_r in
+      machine ∙ zeroed ∙ sym recon
+
+  same_wdot : (sum a b : ℕ) (g r : ℕ) → g < 4 → r < 16
+      → lane size32 r sum ≡ 0
+      → ((j : ℕ) → j < 4 → lane size8 j (lane size32 r a) ≡ 1)
+      → ((j : ℕ) → j < 4
+          → widened (lane size8 (4 * r + j) b) ≡ nib w g (r / 8) (4 * (r % 8) + j))
+      → lane size32 r (dot sum a b)
+        ≡ lane size32 r (dot (none_of 0) ones (nibs_of g))
+  same_wdot sum a b g r is_g is_r hz hx hw =
+      let h = r / 8 in
+      let q = r % 8 in
+      let machine : lane size32 r (dot sum a b) ≡ (lane size32 r sum + q4k_quad_sum w g h q) % 2 ^ 32 =
+        dot-lane sum a b r (q4k_quad_sum w g h q)
+          (λ _. 1)
+          (λ j. nib w g h (4 * q + j))
+          is_r hx hw grind in
+      let zeroed : (lane size32 r sum + q4k_quad_sum w g h q) % 2 ^ 32 ≡ q4k_quad_sum w g h q % 2 ^ 32 =
+        rw hz omega in
+      let recon : lane size32 r (dot (none_of 0) ones (nibs_of g)) ≡ q4k_quad_sum w g h q % 2 ^ 32 =
+        group-wsum-lane g r 0 is_g is_r in
+      machine ∙ zeroed ∙ sym recon
+
+  mid_dot_lane : (a b : ℕ) (r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r (plus (dots_of 0) (dots_of 1))
+      → lane size32 r b ≡ lane size32 r (dots_of 2)
+      → lane size32 r (plus a b) ≡ lane size32 r (plus (plus (dots_of 0) (dots_of 1)) (dots_of 2))
+  mid_dot_lane a b r is_r ha hb =
+      plus-lane r a b is_r
+      ∙ rw (ha, hb) (sym (plus-lane r (plus (dots_of 0) (dots_of 1)) (dots_of 2) is_r))
+
+  first_dot_lane : (a b : ℕ) (r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r (dots_of 0)
+      → lane size32 r b ≡ lane size32 r (dots_of 1)
+      → lane size32 r (plus a b) ≡ lane size32 r (plus (dots_of 0) (dots_of 1))
+  first_dot_lane a b r is_r ha hb =
+      plus-lane r a b is_r
+      ∙ rw (ha, hb) (sym (plus-lane r (dots_of 0) (dots_of 1) is_r))
+
+  last_wsum_lane : (a b : ℕ) (r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r (plus (plus (wsums_of 0) (wsums_of 1)) (wsums_of 2))
+      → lane size32 r b ≡ lane size32 r (wsums_of 3)
+      → lane size32 r (plus a b) ≡ lane size32 r acc_wsums
+  last_wsum_lane a b r is_r ha hb =
+      plus-lane r a b is_r
+      ∙ rw (ha, hb) (sym (plus-lane r (plus (plus (wsums_of 0) (wsums_of 1)) (wsums_of 2)) (wsums_of 3) is_r))
+
+  mid_wsum_lane : (a b : ℕ) (r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r (plus (wsums_of 0) (wsums_of 1))
+      → lane size32 r b ≡ lane size32 r (wsums_of 2)
+      → lane size32 r (plus a b) ≡ lane size32 r (plus (plus (wsums_of 0) (wsums_of 1)) (wsums_of 2))
+  mid_wsum_lane a b r is_r ha hb =
+      plus-lane r a b is_r
+      ∙ rw (ha, hb) (sym (plus-lane r (plus (wsums_of 0) (wsums_of 1)) (wsums_of 2) is_r))
+
+  first_wsum_lane : (a b : ℕ) (r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r (wsums_of 0)
+      → lane size32 r b ≡ lane size32 r (wsums_of 1)
+      → lane size32 r (plus a b) ≡ lane size32 r (plus (wsums_of 0) (wsums_of 1))
+  first_wsum_lane a b r is_r ha hb =
+      plus-lane r a b is_r
+      ∙ rw (ha, hb) (sym (plus-lane r (wsums_of 0) (wsums_of 1) is_r))
+
+  machine_fold_dot : (v : ℕ)
+      → ((r : ℕ) → r < 16 → lane size32 r v ≡ lane size32 r acc_dots)
+      → (k : ℕ) → k < 8
+      → lane size32 k
+          (joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j v)
+              (lane size32 j (V.cut V.bits256 (v / 2 ^ 256))))
+        ≡ wanted k
+  machine_fold_dot v lanes k is_in =
+      lane-joined size32 k 8 _ is_in
+      ∙ ap (λ n. n % 2 ^ bits size32) (
+          rw (high_cut v k is_in, lanes k omega, lanes (8 + k) omega) refl)
+      ∙ wanted-dot k is_in
+
+  machine_fold_wsum : (v : ℕ)
+      → ((r : ℕ) → r < 16 → lane size32 r v ≡ lane size32 r acc_wsums)
+      → (k : ℕ) → k < 8
+      → lane size32 k
+          (joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j v)
+              (lane size32 j (V.cut V.bits256 (v / 2 ^ 256))))
+        ≡ wanted (8 + k)
+  machine_fold_wsum v lanes k is_in =
+      lane-joined size32 k 8 _ is_in
+      ∙ ap (λ n. n % 2 ^ bits size32) (
+          rw (high_cut v k is_in, lanes k omega, lanes (8 + k) omega) refl)
+      ∙ wanted-wsum k is_in
+
+  joined16_small : (f : ℕ → ℕ) → joined size32 16 f < 2 ^ 512
+  unfolding joined
+  joined16_small f = grind
+
+  from_lanes16 : (v : ℕ) → v < 2 ^ 512
+      → v ≡ joined size32 16 λ k. lane size32 k v
+  from_lanes16 v small =
+      let width : bits size32 * 16 ≡ 512 = refl in
+      let div1 : v / 2 ^ (bits size32 * 0) ≡ v = grind in
+      sym (mod-eq_of_lt small)
+      ∙ ap (λ n. v % 2 ^ n) (sym width)
+      ∙ ap (λ n. n % 2 ^ (bits size32 * 16)) (sym div1)
+      ∙ sym (joined-lanes size32 0 16 v)
+      ∙ joined-cong size32 16 _ _ λ k is_in. ap (λ n. lane size32 n v) (zero-add k)
+
+  same_acc_dots : (v : ℕ) → v < 2 ^ 512
+      → ((r : ℕ) → r < 16 → lane size32 r v ≡ lane size32 r acc_dots)
+      → v ≡ acc_dots
+  same_acc_dots v small lanes =
+      from_lanes16 v small
+      ∙ joined-cong size32 16 _ _ lanes
+      ∙ sym (from_lanes16 acc_dots (joined16_small _))
+
+  same_acc_wsums : (v : ℕ) → v < 2 ^ 512
+      → ((r : ℕ) → r < 16 → lane size32 r v ≡ lane size32 r acc_wsums)
+      → v ≡ acc_wsums
+  same_acc_wsums v small lanes =
+      from_lanes16 v small
+      ∙ joined-cong size32 16 _ _ lanes
+      ∙ sym (from_lanes16 acc_wsums (joined16_small _))
+
+  close_rewritten : (vd vw : ℕ) (old : ℕ → ℕ) (i : ℕ) → i < 16
+      → vd ≡ acc_dots → vw ≡ acc_wsums
+      → stored size32 8 8
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k vw)
+              (lane size32 k (V.cut V.bits256 (vw / 2 ^ 256))))
+          (stored size32 0 8
+            (joined size32 8 λ k.
+              V.on_integers V.sum size32 (lane size32 k vd)
+                (lane size32 k (V.cut V.bits256 (vd / 2 ^ 256))))
+            old)
+          i
+        ≡ wanted i
+  close_rewritten vd vw old i is_in hd hw =
+      rw (hd, hw) (store_out old i is_in)
+
+  close_from_acc : (vd vw : ℕ) (old : ℕ → ℕ) (i : ℕ) → i < 16
+      → vd < 2 ^ 512 → vw < 2 ^ 512
+      → ((r : ℕ) → r < 16 → lane size32 r vd ≡ lane size32 r acc_dots)
+      → ((r : ℕ) → r < 16 → lane size32 r vw ≡ lane size32 r acc_wsums)
+      → stored size32 8 8
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k vw)
+              (lane size32 k (V.cut V.bits256 (vw / 2 ^ 256))))
+          (stored size32 0 8
+            (joined size32 8 λ k.
+              V.on_integers V.sum size32 (lane size32 k vd)
+                (lane size32 k (V.cut V.bits256 (vd / 2 ^ 256))))
+            old)
+          i
+        ≡ wanted i
+  close_from_acc vd vw old i is_in small_d small_w lanes_d lanes_w =
+      close_rewritten vd vw old i is_in
+        (same_acc_dots vd small_d lanes_d)
+        (same_acc_wsums vw small_w lanes_w)
+
+  close_machine : (dots wsums : ℕ) (old : ℕ → ℕ) (i : ℕ) → i < 16
+      → ((k : ℕ) → k < 8 → lane size32 k dots ≡ wanted k)
+      → ((k : ℕ) → k < 8 → lane size32 k wsums ≡ wanted (8 + k))
+      → stored size32 8 8 wsums (stored size32 0 8 dots old) i ≡ wanted i
+  unfolding stored
+  close_machine dots wsums old i is_in dots_ok wsums_ok =
+      elim_lt8 i is_in
+        (λ lo.
+          let away : (leb 8 i && ltb i 16) ≡ false = grind lo in
+          let here : (leb 0 i && ltb i 8) ≡ true = grind lo in
+          let zero : i - 0 ≡ i = omega in
+          rw (away, here, zero) (dots_ok i lo))
+        (λ hi.
+          let there : (leb 8 i && ltb i 16) ≡ true = grind (hi, is_in) in
+          let back : 8 + (i - 8) ≡ i = omega in
+          rw there (wsums_ok (i - 8) omega ∙ ap wanted back))
+
+  same_w : (entry : Entry) (i : ℕ) → found_in entry call 0 i ≡ at w i
+  same_w entry i = refl
+
+  same_x : (entry : Entry) (i : ℕ) → found_in entry call 1 i ≡ at x i
+  same_x entry i = refl
+
+  same_s : (entry : Entry) (i : ℕ) → found_in entry call 2 i ≡ at s i
+  same_s entry i = refl
+
+  area3 : (f : ℕ → ℕ) (c : (ℕ → ℕ → ℕ)) (i : ℕ) → with_area 3 f c 3 i ≡ f i
+  unfolding with_area
+  area3 f c i = grind
+
+  stored_size32 : (s : Size) (n count v : ℕ) (old : ℕ → ℕ) (i : ℕ)
+      → s ≡ size32 → n ≡ 8 → count ≡ 8
+      → stored s n count v old i ≡ stored size32 8 8 v old i
+  stored_size32 s n count v old i hs hn hc = rw (hs, hn, hc) refl
+
+  stored_inner : (s : Size) (count v : ℕ) (old : ℕ → ℕ) (i : ℕ)
+      → s ≡ size32 → count ≡ 8
+      → stored s 0 count v old i ≡ stored size32 0 8 v old i
+  stored_inner s count v old i hs hc = rw (hs, hc) refl
+
+  stored_old : (v : ℕ) (old old' : ℕ → ℕ) (i : ℕ)
+      → ((j : ℕ) → old j ≡ old' j)
+      → stored size32 8 8 v old i ≡ stored size32 8 8 v old' i
+  stored_old v old old' i same = grind (same i)
+
+  stored_cong : (v v' : ℕ) (old old' : ℕ → ℕ) (i : ℕ)
+      → v ≡ v' → old ≡ old'
+      → stored size32 8 8 v old i ≡ stored size32 8 8 v' old' i
+  stored_cong v v' old old' i hv ho = rw (hv, ho) refl
+
+  stored_cong0 : (v v' : ℕ) (old old' : ℕ → ℕ) (i : ℕ)
+      → v ≡ v' → old ≡ old'
+      → stored size32 0 8 v old i ≡ stored size32 0 8 v' old' i
+  stored_cong0 v v' old old' i hv ho = rw (hv, ho) refl
+
+  inner_cong : (v v' : ℕ) (old old' : ℕ → ℕ)
+      → v ≡ v' → ((j : ℕ) → old j ≡ old' j)
+      → stored size32 0 8 v old ≡ stored size32 0 8 v' old'
+  inner_cong v v' old old' hv ho = grind (hv, ho)
+
+  finish_lo : (w d : ℕ) (old : ℕ → ℕ) (i : ℕ) → i < 8
+      → lane size32 i d ≡ wanted i
+      → stored size32 8 8 w (stored size32 0 8 d old) i ≡ wanted i
+  unfolding stored
+  finish_lo w d old i is_in same =
+      let away : (leb 8 i && ltb i 16) ≡ false = grind is_in in
+      let here : (leb 0 i && ltb i 8) ≡ true = grind is_in in
+      let zero : i - 0 ≡ i = omega in
+      rw (away, here, zero) same
+
+  finish_hi : (w : ℕ) (old : ℕ → ℕ) (i : ℕ) → 8 ≤ i → i < 16
+      → lane size32 (i - 8) w ≡ wanted i
+      → stored size32 8 8 w old i ≡ wanted i
+  unfolding stored
+  finish_hi w old i lo hi same =
+      let there : (leb 8 i && ltb i 16) ≡ true = grind (lo, hi) in
+      rw there same
+
+  joined8_lane : (f : ℕ → ℕ) (i : ℕ) → i < 8 → f i < 2 ^ 32
+      → lane size32 i (joined size32 8 f) ≡ f i
+  joined8_lane f i is_in small =
+      lane-joined size32 i 8 f is_in ∙ mod-eq_of_lt small
+
+  dot_acc_lane : (i : ℕ) → i < 16
+      → lane size32 i acc_dots ≡ q4k_half_dot w x s (i / 8) (i % 8)
+  dot_acc_lane i is_in =
+      all-dots i (dots_of 0) (dots_of 1) (dots_of 2) (dots_of 3) is_in
+        (scaled-dot 0 i 0 omega omega) (scaled-dot 1 i 0 omega omega)
+        (scaled-dot 2 i 0 omega omega) (scaled-dot 3 i 0 omega omega)
+
+  wsum_acc_lane : (i : ℕ) → i < 16
+      → lane size32 i acc_wsums ≡ q4k_half_wsum w s (i / 8) (i % 8)
+  wsum_acc_lane i is_in =
+      all-wsums i (wsums_of 0) (wsums_of 1) (wsums_of 2) (wsums_of 3) is_in
+        (scaled-wsum 0 i 0 omega omega) (scaled-wsum 1 i 0 omega omega)
+        (scaled-wsum 2 i 0 omega omega) (scaled-wsum 3 i 0 omega omega)
+
+  machine_dots : (v : ℕ) → v ≡ acc_dots → (i : ℕ) → i < 16
+      → lane size32 i v ≡ q4k_half_dot w x s (i / 8) (i % 8)
+  machine_dots v eq i is_in = ap (lane size32 i) eq ∙ dot_acc_lane i is_in
+
+  machine_wsums : (v : ℕ) → v ≡ acc_wsums → (i : ℕ) → i < 16
+      → lane size32 i v ≡ q4k_half_wsum w s (i / 8) (i % 8)
+  machine_wsums v eq i is_in = ap (lane size32 i) eq ∙ wsum_acc_lane i is_in
+
+  fold_dots : (v : ℕ) (i : ℕ) → i < 8 → v ≡ acc_dots
+      → lane size32 i
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k (V.cut V.bits256 v))
+              (lane size32 k (V.cut V.bits256 (v / 2 ^ 256))))
+        ≡ wanted i
+  fold_dots v i lo eq =
+      lane-joined size32 i 8 _ lo
+      ∙ rw (eq, low_cut acc_dots i lo, high_cut acc_dots i lo) (wanted-dot i lo)
+
+  fold_wsums : (v : ℕ) (i : ℕ) → 8 ≤ i → i < 16 → v ≡ acc_wsums
+      → lane size32 (i - 8)
+          (joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k (V.cut V.bits256 v))
+              (lane size32 k (V.cut V.bits256 (v / 2 ^ 256))))
+        ≡ wanted i
+  fold_wsums v i lo hi eq =
+      let back : 8 + (i - 8) ≡ i = omega in
+      lane-joined size32 (i - 8) 8 _ omega
+      ∙ rw (eq, low_cut acc_wsums (i - 8) omega, high_cut acc_wsums (i - 8) omega) (
+          wanted-wsum (i - 8) omega ∙ ap wanted back)
+
+  vec_at : (j n : ℕ) (s : Registers) → (set_vector j n s).vector j ≡ n
+  unfolding set_vector
+  vec_at j n s = grind
+
+  vec_lit : (n : ℕ) (s : Registers) → (set_vector 11 n s).vector 11 ≡ n
+  unfolding set_vector
+  vec_lit n s = refl
+
+  lanes8 : V.lane_count V.bits256 size32 ≡ 8
+  lanes8 = refl
+
+  lanes16 : V.lane_count V.bits512 size32 ≡ 16
+  lanes16 = refl
+
+  plus_lane_same : (a a' b b' r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r a'
+      → lane size32 r b ≡ lane size32 r b'
+      → lane size32 r (plus a b) ≡ lane size32 r (plus a' b')
+  plus_lane_same a a' b b' r is_in ha hb =
+      plus-lane r a b is_in ∙ rw (ha, hb) (sym (plus-lane r a' b' is_in))
+
+  times_lane_same : (a a' b b' r : ℕ) → r < 16
+      → lane size32 r a ≡ lane size32 r a'
+      → lane size32 r b ≡ lane size32 r b'
+      → lane size32 r (times a b) ≡ lane size32 r (times a' b')
+  times_lane_same a a' b b' r is_in ha hb =
+      times-lane r a b is_in ∙ rw (ha, hb) (sym (times-lane r a' b' is_in))
+
+  wsum_nest_lane : (g0 g1 g2 g3 acc r : ℕ) → r < 16
+      → lane size32 r g0 ≡ lane size32 r (wsums_of 0)
+      → lane size32 r g1 ≡ lane size32 r (wsums_of 1)
+      → lane size32 r g2 ≡ lane size32 r (wsums_of 2)
+      → lane size32 r g3 ≡ lane size32 r (wsums_of 3)
+      → acc ≡ plus (plus (plus g0 g1) g2) g3
+      → lane size32 r acc ≡ lane size32 r acc_wsums
+  wsum_nest_lane g0 g1 g2 g3 acc r is_in h0 h1 h2 h3 same =
+      rw same (
+        plus_lane_same _ _ _ _ r is_in
+          (plus_lane_same _ _ _ _ r is_in
+            (plus_lane_same _ _ _ _ r is_in h0 h1)
+            h2)
+          h3)
+
+  dot_nest_lane : (g0 g1 g2 g3 acc r : ℕ) → r < 16
+      → lane size32 r g0 ≡ lane size32 r (dots_of 0)
+      → lane size32 r g1 ≡ lane size32 r (dots_of 1)
+      → lane size32 r g2 ≡ lane size32 r (dots_of 2)
+      → lane size32 r g3 ≡ lane size32 r (dots_of 3)
+      → acc ≡ plus (plus (plus g0 g1) g2) g3
+      → lane size32 r acc ≡ lane size32 r acc_dots
+  dot_nest_lane g0 g1 g2 g3 acc r is_in h0 h1 h2 h3 same =
+      rw same (
+        plus_lane_same _ _ _ _ r is_in
+          (plus_lane_same _ _ _ _ r is_in
+            (plus_lane_same _ _ _ _ r is_in h0 h1)
+            h2)
+          h3)
+
+  fold_lane_eq : (acc acc' low high : ℕ) (k : ℕ) → k < 8
+      → ((r : ℕ) → r < 16 → lane size32 r acc ≡ lane size32 r acc')
+      → low ≡ acc
+      → high ≡ V.cut V.bits256 (acc / 2 ^ 256)
+      → V.on_integers V.sum size32 (lane size32 k low) (lane size32 k high)
+        ≡ V.on_integers V.sum size32 (lane size32 k (V.cut V.bits256 acc'))
+            (lane size32 k (V.cut V.bits256 (acc' / 2 ^ 256)))
+  fold_lane_eq acc acc' low high k is_in lanes hlow hhigh =
+      rw (hlow, hhigh) (
+        let low0 : lane size32 k (V.cut V.bits256 acc) ≡ lane size32 k acc = low_cut acc k is_in in
+        let high0 : lane size32 k (V.cut V.bits256 (acc / 2 ^ 256)) ≡ lane size32 (8 + k) acc =
+          high_cut acc k is_in in
+        let low1 : lane size32 k (V.cut V.bits256 acc') ≡ lane size32 k acc' = low_cut acc' k is_in in
+        let high1 : lane size32 k (V.cut V.bits256 (acc' / 2 ^ 256)) ≡ lane size32 (8 + k) acc' =
+          high_cut acc' k is_in in
+        rw (high0, low1, high1, lanes k omega, lanes (8 + k) omega) refl)
+
+  peek : (sz : Size) (n count v : ℕ) (old : ℕ → ℕ) (i : ℕ)
+      → stored sz n count v old i
+        ≡ cond (leb n i && ltb i (n + count)) (lane sz (i - n) v) (old i)
+  unfolding stored
+  peek sz n count v old i = refl
+
+  count8 : V.byte_count V.bits256 / bytes size32 ≡ 8
+  count8 = refl
+
+  count_of : (sz : Size) → sz ≡ size32 → V.byte_count V.bits256 / bytes sz ≡ 8
+  count_of sz eq = rw eq count8
+
+  size_out : (sz : Size) → sz ≡ size32 → sz ≡ size32
+  size_out sz eq = eq
+
+  same_dots : (v : ℕ) → v ≡ acc_dots → v ≡ acc_dots
+  same_dots v eq = eq
+
+  same_wsums : (v : ℕ) → v ≡ acc_wsums → v ≡ acc_wsums
+  same_wsums v eq = eq
+
+  fold_machine_dots : (acc folded : ℕ) (i : ℕ) → i < 8
+      → (folded
+        ≡ joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k (V.cut V.bits256 acc))
+              (lane size32 k (V.cut V.bits256 (acc / 2 ^ 256))))
+      → acc ≡ acc_dots
+      → lane size32 i folded ≡ wanted i
+  fold_machine_dots acc folded i lo same is_acc =
+      rw same (
+        lane-joined size32 i 8 _ lo
+        ∙ rw (is_acc, low_cut acc_dots i lo, high_cut acc_dots i lo) (wanted-dot i lo))
+
+  fold_machine_wsums : (acc folded : ℕ) (i : ℕ) → 8 ≤ i → i < 16
+      → (folded
+        ≡ joined size32 8 λ k.
+            V.on_integers V.sum size32 (lane size32 k (V.cut V.bits256 acc))
+              (lane size32 k (V.cut V.bits256 (acc / 2 ^ 256))))
+      → acc ≡ acc_wsums
+      → lane size32 (i - 8) folded ≡ wanted i
+  fold_machine_wsums acc folded i lo hi same is_acc =
+      let back : 8 + (i - 8) ≡ i = omega in
+      rw same (
+        lane-joined size32 (i - 8) 8 _ omega
+        ∙ rw (is_acc, low_cut acc_wsums (i - 8) omega, high_cut acc_wsums (i - 8) omega) (
+            wanted-wsum (i - 8) omega ∙ ap wanted back))
+
+  close_hi : (sz : Size) (count wsums : ℕ) (old : ℕ → ℕ) (i : ℕ)
+      → sz ≡ size32 → count ≡ 8 → 8 ≤ i → i < 16
+      → lane size32 (i - 8) wsums ≡ wanted i
+      → cond (leb 8 i && ltb i (8 + count)) (lane sz (i - 8) wsums) (old i) ≡ wanted i
+  close_hi sz count wsums old i hs hc lo hi same =
+      let there : (leb 8 i && ltb i (8 + count)) ≡ true = grind (hc, lo, hi) in
+      rw (there, hs) same
+
+  close_lo : (sz : Size) (count wsums dots : ℕ) (old : ℕ → ℕ) (i : ℕ)
+      → sz ≡ size32 → count ≡ 8 → i < 8
+      → lane size32 i dots ≡ wanted i
+      → cond (leb 8 i && ltb i (8 + count)) (lane sz (i - 8) wsums)
+          (cond (leb 0 i && ltb i (0 + count)) (lane sz (i - 0) dots) (old i))
+        ≡ wanted i
+  close_lo sz count wsums dots old i hs hc is_in same =
+      let away : (leb 8 i && ltb i (8 + count)) ≡ false = grind (hc, is_in) in
+      let here : (leb 0 i && ltb i (0 + count)) ≡ true = grind (hc, is_in) in
+      let zero : i - 0 ≡ i = omega in
+      rw (away, here, hs, zero) same
+
+  finish_fill : (sz : Size) (count dots wsums : ℕ) (old : ℕ → ℕ) (i : ℕ)
+      → sz ≡ size32 → count ≡ 8 → i < 16
+      → ((k : ℕ) → k < 8 → lane size32 k dots ≡ wanted k)
+      → ((k : ℕ) → k < 8 → lane size32 k wsums ≡ wanted (8 + k))
+      → stored sz 8 count wsums (stored sz 0 count dots old) i ≡ wanted i
+  unfolding stored
+  finish_fill sz count dots wsums old i hs hc is_in dots_ok wsums_ok =
+      elim_lt8 i is_in
+        (λ lo.
+          close_lo sz count wsums dots old i hs hc lo (dots_ok i lo))
+        (λ hi.
+          let back : 8 + (i - 8) ≡ i = omega in
+          close_hi sz count wsums (stored sz 0 count dots old) i hs hc hi is_in (
+            wsums_ok (i - 8) omega ∙ ap wanted back))
+
+  machine_dots_lane : (k : ℕ) → k < 8
+      → lane size32 k
+          (joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j (V.cut V.bits256 acc_dots))
+              (lane size32 j (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+        ≡ wanted k
+  machine_dots_lane k is_in = fold_machine_dots acc_dots _ k is_in refl refl
+
+  machine_wsums_lane : (k : ℕ) → k < 8
+      → lane size32 k
+          (joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j (V.cut V.bits256 acc_wsums))
+              (lane size32 j (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+        ≡ wanted (8 + k)
+  machine_wsums_lane k is_in =
+      let hi : 8 ≤ 8 + k = omega in
+      let bound : 8 + k < 16 = omega in
+      let back : 8 + k - 8 ≡ k = omega in
+      ap
+        (λ n.
+          lane size32 n
+            (joined size32 8 λ j.
+              V.on_integers V.sum size32 (lane size32 j (V.cut V.bits256 acc_wsums))
+                (lane size32 j (V.cut V.bits256 (acc_wsums / 2 ^ 256)))))
+        (sym back)
+      ∙ fold_machine_wsums acc_wsums _ (8 + k) hi bound refl refl
+
+  dots_of_machine : (folded : ℕ)
+      → (folded
+        ≡ joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j (V.cut V.bits256 acc_dots))
+              (lane size32 j (V.cut V.bits256 (acc_dots / 2 ^ 256))))
+      → (k : ℕ) → k < 8 → lane size32 k folded ≡ wanted k
+  dots_of_machine folded same k is_in = rw same (machine_dots_lane k is_in)
+
+  wsums_of_machine : (folded : ℕ)
+      → (folded
+        ≡ joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j (V.cut V.bits256 acc_wsums))
+              (lane size32 j (V.cut V.bits256 (acc_wsums / 2 ^ 256))))
+      → (k : ℕ) → k < 8 → lane size32 k folded ≡ wanted (8 + k)
+  wsums_of_machine folded same k is_in = rw same (machine_wsums_lane k is_in)
+
+  close_dot_lane : (dots low high : ℕ) (k : ℕ) → k < 8
+      → (dots
+        ≡ joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j low) (lane size32 j high))
+      → low ≡ acc_dots
+      → high ≡ V.cut V.bits256 (acc_dots / 2 ^ 256)
+      → lane size32 k dots ≡ wanted k
+  close_dot_lane dots low high k in8 same hlow hhigh =
+      rw same (
+        lane-joined size32 k 8 _ in8
+        ∙ ap (λ n. n % 2 ^ bits size32) (
+            (fold_lane_eq acc_dots acc_dots low high k in8
+              (λ r is_r. refl)
+              hlow hhigh)
+            ∙ rw (low_cut acc_dots k in8, high_cut acc_dots k in8) refl)
+        ∙ wanted-dot k in8)
+
+  close_wsum_lane : (wsums low high : ℕ) (k : ℕ) → k < 8
+      → (wsums
+        ≡ joined size32 8 λ j.
+            V.on_integers V.sum size32 (lane size32 j low) (lane size32 j high))
+      → low ≡ acc_wsums
+      → high ≡ V.cut V.bits256 (acc_wsums / 2 ^ 256)
+      → lane size32 k wsums ≡ wanted (8 + k)
+  close_wsum_lane wsums low high k in8 same hlow hhigh =
+      rw same (
+        lane-joined size32 k 8 _ in8
+        ∙ ap (λ n. n % 2 ^ bits size32) (
+            (fold_lane_eq acc_wsums acc_wsums low high k in8
+              (λ r is_r. refl)
+              hlow hhigh)
+            ∙ rw (low_cut acc_wsums k in8, high_cut acc_wsums k in8) refl)
+        ∙ wanted-wsum k in8)
+
+  pub implements : Implements body arguments none λ _ left. IsQ4k w x s left.0
+  implements = record {
+    result = tt;
+    left = (tabulated 16 wanted, tt);
+    is_valid = (tt, ((length-tabulated _ _,
+        λ i is_in. rw (get_or-tabulated 16 wanted i is_in) (grind)), tt));
+    is_allowed = get_or-tabulated _ wanted;
+    is_only = λ _ others valid each. (refl, λ i. (is_tabulated 16 wanted others.0 valid.1.0.0 each i, tt));
+    computes = begin omega λ entry known.
+        within 0 0 omega (
+        within 1 0 omega (
+        within 2 0 omega (
+        within 2 1 omega (
+        within 0 32 omega (
+        within 1 64 omega (
+        within 2 2 omega (
+        within 2 3 omega (
+        within 0 64 omega (
+        within 1 128 omega (
+        within 2 4 omega (
+        within 2 5 omega (
+        within 0 96 omega (
+        within 1 192 omega (
+        within 2 6 omega (
+        within 2 7 omega (
+        within 3 0 omega (
+        within 3 8 omega (
+          (refl, tt, ((λ i is_in.
+            rw (area3 _ _ i,
+                stored_size32 _ _ _ _ _ i refl refl (count_of _ refl),
+                stored_old _ _ _ i
+                  (λ j. stored_inner _ _ _ _ j refl (count_of _ refl)),
+                lanes8, lanes16,
+                get_or-tabulated 16 wanted i is_in)
+              (close_from_acc _ _ _ i is_in
+                (joined16_small _) (joined16_small _)
+                (λ r is_r. last_dot_lane _ _ r is_r
+                  (mid_dot_lane _ _ r is_r
+                    (first_dot_lane _ _ r is_r
+                      (same_times_dot _ _ 0 r omega is_r
+                        (same_dot _ _ _ 0 r omega is_r
+                          (none-lane r _ is_r)
+                          (λ j is_j.
+                            lane-lane size8 size32 4 j r _ refl is_j
+                            ∙ lane-joined size8 (4 * r + j) 64 _ omega
+                            ∙ mod-eq_of_lt
+                                (rw (← same_x entry (0 + (4 * r + j)))
+                                  (x-bytes (0 + (4 * r + j)) omega))
+                            ∙ same_x entry (0 + (4 * r + j))
+                            ∙ ap (at x) omega)
+                          (λ j is_j.
+                            nibble-lane 0 (4 * r + j) omega omega
+                            ∙ ap (λ m. nib w 0 m ((4 * r + j) % 32)) omega
+                            ∙ ap (nib w 0 (r / 8)) omega))
+                          refl)
+                      (same_times_dot _ _ 1 r omega is_r
+                        (same_dot _ _ _ 1 r omega is_r
+                          (none-lane r _ is_r)
+                          (λ j is_j.
+                            lane-lane size8 size32 4 j r _ refl is_j
+                            ∙ lane-joined size8 (4 * r + j) 64 _ omega
+                            ∙ mod-eq_of_lt
+                                (rw (← same_x entry (64 + (4 * r + j)))
+                                  (x-bytes (64 + (4 * r + j)) omega))
+                            ∙ same_x entry (64 + (4 * r + j))
+                            ∙ ap (at x) omega)
+                          (λ j is_j.
+                            nibble-lane 1 (4 * r + j) omega omega
+                            ∙ ap (λ m. nib w 1 m ((4 * r + j) % 32)) omega
+                            ∙ ap (nib w 1 (r / 8)) omega))
+                        refl))
+                    (same_times_dot _ _ 2 r omega is_r
+                      (same_dot _ _ _ 2 r omega is_r
+                        (none-lane r _ is_r)
+                        (λ j is_j.
+                          lane-lane size8 size32 4 j r _ refl is_j
+                          ∙ lane-joined size8 (4 * r + j) 64 _ omega
+                          ∙ mod-eq_of_lt
+                              (rw (← same_x entry (128 + (4 * r + j)))
+                                (x-bytes (128 + (4 * r + j)) omega))
+                          ∙ same_x entry (128 + (4 * r + j))
+                          ∙ ap (at x) omega)
+                        (λ j is_j.
+                          nibble-lane 2 (4 * r + j) omega omega
+                          ∙ ap (λ m. nib w 2 m ((4 * r + j) % 32)) omega
+                          ∙ ap (nib w 2 (r / 8)) omega))
+                      refl))
+                  (same_times_dot _ _ 3 r omega is_r
+                    (same_dot _ _ _ 3 r omega is_r
+                      (none-lane r _ is_r)
+                      (λ j is_j.
+                        lane-lane size8 size32 4 j r _ refl is_j
+                        ∙ lane-joined size8 (4 * r + j) 64 _ omega
+                        ∙ mod-eq_of_lt
+                            (rw (← same_x entry (192 + (4 * r + j)))
+                              (x-bytes (192 + (4 * r + j)) omega))
+                        ∙ same_x entry (192 + (4 * r + j))
+                        ∙ ap (at x) omega)
+                      (λ j is_j.
+                        nibble-lane 3 (4 * r + j) omega omega
+                        ∙ ap (λ m. nib w 3 m ((4 * r + j) % 32)) omega
+                        ∙ ap (nib w 3 (r / 8)) omega))
+                    refl))
+                (λ r is_r. last_wsum_lane _ _ r is_r
+                  (mid_wsum_lane _ _ r is_r
+                    (first_wsum_lane _ _ r is_r
+                      (same_times_wsum _ _ 0 r omega is_r
+                        (same_wdot _ _ _ 0 r omega is_r
+                          (none-lane r _ is_r)
+                          (λ j is_j.
+                            lane-lane size8 size32 4 j r _ refl is_j
+                            ∙ twice-lane size8 32 (4 * r + j) (S.spread 0x0101_0101) refl omega
+                            ∙ S.ones-byte ((4 * r + j) % 32) omega)
+                          (λ j is_j.
+                            nibble-lane 0 (4 * r + j) omega omega
+                            ∙ ap (λ m. nib w 0 m ((4 * r + j) % 32)) omega
+                            ∙ ap (nib w 0 (r / 8)) omega))
+                        refl)
+                      (same_times_wsum _ _ 1 r omega is_r
+                        (same_wdot _ _ _ 1 r omega is_r
+                          (none-lane r _ is_r)
+                          (λ j is_j.
+                            lane-lane size8 size32 4 j r _ refl is_j
+                            ∙ twice-lane size8 32 (4 * r + j) (S.spread 0x0101_0101) refl omega
+                            ∙ S.ones-byte ((4 * r + j) % 32) omega)
+                          (λ j is_j.
+                            nibble-lane 1 (4 * r + j) omega omega
+                            ∙ ap (λ m. nib w 1 m ((4 * r + j) % 32)) omega
+                            ∙ ap (nib w 1 (r / 8)) omega))
+                        refl))
+                    (same_times_wsum _ _ 2 r omega is_r
+                      (same_wdot _ _ _ 2 r omega is_r
+                        (none-lane r _ is_r)
+                        (λ j is_j.
+                          lane-lane size8 size32 4 j r _ refl is_j
+                          ∙ twice-lane size8 32 (4 * r + j) (S.spread 0x0101_0101) refl omega
+                          ∙ S.ones-byte ((4 * r + j) % 32) omega)
+                        (λ j is_j.
+                          nibble-lane 2 (4 * r + j) omega omega
+                          ∙ ap (λ m. nib w 2 m ((4 * r + j) % 32)) omega
+                          ∙ ap (nib w 2 (r / 8)) omega))
+                      refl))
+                  (same_times_wsum _ _ 3 r omega is_r
+                    (same_wdot _ _ _ 3 r omega is_r
+                      (none-lane r _ is_r)
+                      (λ j is_j.
+                        lane-lane size8 size32 4 j r _ refl is_j
+                        ∙ twice-lane size8 32 (4 * r + j) (S.spread 0x0101_0101) refl omega
+                        ∙ S.ones-byte ((4 * r + j) % 32) omega)
+                      (λ j is_j.
+                        nibble-lane 3 (4 * r + j) omega omega
+                        ∙ ap (λ m. nib w 3 m ((4 * r + j) % 32)) omega
+                        ∙ ap (nib w 3 (r / 8)) omega))
+                    refl)))), tt))))))))))))))))))));
+  }

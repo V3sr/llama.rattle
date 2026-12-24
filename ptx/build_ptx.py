@@ -1,4 +1,4 @@
-"""Rebuild with nvcc on PATH, or pass --nvcc. No driver or GPU required."""
+"""Rebuild with CUDA 12.4 nvcc and ptxas plus CUDA 13 ptxas. No GPU required."""
 import argparse
 import json
 import os
@@ -25,7 +25,9 @@ def run(cmd, tmp):
 
 
 def assemble(assembler, path, tmp, arch):
-    report = run([assembler, f"-arch={arch}", "-v", str(path), "-o", str(tmp / "check.cubin")], tmp)
+    # Relative paths work with both native ptxas and Windows ptxas.exe under WSL.
+    report = run([assembler, f"-arch={arch}", "-v", path.relative_to(ROOT),
+                  "-o", tmp.relative_to(ROOT) / "check.cubin"], tmp)
     stats = {}
     for name, stack, stores, loads in re.findall(
             r"Function properties for (\w+)\s+(\d+) bytes stack frame, "
@@ -126,6 +128,8 @@ def verify_host(modules, source):
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--nvcc", default=shutil.which("nvcc"))
+    args.add_argument("--ptxas-newer", type=Path, required=True,
+                      help="CUDA 13 ptxas for sm_120 and the unlaunched PTX 9.0 fixtures")
     args.add_argument("--ccbin", help="host compiler directory if not on PATH")
     args.add_argument("--check", action="store_true", help="compare without overwriting")
     opts = args.parse_args()
@@ -133,6 +137,7 @@ def main():
         args.error("provide --nvcc")
     nvcc = Path(opts.nvcc).resolve()
     assembler = nvcc.with_name("ptxas" + nvcc.suffix)
+    newer = opts.ptxas_newer.resolve()
     artifacts = {}
     modules = {}
     resources = {arch: {} for arch in ARCHES}
@@ -145,19 +150,8 @@ def main():
             run([nvcc, *host, "-ptx", "-arch=sm_80", "--use_fast_math", "-O3",
                  src.name, "-o", path], tmp)
             ptx = path.read_text(encoding="ascii")
-            # The driver JIT can lag nvcc. Keep these sm_80 modules at PTX
-            # 9.0 only when the assembler proves the change preserves the
-            # complete cubin. Reject any new instruction requiring newer PTX.
-            compatible = re.sub(r"(?m)^\.version 9\.\d+$", ".version 9.0", ptx)
-            original = {}
-            if compatible != ptx:
-                cubin = tmp / "check.cubin"
-                for arch in ARCHES:
-                    run([assembler, f"-arch={arch}", "-v", str(path), "-o", str(cubin)], tmp)
-                    original[arch] = cubin.read_bytes()
-                path.write_text(compatible, encoding="ascii", newline="\n")
-                ptx = compatible
-
+            if ".version 8.4" not in ptx.splitlines():
+                raise ValueError("expected PTX 8.4 from CUDA 12.4 nvcc")
             if re.search(r"(?i)[A-Z]:[\\/]|https?://|\.file\s|(?:^|\s)/\w+/", ptx):
                 raise ValueError("source location embedded")
             if module == "w4a8_imma":
@@ -165,12 +159,9 @@ def main():
                     if instruction not in ptx:
                         raise ValueError(f"missing {instruction}")
             modules[path.name] = manifest(src.read_text(encoding="utf8"), ptx)
-            if ".version 9.0" not in ptx:
-                raise ValueError("expected PTX 9.0")
             for arch in ARCHES:
-                resources[arch][path.name] = assemble(assembler, path, tmp, arch)
-                if arch in original and original[arch] != cubin.read_bytes():
-                    raise ValueError(f"PTX version change alters machine code for {path.name} on {arch}")
+                tool = newer if arch == "sm_120" else assembler
+                resources[arch][path.name] = assemble(tool, path, tmp, arch)
             artifacts[path.name] = ptx
         emitter = ROOT.parent / "crates/cuda_ptx/src/ptx_emit.rt"
         verify_host(modules, emitter.parent)
@@ -184,9 +175,10 @@ def main():
             raise ValueError("unexpected utility PTX version or target")
         utility.write_text(code[0], encoding="ascii")
         for arch in ARCHES:
-            resources[arch]["inline"] = assemble(assembler, utility, tmp, arch)
+            resources[arch]["inline"] = assemble(newer, utility, tmp, arch)
     artifacts["kernels_manifest.json"] = json.dumps(
-        dict(target="sm_80", address_bits=64, modules=modules, inline=utility_layout(code[0]), resources=resources), indent=2) + "\n"
+        dict(target="sm_80", address_bits=64, modules_ptx="8.4", inline_ptx="9.0",
+             modules=modules, inline=utility_layout(code[0]), resources=resources), indent=2) + "\n"
     for name, content in artifacts.items():
         if opts.check:
             if (ROOT / name).read_bytes() != content.encode("ascii"):

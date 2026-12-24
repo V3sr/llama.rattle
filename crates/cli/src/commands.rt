@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use grammar::gbnf::{Grammar, Vocabulary};
+use grammar::think::MuseStream;
 use repl_server::endpoints::Timings;
 use repl_server::penalties::SamplerParams;
 use repl_server::repl::{self, ReplOptions, Role};
@@ -15,21 +16,22 @@ use crate::json::Json;
 use crate::options::Options;
 use crate::receipt::{Trace, receipt};
 use crate::sampler::{Constraint, Sampling, fresh_seed};
-use crate::tokenizer::{TextStream, Tokenizer, Turn};
+use crate::tokenizer::{ChatFormat, TextStream, Tokenizer, Turn};
 
 /// The options of these commands, for a command line to add its own to.
-pub const NAMED: [&str; 57] = [
+pub const NAMED: [&str; 64] = [
     "--prompt", "--prompt-file", "--tokens", "-p", "-n", "--n-predict", "-r", "--trace", "--receipt", "--listen",
     "--host", "--port", "--temp", "--temperature", "--top-p", "--top-k", "--seed", "-c", "--ctx", "--ctx-size", "-t",
     "--threads", "-d", "--draft", "-md", "--model-draft", "-ngl", "--n-gpu-layers", "--gpu-layers", "--preset",
     "--kv-quant", "--min-p", "--repeat-penalty", "--repeat-last-n", "--frequency-penalty", "--presence-penalty",
     "--grammar", "--grammar-file", "-np", "--parallel", "-b", "--batch-size", "-ub", "--ubatch-size", "-ctk",
     "--cache-type-k", "-ctv", "--cache-type-v", "-hf", "-hfr", "--hf-repo", "-sys", "--system-prompt", "-m", "--model",
-    "--api-key", "--cors",
+    "--api-key", "--cors", "--alias", "-f", "--file", "-s", "--system", "--spec-type", "--timeout",
 ];
-pub const FLAGS: [&str; 11] = [
+pub const FLAGS: [&str; 19] = [
     "--chat", "--ignore-end", "--suffix-anchor", "--jinja", "-i", "--interactive", "-fa", "--flash-attn", MOE_CACHE_FIT,
-    "--version", "-V",
+    "--version", "-V", "-cnv", "--conversation", "--no-warmup", "--metrics", "--no-mmap", "--mlock",
+    "--no-webui", "--log-disable",
 ];
 /// Sizes the GPU's cache of experts by the memory that is free: see `moe_cache_fit`.
 pub const MOE_CACHE_FIT: &str = "--moe-cache-fit";
@@ -42,14 +44,16 @@ const RUN_PROMPT: [&str; 2] = ["--prompt", "-p"];
 const BENCH_PROMPT: [&str; 1] = ["--prompt"];
 const ADDRESS: [&str; 3] = ["--listen", "--host", "--port"];
 const INTERACTIVE: [&str; 2] = ["-i", "--interactive"];
-const SYSTEM: [&str; 2] = ["-sys", "--system-prompt"];
+const SYSTEM: [&str; 4] = ["-sys", "--system-prompt", "-s", "--system"];
+pub const FILE: [&str; 3] = ["--prompt-file", "-f", "--file"];
+const CHAT: [&str; 3] = ["--chat", "-cnv", "--conversation"];
 const PARALLEL: [&str; 2] = ["-np", "--parallel"];
 const VERSION_FLAGS: [&str; 2] = ["--version", "-V"];
 /// What llama.cpp's cache can be made of.
 const CACHE_TYPES: [&str; 9] = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
 
 /// The release that this is.
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 /// What `--version` prints.
 pub fn version_line() -> String {
@@ -58,8 +62,9 @@ pub fn version_line() -> String {
 
 pub const USAGE: &str = "\
 run    generates text from a prompt
-    -p, --prompt TEXT | --prompt-file FILE | --tokens 1,2,3
-    --chat              uses the model's chat format, and then -sys, --system-prompt TEXT is its system message
+    -p, --prompt TEXT | -f, --file, --prompt-file FILE | --tokens 1,2,3
+    --chat, -cnv, --conversation  uses the model's chat format
+    -s, --system, -sys, --system-prompt TEXT  sets the system message with --chat
     -n, --n-predict N   at most N tokens (256), or -1 for what the context holds. With a prompt, `--tokens N` is the same.
     --ignore-end        goes on after an end token
     --trace FILE        writes when each token came, as JSON lines
@@ -73,16 +78,22 @@ bench  times a prompt of random tokens and then generation from one token, as ll
     -p N -n N -r N      prompt tokens (512), generated tokens (128), repetitions (5)
     --receipt FILE      writes each sample as JSON, as well as to stdout
 
-serve  answers OpenAI's completions and chat completions over HTTP
+serve  answers OpenAI completions, chat completions and Anthropic Messages over HTTP
+    --alias NAME        model name in responses (default is the file name)
     --host HOST --port N, or --listen HOST:N
                         (127.0.0.1:8080) Without a command, these mean `serve`.
-    --api-key KEY       refuses requests without `Authorization: Bearer KEY`, except for /health. Without it, anyone who
-                        can reach the address can use the model.
+    --metrics           exposes Prometheus counters and gauges at /metrics
+    --no-webui          does not serve the chat page at / and /index.html
+    --timeout N         is accepted. A request still has its own time limits.
+    --log-disable       is accepted. The server still writes its few lines to stderr.
+    --api-key KEY       requires `Authorization: Bearer KEY` or `x-api-key: KEY` for API requests.
+                        The chat page at / and /index.html and the /health check stay public.
     --cors ORIGIN[,ORIGIN]
                         web pages that may use the server, such as https://example.com, or * for all, which needs a key.
                         Pages on this machine always may. With a key and without this, all may.
-    -np, --parallel N   (1) slots. With more than one, llama-rattle-cpu generates for all of them at
-                        once, a token each in turn. The GPU engine still takes one request at a time.
+    -np, --parallel N   (1) slots. With more than one, it generates for all of them at once, a token
+                        each in turn and without a draft. Each slot has the whole context to itself, so on a GPU
+                        each needs memory for it.
     A request without `max_tokens`, or with -1, goes on until the model ends or the context is full.
 
 run, repl and serve choose tokens by these, and a request to the server can have its own
@@ -104,9 +115,12 @@ For command lines that were written for llama.cpp
     --kv-quant fp16|q8|q4, or -ctk, --cache-type-k f16|q8_0|q4_1
                                             what llama-rattle-gpu keeps its cache of keys and values in (fp16). The CPU
                                             engine has no such setting.
+    --spec-type ngram|dflash|none           CPU self-speculation, GPU DFlash-2 with -d, or no speculation
     --suffix-anchor                         drafts from text that came before, on the GPU
     --preset auto|fast|balanced|safe, -b, --batch-size N, -ub, --ubatch-size N, -fa, --flash-attn [on|off|auto],
-    -ctv, --cache-type-v TYPE               are checked, but no engine here has these settings
+    --no-mmap, --mlock, -ctv, --cache-type-v TYPE
+                                            are checked, but no engine here has these settings
+    --no-warmup                             skips optional warmup
     --jinja                                 is accepted. A model's chat template is recognized and never run as code.
 
 -V, --version  prints the version
@@ -125,8 +139,10 @@ pub struct Setup<'a> {
 
 /// Splits a command from its options. Without one, options for an address mean `serve`, and others `run`.
 pub fn split(words: &[String]) -> (Option<&str>, &[String]) {
-    match words.first() {
-        Some(first) if !first.starts_with('-') => (Some(first.as_str()), &words[1..]),
+    match words.first().map(|it| it.as_str()) {
+        Some("cli") => (Some("run"), &words[1..]),
+        Some("server") => (Some("serve"), &words[1..]),
+        Some(first) if !first.starts_with('-') => (Some(first), &words[1..]),
         _ => (None, words),
     }
 }
@@ -184,6 +200,23 @@ pub fn grammar(options: &Options) -> Result<Option<Grammar>, String> {
     Grammar::parse(&text).map(|it| Some(it)).map_err(|error| format!("the grammar is wrong: {error}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpecType {
+    Ngram,
+    DFlash,
+    Disabled,
+}
+
+pub fn spec_type(options: &Options) -> Result<Option<SpecType>, String> {
+    match options.text("--spec-type") {
+        None => Ok(None),
+        Some("ngram" | "ngram-simple" | "ngram-cache") => Ok(Some(SpecType::Ngram)),
+        Some("dflash" | "draft-dflash2") => Ok(Some(SpecType::DFlash)),
+        Some("none") => Ok(Some(SpecType::Disabled)),
+        Some(value) => Err(format!("unsupported `--spec-type {value}`; choose ngram, dflash or none")),
+    }
+}
+
 /// How many requests to the server can have a slot.
 pub fn slots(options: &Options) -> Result<usize, String> {
     match options.parsed::<usize>(&PARALLEL, "a whole number")? {
@@ -223,12 +256,12 @@ pub fn check(command: &str, options: &Options, can_sample: bool, can_constrain: 
     }
     slots(options)?;
     if is_repl(command, options) {
-        if options.any(&["-p", "--prompt", "--prompt-file", "--tokens"]).is_some() {
+        if options.any(&["-p", "--prompt", "--tokens"]).is_some() || options.any(&FILE).is_some() {
             return Err(String::from("a chat in the terminal reads its messages there, so leave out the prompt"));
         }
     } else if options.any(&INTERACTIVE).is_some() {
         return Err(format!("`{command}` has no `--interactive`"));
-    } else if options.any(&SYSTEM).is_some() && !(command == "run" && options.has("--chat")) {
+    } else if options.any(&SYSTEM).is_some() && !(command == "run" && options.any(&CHAT).is_some()) {
         return Err(String::from("`--system-prompt` is for `repl`, or for `run` with `--chat`"));
     }
     if command == "serve" {
@@ -278,6 +311,11 @@ pub fn unused(options: &Options) -> Result<Vec<String>, String> {
     }
     if let Some(value) = options.any(&["--flash-attn", "-fa"]).filter(|it| *it != "auto") {
         out.push(String::from(format!("--flash-attn {value}").trim_end()));
+    }
+    for flag in ["--no-mmap", "--mlock"] {
+        if options.has(flag) {
+            out.push(String::from(flag));
+        }
     }
     if moe_cache_fit(options) {
         out.push(String::from(MOE_CACHE_FIT));
@@ -334,12 +372,14 @@ pub fn dispatch<E: Engine>(command: &str, engine: &mut E, setup: &Setup<'_>, opt
         "bench" => bench(engine, setup, options),
         "serve" => {
             let settings = http_server::Settings {
-                model: setup.model,
+                model: options.text("--alias").filter(|it| !it.is_empty()).unwrap_or(setup.model),
                 format: setup.format,
                 sampling: sampling(options)?,
                 grammar: grammar(options)?,
                 slots: slots(options)?,
                 access: access(options)?,
+                metrics: options.has("--metrics"),
+                webui: !options.has("--no-webui"),
             };
             http_server::serve_with(engine, need(setup.tokenizer)?, &address(options)?, &settings)
         }
@@ -357,7 +397,7 @@ fn need(tokenizer: Option<&Tokenizer>) -> Result<&Tokenizer, String> {
 
 /// `--tokens` is a prompt of token ids, unless there is another prompt. Then it's how many to generate.
 fn prompt_ids<'a>(options: &'a Options, texts: &[&str]) -> Option<&'a str> {
-    let has_text = options.any(texts).is_some() || options.has("--prompt-file");
+    let has_text = options.any(texts).is_some() || options.any(&FILE).is_some();
     if has_text { None } else { options.text("--tokens") }
 }
 
@@ -375,7 +415,7 @@ fn generated_limit(options: &Options, texts: &[&str], default: usize, room: usiz
 
 /// `texts` has the names that a prompt's text goes by, since `-p` is a number for `bench`.
 fn prompt_tokens(setup: &Setup<'_>, options: &Options, texts: &[&str]) -> Result<Vec<u32>, String> {
-    let prompt = match (options.any(texts), options.text("--prompt-file"), prompt_ids(options, texts)) {
+    let prompt = match (options.any(texts), options.any(&FILE), prompt_ids(options, texts)) {
         (Some(prompt), None, None) => String::from(prompt),
         (None, Some(path), None) => {
             std::fs::read_to_string(path).map_err(|error| format!("can't read `{path}`: {error}"))?
@@ -387,7 +427,7 @@ fn prompt_tokens(setup: &Setup<'_>, options: &Options, texts: &[&str]) -> Result
         _ => return Err(String::from("give one of `--prompt`, `--prompt-file` and `--tokens`")),
     };
     let tokenizer = need(setup.tokenizer)?;
-    if options.has("--chat") {
+    if options.any(&CHAT).is_some() {
         let mut turns = Vec::new();
         turns.extend(options.any(&SYSTEM).map(|it| Turn::plain("system", it)));
         turns.push(Turn::plain("user", &prompt));
@@ -403,33 +443,67 @@ fn constraint<'a>(grammar: &'a Option<Grammar>, vocabulary: &'a Option<Vocabular
 
 fn run<E: Engine>(engine: &mut E, setup: &Setup<'_>, options: &Options) -> Result<(), String> {
     let sampling = sampling(options)?;
-    let prompt = prompt_tokens(setup, options, &RUN_PROMPT)?;
+    let grammar = grammar(options)?;
+    let is_muse_chat = options.any(&CHAT).is_some()
+        && setup.tokenizer.is_some_and(|it| it.chat_format() == Some(ChatFormat::Muse));
+    let mut prompt = prompt_tokens(setup, options, &RUN_PROMPT)?;
+    if is_muse_chat && grammar.is_some() {
+        let tokenizer = need(setup.tokenizer)?;
+        prompt.extend(tokenizer.encode(" to=user<|message|>", false, true)?);
+    }
     let room = engine.max_context();
     let limit = context_budget(prompt.len(), generated_limit(options, &RUN_PROMPT, 256, room)?, room);
     if prompt.is_empty() || limit == 0 {
         return Err(format!("a prompt of {} tokens leaves nothing to generate", prompt.len()));
     }
-    let grammar = grammar(options)?;
     let vocabulary = grammar.as_ref().map(|_| need(setup.tokenizer).map(|it| it.vocabulary())).transpose()?;
     let constraint = constraint(&grammar, &vocabulary);
 
     // Files are written after the last token, so that they don't change what is timed.
     let mut tokens: Vec<(u64, u32, String)> = Vec::new();
     let mut decoder = TextStream::default();
+    let mut muse = is_muse_chat.then(|| {
+        if grammar.is_some() { MuseStream::new_content() } else { MuseStream::new() }
+    });
     let mut out = io::stdout();
     let start = Instant::now();
     let timing = engine.generate_constrained(&prompt, limit, &sampling, constraint, &mut |id| {
         let at = start.elapsed().as_nanos() as u64;
         let piece = match setup.tokenizer {
             Some(it) if it.is_end(id) && !options.has("--ignore-end") => return false,
+            Some(it) if is_muse_chat => {
+                let raw = decoder.push(it.muse_bytes(id));
+                muse.as_mut().map_or(raw.clone(), |m| m.push(&raw).content)
+            }
             Some(it) => decoder.push(it.bytes(id)),
             None => format!("{id} "),
         };
-        let is_open = out.write_all(piece.as_bytes()).and_then(|_| out.flush()).is_ok();
+        let is_open = if piece.is_empty() {
+            true
+        } else {
+            out.write_all(piece.as_bytes()).and_then(|_| out.flush()).is_ok()
+        };
         tokens.push((at, id, piece));
         is_open
     })?;
-    let _ = writeln!(out, "{}", decoder.finish());
+    let rest = decoder.finish();
+    let tail = match &mut muse {
+        Some(m) => {
+            let mut s = m.push(&rest).content;
+            s.push_str(&m.finish().content);
+            s
+        }
+        None => rest,
+    };
+    let _ = writeln!(out, "{tail}");
+    if let Some(m) = &muse {
+        if !m.has_content() && m.has_reasoning() {
+            eprintln!(
+                "note: model stopped while reasoning after {} tokens; pass a larger `-n` to see the answer",
+                timing.generated
+            );
+        }
+    }
 
     if let Some(path) = options.text("--trace") {
         let mut trace = Trace::create(path, engine.backend(), setup.model, prompt.len())?;
@@ -480,7 +554,11 @@ impl<'a, E: Engine> repl::Engine for Session<'a, E> {
             })
             .collect();
         let tokenizer = self.tokenizer;
-        let prompt = tokenizer.encode_turns(&turns)?;
+        let is_muse = tokenizer.chat_format() == Some(ChatFormat::Muse);
+        let mut prompt = tokenizer.encode_turns(&turns)?;
+        if is_muse && self.grammar.is_some() {
+            prompt.extend(tokenizer.encode(" to=user<|message|>", false, true)?);
+        }
         let room = self.engine.max_context();
         let limit = context_budget(prompt.len(), self.limit, room);
         if limit == 0 {
@@ -491,9 +569,30 @@ impl<'a, E: Engine> repl::Engine for Session<'a, E> {
         }
         let sampling = Sampling::from_params(sampler);
         let constraint = constraint(&self.grammar, &self.vocabulary);
+        let mut decoder = TextStream::default();
+        let mut muse = is_muse.then(|| {
+            if self.grammar.is_some() { MuseStream::new_content() } else { MuseStream::new() }
+        });
         let timing = self.engine.generate_constrained(&prompt, limit, &sampling, constraint, &mut |id| {
-            !tokenizer.is_end(id) && on_token(tokenizer.bytes(id))
+            if tokenizer.is_end(id) {
+                return false;
+            }
+            if let Some(m) = &mut muse {
+                let raw = decoder.push(tokenizer.muse_bytes(id));
+                let text = m.push(&raw).content;
+                text.is_empty() || on_token(text.as_bytes())
+            } else {
+                on_token(tokenizer.bytes(id))
+            }
         })?;
+        if let Some(m) = &mut muse {
+            let rest = decoder.finish();
+            let mut tail = m.push(&rest).content;
+            tail.push_str(&m.finish().content);
+            if !tail.is_empty() {
+                let _ = on_token(tail.as_bytes());
+            }
+        }
         Ok(Timings {
             cache_n: 0,
             prompt_n: timing.prompt_tokens,
@@ -544,7 +643,7 @@ fn bench<E: Engine>(engine: &mut E, setup: &Setup<'_>, options: &Options) -> Res
     let steps = generated_limit(options, &BENCH_PROMPT, 128, 0)?;
     let repetitions = options.number("-r", 5)?;
     let custom = options.text("--prompt").is_some()
-        || options.text("--prompt-file").is_some()
+        || options.any(&FILE).is_some()
         || options.text("--tokens").is_some();
     let tokens = if custom {
         prompt_tokens(setup, options, &BENCH_PROMPT)?
@@ -645,6 +744,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_speculation_types() {
+        for name in ["ngram", "ngram-simple", "ngram-cache"] {
+            assert!(spec_type(&options(&format!("--spec-type {name}"))) == Ok(Some(SpecType::Ngram)));
+        }
+        for name in ["dflash", "draft-dflash2"] {
+            assert!(spec_type(&options(&format!("--spec-type {name}"))) == Ok(Some(SpecType::DFlash)));
+        }
+        assert!(spec_type(&options("--spec-type none")) == Ok(Some(SpecType::Disabled)));
+        for name in ["eagle3", "mtp", "invalid"] {
+            assert!(spec_type(&options(&format!("--spec-type {name}"))).err().unwrap().contains("ngram, dflash or none"));
+        }
+    }
+
+    #[test]
+    fn reads_server_flags_and_memory_hints() {
+        for sizes in ["-b 512 -ub 128 -np 2 -c 2048", "--batch-size 512 --ubatch-size 128 --parallel 2 --ctx-size 2048"] {
+            let given = options(&format!("--metrics --no-mmap --mlock --spec-type ngram {sizes}"));
+            assert!(given.has("--metrics") && given.any(&CONTEXT) == Some("2048") && slots(&given) == Ok(2));
+            assert!(unused(&given).unwrap().join("|") == "--batch-size 512|--ubatch-size 128|--no-mmap|--mlock");
+        }
+    }
+
+    #[test]
     fn takes_the_newer_options() {
         let line = "-hf a/b:Q4_K_M --min-p 0.05 --repeat-penalty 1.1 --repeat-last-n -1 --frequency-penalty 0.2 \
             --presence-penalty 0.3 --jinja -np 4 -b 2048 -ub 512 -fa on -ctk q8_0 -ctv f16";
@@ -695,6 +817,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_drop_in_commands_and_aliases() {
+        for (name, command) in [("cli", "run"), ("server", "serve")] {
+            assert!(split(&[String::from(name)]).0 == Some(command));
+        }
+        for line in ["-cnv -s hi -f a", "--conversation --system hi --file a", "--chat -sys hi --prompt-file a"] {
+            let given = options(line);
+            assert!(given.any(&SYSTEM) == Some("hi") && given.any(&FILE) == Some("a"));
+            assert!(check("run", &given, true, true).is_ok() && check("repl", &given, true, true).is_err());
+        }
+        let given = options("--no-warmup --jinja --alias demo --port 8080 --no-webui --log-disable --timeout 30");
+        assert!(given.text("--alias") == Some("demo") && implied(&given) == "serve");
+        assert!(given.has("--no-webui") && given.has("--log-disable") && given.text("--timeout") == Some("30"));
+    }
+
+    #[test]
     fn checks_before_loading() {
         let is_fine = |command: &str, line: &str| check(command, &options(line), true, true).is_ok();
         assert!(implied(&options("-i")) == "repl" && is_repl("run", &options("-i")) && !is_repl("run", &options("-n 1")));
@@ -723,7 +860,7 @@ mod tests {
 
     #[test]
     fn knows_its_version() {
-        assert!(version_line() == "llama.rattle 0.1.0");
+        assert!(version_line() == "llama.rattle 0.2.0");
         for line in ["--version", "-V", "--port 1 -V"] {
             assert!(implied(&options(line)) == "version" && check("version", &options(line), false, false).is_ok());
         }

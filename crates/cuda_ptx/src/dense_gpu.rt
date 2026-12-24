@@ -35,20 +35,35 @@ fn supported(s: Shape) -> bool {
 fn config(target: &Package<'_>, draft: &Package<'_>, capacity: u32, quant: crate::KvQuant) -> Status<Config> {
     let t = target.metadata()?;
     let d = draft.metadata()?;
-    if !supported(t.shape) || !supported(d.shape) || !d.has_qk_norm ||
+    let valid = if t.dense.extended() {
+        t.shape.valid_for(t.dense.width()) && quant == crate::KvQuant::Fp16
+    } else { supported(t.shape) };
+    if !valid || d.dense.extended() || !supported(d.shape) || !d.has_qk_norm ||
        d.block != 16 || capacity > t.max_positions {
         return Err(-5);
     }
-    let config = Config { quant, has_qk_norm: t.has_qk_norm, serial_kv: false, target: t.shape, draft: d.shape, capacity, mask: d.mask,
+    let config = Config { dense: t.dense, quant, has_qk_norm: t.has_qk_norm, serial_kv: false, target: t.shape, draft: d.shape, capacity, mask: d.mask,
                           taps: d.taps, vocab: t.vocab, padded: t.padded, hybrid: false };
     config.check()?;
     Ok(config)
+}
+
+/// Validate both complete tensor tables without a driver or CUDA context.
+/// Offsets stay file-relative and are never passed to a device.
+pub fn validate(target: Package<'_>, draft: Package<'_>, capacity: u32) -> Status<Vec<u32>> {
+    let c = config(&target, &draft, capacity, crate::KvQuant::Fp16)?;
+    let weights = draft.parse(b"GLIM4D02")?;
+    if c.dense.extended() && !draft.placeholder(&weights) { return Err(-5); }
+    weights.check_placeholder(&c)?;
+    let model = target.parse(b"GLIM4002")?.bind_inner(None, &c, false)?;
+    Ok(model.layers.iter().map(|l| l.window).collect())
 }
 
 // The step buffer holds the anchor, absolute position and initial SWA slot, then live rows.
 // Workspaces are per engine. Attention and top-k use disjoint graph phases.
 #[derive(Clone, Copy)]
 pub(crate) struct Work {
+    pub cache_layers: u64, pub cache_count: u32,
     pub logits: u64, pub step: u64, pub reply: u64, pub tokens: u64,
     res: u64, norm: u64, branch: u64, pub taps: u64,
     stage_k: u64, stage_v: u64, rotation: u64,
@@ -62,22 +77,25 @@ impl Work {
         let h = c.target.width as usize;
         let drafting = !c.taps.is_empty();
         let ff = c.target.ff.max(c.draft.ff) as usize;
-        let q = c.target.heads.max(c.draft.heads) as usize * 128;
-        let kv = c.target.kv.max(c.draft.kv) as usize * 128;
+        let q = (c.target.heads*c.dense.width()).max(c.draft.heads*128) as usize;
+        let kv = (c.target.kv*c.dense.width()).max(c.draft.kv*128) as usize;
+        let attn = if c.dense.activation != 0 || c.dense.post_norm { q.max(ff) } else { q };
         let wide = h.max(ff).max(q).max(h*c.taps.len());
         let m = if c.capacity >= 128 { 128 } else { 64 };
         let slots = (c.padded as usize/8).max(16*192*16);
+        let indices = if c.dense.post_norm { 64*c.vocab as usize } else { slots };
         let split = if c.hybrid && h == 5120 { 8*16*32*130 } else if c.hybrid { packed_floats(m) } else { 0 };
         Ok(Work {
+            cache_layers: 0, cache_count: 0,
             logits: rt.alloc(256*(c.vocab as usize+2*rt.sms as usize))?, step: rt.alloc(spec_tree::STEP_BYTES+64)?, reply: rt.alloc(4*132)?, tokens: rt.alloc(m*4)?,
             res: rt.alloc(m*4*h)?, norm: rt.alloc(m*4*h)?, branch: rt.alloc(m*4*h)?,
             taps: if drafting { rt.alloc(m*4*h*c.taps.len())? } else { 0 }, q: rt.alloc(m*2*q)?,
             rotation: rt.alloc(m*64*8)?, stage_k: rt.alloc(m*2*kv)?, stage_v: rt.alloc(m*2*kv)?,
             noise_k: if drafting { rt.alloc(32*kv)? } else { 0 },
             noise_v: if drafting { rt.alloc(32*kv)? } else { 0 },
-            qkv: rt.alloc(m*4*(2*q+2*kv))?, attn: rt.alloc(m*4*q)?,
+            qkv: rt.alloc(m*4*(2*q+2*kv))?, attn: rt.alloc(m*4*attn)?,
             gu: rt.alloc((m*8*ff).max(17*h))?, ids: rt.alloc(1024)?, scores: rt.alloc(1024)?,
-            partial: rt.alloc(4*slots.max(split))?, indices: rt.alloc(4*slots)?,
+            partial: rt.alloc(4*slots.max(split))?, indices: rt.alloc(4*indices)?,
             codes: rt.alloc(m*wide)?, scales: rt.alloc(m*wide/128)?, sums: rt.alloc(m*wide/64)?,
             conv: if drafting { rt.alloc(16*h)? } else { 0 },
             gate: if drafting { rt.alloc(64*256)? } else { 0 },
@@ -162,22 +180,42 @@ impl Pass<'_> {
         if n == 4096 && (k == 4096 || k == 12288) {
             self.rt.launch(f.w4a8_imma_4096, n/64, 1, 1024,
                 &[codes, scales, sums, b.data, b.so, out, n as u64, k as u64])
-        } else if n <= 8704 && k >= 4096 {
-            self.rt.launch(f.w4a8_imma_split, grid, 1, threads,
+        } else if n <= 8704 && k >= 12288 {
+            self.rt.launch(f.w4a8_imma_split, grid, 1, 2*threads,
                 &[codes, scales, sums, b.data, b.so, out, n as u64, k as u64])
+        } else if n <= 8704 && k >= 4096 {
+            // K is 256-aligned. Bit zero requests a serial four-part fold.
+            let (grid, threads) = panel(n, 2*self.rt.sms, 1);
+            self.rt.launch(f.w4a8_imma, grid, 1, threads,
+                &[codes, scales, sums, b.data, b.so, out, n as u64, (k|1) as u64])
         } else {
             self.rt.launch(f.w4a8_imma, grid, 1, threads,
                 &[codes, scales, sums, b.data, b.so, out, n as u64, k as u64])
         }
     }
 
+    // All extended post-norm inputs stay in FP32 until the next projection.
+    // Residual normalization produces w.norm, attention and activation w.attn.
+    fn product(&self, x: u64, b: Matrix, out: u64, n: u32, k: u32, head: bool) -> Status<()> {
+        let last = head && !self.external;
+        let rows = if last { 1 } else { self.rows };
+        let step = if last { self.w.step } else { 0 };
+        let ids = if head { self.w.indices } else { 0 };
+        self.rt.launch(self.rt.f.dense_product, (n+31)/32, rows, 128,
+            &[x, b.data, b.so, out, n as u64, k as u64, step, ids])
+    }
+
     fn project(&self, b: Matrix, out: u64, n: u32, k: u32, muse_target: bool) -> Status<()> {
         let w = self.w;
         let f = &self.rt.f;
+        if self.c.dense.post_norm {
+            let input = if out == w.branch { w.attn } else { w.norm };
+            return self.product(input, b, out, n, k, false);
+        }
         let split = n <= 8704 && k >= 4096;
         let (grid, threads) = bounded_panel(n, self.rt.sms, 1, 10);
         match self.rows {
-            1 if split => self.rt.launch(f.w4a8_gemv_split, n/8, 1, 128,
+            1 if split => self.rt.launch(f.w4a8_gemv_split, (n+31)/32, 1, 128,
                 &[w.codes, w.scales, w.sums, b.data, b.so, out, n as u64, k as u64]),
             1 => self.rt.launch(f.w4a8_gemv, (n+31)/32, 1, 128,
                 &[w.codes, w.scales, w.sums, b.data, b.so, out, n as u64, k as u64]),
@@ -218,6 +256,10 @@ impl Pass<'_> {
         let h = s.width as u64;
         let stride = h*self.c.taps.len() as u64;
         let eps = s.eps.to_bits() as u64;
+        if self.c.dense.post_norm {
+            return self.rt.launch(self.rt.f.dense_residual, self.rows, 1, 256,
+                &[w.res, branch, post, next, h, eps, w.norm]);
+        }
         if post != 0 {
             return self.rt.launch(self.rt.f.post_res_quant, self.rows, 1, 256,
                 &[branch, post, next, w.res, h, 1e-8f32.to_bits() as u64, eps,
@@ -348,13 +390,19 @@ impl Pass<'_> {
               w.res, w.norm, codes, w.scales, w.sums])
     }
 
-    fn head(&self, draft: bool, logits: u64) -> Status<()> {
+    fn head(&self, draft: bool, logits: u64, inv_tau: f32) -> Status<()> {
         let w = self.w;
         let f = &self.rt.f;
         let b = self.target.head;
         let n = self.c.vocab;
         let h = self.c.target.width;
         let k = h as u64;
+        if self.c.dense.post_norm {
+            let rows = if self.external { self.rows } else { 1 };
+            self.product(w.norm, b, w.logits, n, h, true)?;
+            return self.rt.launch(f.lm_head_reduce, rows, 1, 256,
+                &[w.logits, w.indices, n as u64, w.ids]);
+        }
         let cap = self.c.hybrid as u64;
         if draft && self.c.hybrid {
             let chunks = (self.rt.sms*2).clamp(64, 192);
@@ -374,6 +422,11 @@ impl Pass<'_> {
                 self.project(b,w.gate,256,h,false)?;
                 w.gate+1024
             };
+            if inv_tau > 0.0 {
+                return self.rt.launch(f.selector_pastree, 1, 1, 256,
+                    &[gate, self.draft.prev, self.draft.next, w.ids, w.scores, w.tokens, 16,
+                      inv_tau.to_bits() as u64, w.tokens, w.step]);
+            }
             return self.rt.launch(f.selector_walk, 1, 1, 256,
                 &[gate, self.draft.prev, self.draft.next, w.ids, w.scores, w.tokens, self.noise_rows() as u64, w.tokens, 0]);
         }
@@ -411,17 +464,20 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn forward(&self, draft: bool) -> Status<()> {
+    fn forward(&self, draft: bool, inv_tau: f32) -> Status<()> {
         let w = self.w;
         let c = self.c;
         let s = if draft { c.draft } else { c.target };
         let net = if draft { self.draft } else { self.target };
         let f = &self.rt.f;
         let h = s.width;
-        let q = s.heads*128;
+        let ext = !draft && c.dense.extended();
+        let dim = if ext { c.dense.width() } else { 128 };
+        let activation = if draft { 0 } else { c.dense.activation };
+        let q = s.heads*dim;
         let conv = draft && c.hybrid;
         let gated = !draft && c.hybrid;
-        let stride = q + 256*s.kv + if gated { q } else { 0 };
+        let stride = q + 2*dim*s.kv + if gated { q } else { 0 };
         let embed = self.target.embed;
         if gated {
             self.rt.launch(f.embed_prenorm_quant, self.rows, 1, 256,
@@ -430,6 +486,10 @@ impl Pass<'_> {
         } else {
             self.rt.launch(f.embed_lookup, h/256, self.rows, 256,
                 &[w.tokens, embed.data, embed.so, h as u64, c.vocab as u64, w.res])?;
+            if ext && c.dense.embedding_scale != 1.0 {
+                self.rt.launch(f.dense_scale, h/256*self.rows, 1, 256,
+                    &[w.res, c.dense.embedding_scale.to_bits() as u64])?;
+            }
             if conv {
                 let codes = if net.packed_rows == 0 { 0 } else { w.codes };
                 self.rt.launch(f.draft_norm_quant, 16, 1, 256,
@@ -439,8 +499,20 @@ impl Pass<'_> {
         for (i, l) in net.layers.iter().enumerate() {
             if conv { self.conv(l.conv_a, l.conv_a_so, l.base_a)?; }
             self.project(l.qkv, w.qkv, stride, h, gated)?;
-            self.store(l, s, draft as u64, i == 0)?;
-            self.attention(l, s, draft, stride)?;
+            if ext {
+                let scale = c.dense.score_scale;
+                self.rt.launch(f.dense_store, s.heads+2*s.kv, self.rows, 32,
+                    &[w.qkv, l.qw, l.kw, w.step, w.q, l.k, l.v, s.heads as u64, s.kv as u64,
+                      dim as u64, l.window as u64, s.eps.to_bits() as u64, l.freq, l.qb, l.kb, l.vb])?;
+                self.rt.launch(f.dense_attention, s.heads, self.rows, 32,
+                    &[w.q, l.k, l.v, w.step, s.heads as u64, s.kv as u64, dim as u64,
+                      l.window as u64, scale.to_bits() as u64, c.dense.score_cap.to_bits() as u64,
+                      c.dense.temperature_scale.to_bits() as u64, c.dense.temperature_context as u64, w.attn])?;
+                if !c.dense.post_norm { self.quantize(w.attn, q)?; }
+            } else {
+                self.store(l, s, draft as u64, i == 0)?;
+                self.attention(l, s, draft, stride)?;
+            }
             self.project(l.o, w.branch, h, q, gated)?;
             if conv {
                 self.conv_residual(l.base_a, l.mid, false)?;
@@ -448,23 +520,32 @@ impl Pass<'_> {
             } else {
                 self.residual(s, w.branch, l.post_a, l.mid, 0)?;
             }
-            if self.rows == 1 && gated {
+            if activation != 0 || c.dense.post_norm {
+                let n = if activation >= 2 { s.ff } else { 2*s.ff };
+                self.project(l.gu, w.gu, n, h, false)?;
+                self.rt.launch(f.dense_activation, s.ff/256, self.rows, 256,
+                    &[w.gu, w.attn, s.ff as u64, activation as u64])?;
+                if !c.dense.post_norm { self.quantize(w.attn, s.ff)?; }
+                self.project(l.down, w.branch, h, s.ff, false)?;
+            } else if self.rows == 1 && gated && 2*s.ff <= 8704 {
+                // Preserve unsplit gate/up arithmetic for small projections.
+                // Wider layers use the regular GEMV + swiglu_quant path below.
                 // Quantized output must not overwrite activations still in use
                 // by other blocks. Use the idle FP32 gate/up workspace.
                 let codes = w.gu;
                 let scales = codes + s.ff as u64;
-                let sums = scales + s.ff as u64/128;
-                self.rt.launch(f.w4a8_swiglu_one, s.ff/256, 1, 1024,
+                let sums = (scales + s.ff as u64/128 + 15) & !15;
+                self.rt.launch(f.w4a8_swiglu_one, s.ff/256, 1, 512,
                     &[w.codes, w.scales, w.sums, l.gu.data, l.gu.so, h as u64,
                       s.ff as u64, codes, scales, sums])?;
-                self.rt.launch(f.w4a8_gemv_split, h/8, 1, 128,
+                self.rt.launch(f.w4a8_gemv_split, (h+31)/32, 1, 128,
                     &[codes, scales, sums, l.down.data, l.down.so, w.branch, h as u64, s.ff as u64])?;
             } else if self.rows == 16 && 2*s.ff > 8704 {
                 // Reuse the idle FP32 gate/up buffer for disjoint quantized
                 // outputs. The offsets are multiples of 256 bytes.
                 let codes = w.gu;
                 let scales = codes + 16*s.ff as u64;
-                let sums = scales + s.ff as u64/8;
+                let sums = (scales + s.ff as u64/8 + 15) & !15;
                 self.rt.launch(f.w4a8_swiglu16, s.ff/256, 1, 1024,
                     &[w.codes, w.scales, w.sums, l.gu.data, l.gu.so, h as u64,
                       s.ff as u64, codes, scales, sums])?;
@@ -487,16 +568,16 @@ impl Pass<'_> {
                     }
                 }
                 let next = if i+1 == net.layers.len() { net.norm } else { net.layers[i+1].pre };
-                if !draft && !self.external && self.rows <= 16 && i+1 == net.layers.len() {
+                if !draft && !c.dense.post_norm && (!self.external || inv_tau > 0.0) && self.rows <= 16 && i+1 == net.layers.len() {
                     let retained = self.retained_input();
                     let tail = Pass { w: &retained, ..*self };
                     tail.residual(s, w.branch, l.post_f, next, tap)?;
-                    return tail.head(false, 0);
+                    return tail.head(false, 0, 0.0);
                 }
                 self.residual(s, w.branch, l.post_f, next, tap)?;
             }
         }
-        self.head(draft, w.logits)
+        self.head(draft, w.logits, inv_tau)
     }
 
     // Keep the target's final quantized rows in the idle gate/up buffer
@@ -506,19 +587,35 @@ impl Pass<'_> {
         let bytes = self.rows as u64*self.c.target.width as u64;
         let codes = self.w.gu;
         let scales = codes+bytes;
-        Work { codes, scales, sums: scales+bytes/128, ..*self.w }
+        let sums = (scales+bytes/128+15) & !15;
+        Work { codes, scales, sums, ..*self.w }
     }
 
     pub fn scores(&self) -> Status<()> {
         let retained = self.retained_input();
         let tail = Pass { w: &retained, ..*self };
-        tail.head(false, self.w.logits)
+        tail.head(false, self.w.logits, 0.0)
     }
 
     pub fn proposal(&self) -> Status<()> {
         self.rt.launch(self.rt.f.setup_noise, 1, 1, 16,
                        &[self.w.step, self.c.mask as u64, self.w.tokens])?;
-        self.forward(true)
+        self.forward(true, 0.0)
+    }
+
+    // The noise pass uses ordinary positions. Only the target and tap
+    // injection consume tree depths. Keep the normal deferred logits head.
+    pub fn record_pastree(&self, inv_tau: f32) -> Status<()> {
+        let w = self.w;
+        self.rt.launch(self.rt.f.setup_noise, 1, 1, 16,
+            &[w.step, self.c.mask as u64, w.tokens])?;
+        self.forward(true, inv_tau)?;
+        let tree = Pass { external: true, ..*self };
+        tree.forward(false, inv_tau)?;
+        tree.inject()?;
+        self.rt.launch(self.rt.f.verify_tree_greedy, 1, 1, 32,
+            &[w.ids, w.tokens, self.c.vocab as u64, w.reply, w.step])?;
+        crate::compact_graph(self.rt, w)
     }
 
     pub fn record(&self) -> Status<()> {
@@ -526,9 +623,9 @@ impl Pass<'_> {
         if self.rows <= 16 && !self.external {
             self.rt.launch(self.rt.f.setup_noise, 1, 1, self.rows,
                            &[w.step, self.c.mask as u64, w.tokens])?;
-            if self.rows == 16 { self.forward(true)?; }
+            if self.rows == 16 { self.forward(true, 0.0)?; }
         }
-        self.forward(false)?;
+        self.forward(false, 0.0)?;
         let panels = if self.external { self.rows as u64/16 } else { 1 };
         let count = if self.rows == 16 || self.external { 16 } else { 1 };
         for i in 0..panels {
@@ -566,6 +663,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_repack_and_binding() {
+        dense_fixtures::cases(|arch, _, bytes, draft| {
+            let target = || Package { bytes };
+            let placeholder = || Package { bytes: draft };
+            let windows = validate(target(), placeholder(), 256).unwrap();
+            let expected = match arch {
+                "gemma3" => vec![3,0],
+                "gemma2" | "mistral" => vec![3],
+                _ => vec![0],
+            };
+            assert_eq!(windows, expected);
+            let c = config(&target(), &placeholder(), 256, crate::KvQuant::Fp16).unwrap();
+            if c.dense.extended() {
+                assert!(config(&target(), &placeholder(), 256, crate::KvQuant::Q8).is_err());
+            }
+            if arch == "phi3" {
+                let bind = |capacity| {
+                    let c = config(&target(), &placeholder(), capacity, crate::KvQuant::Fp16).unwrap();
+                    let model = target().parse(b"GLIM4002").unwrap().bind_inner(None, &c, false).unwrap();
+                    model.layers[0].freq as usize
+                };
+                assert!(bytes[bind(128)..][..4] == 1f32.to_le_bytes());
+                assert!(bytes[bind(129)..][..4] == 0.5f32.to_le_bytes());
+            }
+            assert!(validate(target(), placeholder(), 257).is_err());
+            assert!(validate(Package { bytes: &bytes[..bytes.len()/2] }, placeholder(), 256).is_err());
+        });
+    }
+
+    #[test]
+    fn extended_repack_and_binding() {
+        dense_fixtures::extended_cases(|arch, _, bytes, draft| {
+            let dense = Package { bytes }.metadata().unwrap().dense;
+            if arch == "phi3" {
+                assert_eq!(dense.width(), 96);
+                assert_eq!(dense.original_context, 128);
+            } else {
+                assert_eq!(dense.temperature_scale, 0.1);
+                assert_eq!(dense.temperature_context, 16);
+                assert_eq!(dense.original_context, 0);
+            }
+            for capacity in [128, 256] {
+                assert_eq!(validate(Package { bytes }, Package { bytes: draft }, capacity).unwrap(), vec![0]);
+            }
+        });
+    }
+
+    #[test]
     fn dense_shape_bounds() {
         let s = Shape { layers: 28, width: 1024, ff: 3072, heads: 16, kv: 8,
                         theta: 1000000.0, eps: 1e-6 };
@@ -574,6 +719,24 @@ mod tests {
         assert!(!supported(Shape { heads: 24, ..s }));
         assert!(!supported(Shape { width: 1000, ..s }));
         assert!(!supported(Shape { ff: 0, ..s }));
+    }
+
+    #[test]
+    fn muse_panel16_covers_o_down_and_qkvg_in_one_round() {
+        for (n, expected) in [(6656, 352), (8704, 448), (19968, 512)] {
+            let (grid, threads) = panel(n, 82, 1);
+            assert!(grid == 82 && threads == expected);
+        }
+    }
+
+    #[test]
+    fn split16_pairs_warps_within_one_cta() {
+        for (n, expected) in [(2048, 256), (6144, 640), (6656, 704), (8704, 896)] {
+            let (grid, threads) = panel(n, 82, 1);
+            assert!(grid == 82 && 2*threads == expected);
+        }
+        let (_, threads) = panel(8192, 64, 1);
+        assert!(2*threads == 1024);
     }
 
     #[test]

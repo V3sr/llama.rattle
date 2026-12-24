@@ -47,8 +47,9 @@ impl Vocab {
         }
     }
 
-    pub fn encode(&self, text: &str) -> Result<Vec<usize>,String> {
-        if text.len() > 16384 { return Err("prompt too long".into()); }
+    /// At most `limit` positions, with the BOS token among them.
+    pub fn encode(&self, text: &str, limit: usize) -> Result<Vec<usize>,String> {
+        if text.len() > limit.saturating_mul(64) { return Err("prompt too long".into()); }
         let mut ids = Vec::new();
         if let Some(id) = self.bos { ids.push(id); }
         let chars: Vec<char> = text.chars().collect();
@@ -59,7 +60,7 @@ impl Vocab {
             let len: usize = chars[i..next].iter().map(|c| c.len_utf8()).sum();
             if len > 2048 { return Err("word too long".into()); }
             self.merge(&text.as_bytes()[start..start+len],&mut ids);
-            if ids.len() > 256 { return Err("prompt exceeds 256 positions".into()); }
+            if ids.len() > limit { return Err(format!("prompt exceeds {limit} positions")); }
             start += len;
             i = next;
         }
