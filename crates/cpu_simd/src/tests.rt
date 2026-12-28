@@ -447,8 +447,12 @@ impl Vector {
 }
 
 // Alone, next to other rows, in four far streams and in a panel, a row has the same bits.
+#[unconfined]
 #[test]
 fn wide_rows_have_the_same_bits_in_every_kernel() {
+    if !crate::tile::can_run() {
+        return;
+    }
     let table = halves();
     let lut: &Halves = table.as_slice().try_into().unwrap();
     let mut seed = 7u32;
