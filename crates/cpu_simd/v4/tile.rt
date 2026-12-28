@@ -31,3 +31,17 @@ pub fn add<const SIX: bool>(
         }
     }
 }
+
+/// Whether this processor runs `add`, by the flags that `scripts/llama-rattle` asks for.
+#[cfg(test)]
+#[unconfined]
+pub fn can_run() -> bool {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags = info.lines().find(|it| it.starts_with("flags")).unwrap_or("");
+    let needed = "avx512f avx512dq avx512cd avx512bw avx512vl avx512vbmi avx512_vbmi2 avx512_vnni avx512_vpopcntdq";
+    let can = needed.split(' ').all(|it| flags.split(' ').any(|flag| flag == it));
+    if !can {
+        eprintln!("not run: no AVX-512 VNNI");
+    }
+    can
+}

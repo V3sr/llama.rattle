@@ -11,6 +11,19 @@ type Sums = [u32; 128];
 const EDGES: [i32; 9] = [0, 1, -1, 255, -32768, 32767, 65536, i32::MIN, i32::MAX];
 const STARTS: [u32; 3] = [0, 0x8000_0000, u32::MAX];
 
+/// Whether this processor runs the crate's code, by the flags that `scripts/llama-rattle` asks for.
+#[unconfined]
+fn can_run() -> bool {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags = info.lines().find(|it| it.starts_with("flags")).unwrap_or("");
+    let needed = "avx512f avx512dq avx512cd avx512bw avx512vl avx512vbmi avx512_vbmi2 avx512_vnni avx512_vpopcntdq";
+    let can = needed.split(' ').all(|it| flags.split(' ').any(|flag| flag == it));
+    if !can {
+        eprintln!("not run: no AVX-512 VNNI");
+    }
+    can
+}
+
 struct Random(u64);
 
 impl Random {
@@ -103,8 +116,12 @@ fn check_six(w: &Weights, x: &Activations, s: &[i32; 16], out: &Sums) {
 }
 
 // 5 weights, 4 activations, 9 factors and 3 sums to add to.
+#[unconfined]
 #[test]
 fn four_bits_at_the_edges() {
+    if !can_run() {
+        return;
+    }
     let mut cases = 0;
     for w in [0u8, 14, 15, 16, 255] {
         for x in [0u8, 1, 128, 255] {
@@ -119,8 +136,12 @@ fn four_bits_at_the_edges() {
     assert_eq!(cases, 540);
 }
 
+#[unconfined]
 #[test]
 fn six_bits_at_the_edges() {
+    if !can_run() {
+        return;
+    }
     let mut cases = 0;
     for w in [0u8, 31, 32, 63, 64, 255] {
         for x in [0u8, 1, 128, 255] {
@@ -138,8 +159,12 @@ fn six_bits_at_the_edges() {
 }
 
 // With one weight, or one activation, a product in the wrong place shows.
+#[unconfined]
 #[test]
 fn each_place_alone() {
+    if !can_run() {
+        return;
+    }
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let factors = [3, 5, 7, 11, 13, 17, 19, 23];
     let six_factors = [3, -5, 7, -11, 13, -17, 19, -23, 29, -31, 37, -41, 43, -47, 53, -59];
@@ -162,8 +187,12 @@ fn each_place_alone() {
 }
 
 // Every other case has factors that `meet` takes, and the rest have any 32 bits.
+#[unconfined]
 #[test]
 fn four_bits_at_random() {
+    if !can_run() {
+        return;
+    }
     let mut random = Random(0x1234_5678_9abc_def1);
     for case in 0..4096 {
         let (w, x, out) = (random.bytes(), random.bytes(), random.sums());
@@ -176,8 +205,12 @@ fn four_bits_at_random() {
     }
 }
 
+#[unconfined]
 #[test]
 fn six_bits_at_random() {
+    if !can_run() {
+        return;
+    }
     let mut random = Random(0xfedc_ba98_7654_3211);
     for case in 0..4096 {
         let (w, x, out) = (random.bytes(), random.bytes(), random.sums());

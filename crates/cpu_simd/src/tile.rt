@@ -16,3 +16,10 @@ pub fn add<const SIX: bool>(
         if SIX { meet_six(w, x, halves, out) } else { meet(w, x, s, out) }
     }
 }
+
+/// `v4/tile.rt` asks the processor here.
+#[cfg(test)]
+#[unconfined]
+pub fn can_run() -> bool {
+    true
+}
