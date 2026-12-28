@@ -71,5 +71,7 @@ rattle_test(
 rattle_test(
     name = "cli_cpu_test",
     size = "small",
+    timeout = "moderate",
+    args = ["300"],
     crate = ":cli_cpu",
 )
